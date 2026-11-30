@@ -28,6 +28,7 @@ async fn run() -> Result<(), String> {
                 .nth(2)
                 .ok_or("usage: thegan --once \"<prompt>\"")?;
             let reply = agent.run_turn(&prompt).await?;
+            crate::info!("↩ {reply}");
             telegram::send_message(&cfg, &reply).await?;
         }
         _ => telegram::serve(&cfg, &mut agent).await?,

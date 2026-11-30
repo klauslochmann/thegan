@@ -187,6 +187,7 @@ pub async fn serve(cfg: &Config, agent: &mut Agent) -> Result<(), String> {
                 reply.chars().count(),
                 started.elapsed().as_secs_f64()
             );
+            crate::info!("↩ {reply}");
             if let Err(e) = finalize(&client, cfg, chat_id, msg_id, &reply).await {
                 crate::error!("could not finalize reply: {e}");
             }
