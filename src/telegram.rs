@@ -17,6 +17,8 @@ const MAX_LEN: usize = 4000;
 const POLL_TIMEOUT: u32 = 30;
 /// Minimum gap between two message edits while streaming.
 const EDIT_INTERVAL: Duration = Duration::from_millis(1200);
+/// Telegram clears the "typing…" indicator after ~5 s, so we refresh it.
+const TYPING_INTERVAL: Duration = Duration::from_secs(4);
 
 #[derive(Deserialize)]
 struct Updates {
@@ -97,6 +99,9 @@ pub async fn serve(cfg: &Config, agent: &mut Agent) -> Result<(), String> {
                 }
             };
 
+            // Show "typing…" for as long as the turn runs; abort it once done.
+            let typing = tokio::spawn(typing_loop(cfg.clone(), client.clone(), chat_id));
+
             let (tx, rx) = mpsc::channel::<String>(64);
             let editor = tokio::spawn(edit_loop(cfg.clone(), client.clone(), chat_id, msg_id, rx));
 
@@ -108,6 +113,7 @@ pub async fn serve(cfg: &Config, agent: &mut Agent) -> Result<(), String> {
                 })
                 .await;
 
+            typing.abort();
             drop(tx);
             let _ = editor.await;
 
@@ -128,6 +134,31 @@ pub async fn send_message(cfg: &Config, text: &str) -> Result<(), String> {
     for part in chunk(text, MAX_LEN) {
         send_message_id(&client, cfg, chat, &part).await?;
     }
+    Ok(())
+}
+
+/// Keep Telegram's "typing…" indicator lit while a turn is in flight.
+/// `sendChatAction` lasts ~5 s, so we refresh just under that. The task is
+/// aborted by the caller when the turn finishes.
+async fn typing_loop(cfg: Config, client: reqwest::Client, chat_id: i64) {
+    loop {
+        let _ = send_chat_action(&client, &cfg, chat_id).await;
+        tokio::time::sleep(TYPING_INTERVAL).await;
+    }
+}
+
+async fn send_chat_action(
+    client: &reqwest::Client,
+    cfg: &Config,
+    chat_id: i64,
+) -> Result<(), String> {
+    let url = format!("{}/sendChatAction", base(cfg));
+    client
+        .post(&url)
+        .json(&json!({ "chat_id": chat_id, "action": "typing" }))
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
     Ok(())
 }
 

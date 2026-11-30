@@ -21,7 +21,8 @@ be: a small, loyal helper.
   the binary in one-shot mode (`thegan --once "<prompt>"`).
 - **Replies stream.** The model's text is edited into the Telegram message as
   it arrives, throttled to about one edit per second; the final answer is
-  written in one last edit.
+  written in one last edit. A "typing…" indicator is refreshed for as long as
+  the turn runs.
 - **System prompt shaped like Pi's.** Identity + tools + rules + working
   directory, following the structure of Pi's `system-prompt.ts` but toned for a
   chat assistant that should act on the machine rather than answer abstractly.
