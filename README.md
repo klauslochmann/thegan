@@ -48,6 +48,7 @@ key, one model string.
 | `THEGAN_PROMPT` | no | built-in |
 | `THEGAN_MAX_TURNS` | no | `50` |
 | `THEGAN_COMPACT_AT` | no | `24000` |
+| `THEGAN_LOG` | no | `info` (`quiet`/`info`/`debug`) |
 
 ## Usage
 
@@ -58,6 +59,18 @@ thegan --serve
 # one turn, result pushed to THEGAN_CHAT (for systemd timers)
 thegan --once "summarize the last backup log"
 ```
+
+### Logs
+
+Everything goes to stderr, which systemd captures in the journal:
+
+```sh
+journalctl --user -u thegan -f
+```
+
+At `info` (default) it logs each message in, every tool call, replies (chars
+and duration) and compactions; `THEGAN_LOG=debug` adds per-turn token usage and
+tool result sizes. `THEGAN_LOG=quiet` keeps only errors.
 
 ### Chat commands
 

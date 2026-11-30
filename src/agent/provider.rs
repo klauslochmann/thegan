@@ -66,6 +66,8 @@ pub struct FunctionCall {
 
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Usage {
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
     pub total_tokens: u64,
 }
 
@@ -119,12 +121,7 @@ impl Provider {
             .into_iter()
             .next()
             .ok_or("empty choices array")?;
-        let usage = parsed
-            .usage
-            .map(|u| Usage {
-                total_tokens: u.total_tokens,
-            })
-            .unwrap_or_default();
+        let usage = parsed.usage.map(Usage::from).unwrap_or_default();
 
         Ok((choice.message, usage))
     }
@@ -185,9 +182,7 @@ impl Provider {
                     continue;
                 };
                 if let Some(u) = parsed.usage {
-                    usage = Usage {
-                        total_tokens: u.total_tokens,
-                    };
+                    usage = Usage::from(u);
                 }
                 for choice in parsed.choices {
                     if let Some(text) = choice.delta.content {
@@ -279,7 +274,21 @@ struct Choice {
 
 #[derive(Deserialize)]
 struct RawUsage {
+    #[serde(default)]
+    prompt_tokens: u64,
+    #[serde(default)]
+    completion_tokens: u64,
     total_tokens: u64,
+}
+
+impl From<RawUsage> for Usage {
+    fn from(u: RawUsage) -> Self {
+        Self {
+            prompt_tokens: u.prompt_tokens,
+            completion_tokens: u.completion_tokens,
+            total_tokens: u.total_tokens,
+        }
+    }
 }
 
 #[derive(Deserialize)]

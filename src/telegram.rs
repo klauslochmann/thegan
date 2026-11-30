@@ -64,7 +64,7 @@ pub async fn serve(cfg: &Config, agent: &mut Agent) -> Result<(), String> {
             next
         }
     };
-    eprintln!("thegan: telegram updates from offset {offset}");
+    crate::info!("telegram updates from offset {offset}");
 
     loop {
         let url = format!("{}/getUpdates", base(cfg));
@@ -79,13 +79,13 @@ pub async fn serve(cfg: &Config, agent: &mut Agent) -> Result<(), String> {
             Ok(r) => match r.json().await {
                 Ok(u) => u,
                 Err(e) => {
-                    eprintln!("thegan: bad updates payload: {e}");
+                    crate::error!("bad updates payload: {e}");
                     tokio::time::sleep(Duration::from_secs(2)).await;
                     continue;
                 }
             },
             Err(e) => {
-                eprintln!("thegan: poll failed: {e}");
+                crate::error!("poll failed: {e}");
                 tokio::time::sleep(Duration::from_secs(2)).await;
                 continue;
             }
@@ -108,10 +108,15 @@ pub async fn serve(cfg: &Config, agent: &mut Agent) -> Result<(), String> {
                 }
             }
             let chat_id = message.chat.id;
+            crate::info!(
+                "← chat {chat_id}: {}",
+                crate::log::snippet(&text, 200)
+            );
 
             // `/new` starts a fresh session: drop the history, keep the prompt.
             if is_command(&text, "new") {
                 agent.reset();
+                crate::info!("/new: history cleared");
                 if let Err(e) = send_message_id(
                     &client,
                     cfg,
@@ -120,7 +125,7 @@ pub async fn serve(cfg: &Config, agent: &mut Agent) -> Result<(), String> {
                 )
                 .await
                 {
-                    eprintln!("thegan: could not confirm /new: {e}");
+                    crate::error!("could not confirm /new: {e}");
                 }
                 continue;
             }
@@ -138,7 +143,9 @@ pub async fn serve(cfg: &Config, agent: &mut Agent) -> Result<(), String> {
                     Err(e) => format!("compaction failed: {e}"),
                 };
                 if let Err(e) = send_message_id(&client, cfg, chat_id, &reply).await {
-                    eprintln!("thegan: could not confirm /compact: {e}");
+                    crate::error!("could not confirm /compact: {e}");
+                } else {
+                    crate::info!("/compact: {reply}");
                 }
                 continue;
             }
@@ -146,10 +153,12 @@ pub async fn serve(cfg: &Config, agent: &mut Agent) -> Result<(), String> {
             let msg_id = match send_message_id(&client, cfg, chat_id, "…").await {
                 Ok(id) => id,
                 Err(e) => {
-                    eprintln!("thegan: could not open reply message: {e}");
+                    crate::error!("could not open reply message: {e}");
                     continue;
                 }
             };
+
+            let started = Instant::now();
 
             // Show "typing…" for as long as the turn runs; abort it once done.
             let typing = tokio::spawn(typing_loop(cfg.clone(), client.clone(), chat_id));
@@ -169,9 +178,17 @@ pub async fn serve(cfg: &Config, agent: &mut Agent) -> Result<(), String> {
             drop(tx);
             let _ = editor.await;
 
-            let reply = result.unwrap_or_else(|e| format!("error: {e}"));
+            let reply = result.unwrap_or_else(|e| {
+                crate::error!("turn failed: {e}");
+                format!("error: {e}")
+            });
+            crate::info!(
+                "✓ replied {} chars in {:.1}s",
+                reply.chars().count(),
+                started.elapsed().as_secs_f64()
+            );
             if let Err(e) = finalize(&client, cfg, chat_id, msg_id, &reply).await {
-                eprintln!("thegan: could not finalize reply: {e}");
+                crate::error!("could not finalize reply: {e}");
             }
         }
     }
@@ -240,7 +257,7 @@ fn write_offset(offset: i64) {
         let _ = std::fs::create_dir_all(dir);
     }
     if let Err(e) = std::fs::write(&path, offset.to_string()) {
-        eprintln!("thegan: could not persist offset: {e}");
+        crate::error!("could not persist offset: {e}");
     }
 }
 

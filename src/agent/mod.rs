@@ -42,11 +42,12 @@ impl Agent {
         self.history.push(Message::user(user_input));
         let specs = self.tools.specs();
 
-        for _ in 0..self.cfg.max_turns {
+        for turn in 1..=self.cfg.max_turns {
             let (msg, usage) = self.provider.complete(&self.history, &specs).await?;
+            self.log_usage(turn, usage);
 
             if usage.total_tokens >= self.cfg.compact_threshold {
-                compact::compact(&self.provider, &mut self.history).await?;
+                self.maybe_compact(usage.total_tokens).await?;
             }
 
             if let Some(result) = self.absorb(msg) {
@@ -66,14 +67,15 @@ impl Agent {
         self.history.push(Message::user(user_input));
         let specs = self.tools.specs();
 
-        for _ in 0..self.cfg.max_turns {
+        for turn in 1..=self.cfg.max_turns {
             let (msg, usage) = self
                 .provider
                 .stream_complete(&self.history, &specs, &mut on_text)
                 .await?;
+            self.log_usage(turn, usage);
 
             if usage.total_tokens >= self.cfg.compact_threshold {
-                compact::compact(&self.provider, &mut self.history).await?;
+                self.maybe_compact(usage.total_tokens).await?;
             }
 
             if let Some(result) = self.absorb(msg) {
@@ -91,7 +93,13 @@ impl Agent {
             Some(calls) if !calls.is_empty() => {
                 self.history.push(msg);
                 for call in &calls {
+                    crate::info!(
+                        "→ {} {}",
+                        call.function.name,
+                        crate::log::snippet(&call.function.arguments, 200)
+                    );
                     let result = self.tools.call(&call.function.name, &call.function.arguments);
+                    crate::debug!("  ↳ {} bytes returned", result.len());
                     self.history.push(Message::tool(&call.id, &result));
                 }
                 None
@@ -102,6 +110,23 @@ impl Agent {
                 Some(text)
             }
         }
+    }
+
+    fn log_usage(&self, turn: u32, usage: provider::Usage) {
+        crate::debug!(
+            "turn {turn}: {} tok (prompt {}, completion {})",
+            usage.total_tokens,
+            usage.prompt_tokens,
+            usage.completion_tokens
+        );
+    }
+
+    async fn maybe_compact(&mut self, tokens: u64) -> Result<(), String> {
+        crate::info!(
+            "compacting history ({} messages, {tokens} tok)",
+            self.history.len()
+        );
+        compact::compact(&self.provider, &mut self.history).await
     }
 
     /// Drop the conversation, keeping only the system prompt. Backs `/new`.

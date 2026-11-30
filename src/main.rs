@@ -2,6 +2,7 @@
 
 mod agent;
 mod config;
+mod log;
 mod telegram;
 mod tools;
 
@@ -12,7 +13,7 @@ use tools::ToolRegistry;
 #[tokio::main]
 async fn main() {
     if let Err(e) = run().await {
-        eprintln!("thegan: {e}");
+        crate::error!("{e}");
         std::process::exit(1);
     }
 }
