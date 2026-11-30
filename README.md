@@ -28,6 +28,8 @@ be: a small, loyal helper.
 - **System prompt shaped like Pi's.** Identity + tools + rules + working
   directory, following the structure of Pi's `system-prompt.ts` but toned for a
   chat assistant that should act on the machine rather than answer abstractly.
+  It also asks to be economical (fewest tool calls, stop once answered), stay
+  on task, and change nothing without saying so first.
 
 The one thing it does more than "minimal": it **compacts** the history with an
 extra model call once the context grows large, so long turns keep working.

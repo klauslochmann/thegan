@@ -64,6 +64,12 @@ pub async fn serve(cfg: &Config, agent: &mut Agent) -> Result<(), String> {
             next
         }
     };
+    crate::info!(
+        "serving: model {}, max_turns {}, compact_at {} tok",
+        cfg.model,
+        cfg.max_turns,
+        cfg.compact_threshold
+    );
     crate::info!("telegram updates from offset {offset}");
 
     loop {
