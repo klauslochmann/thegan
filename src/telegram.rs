@@ -125,6 +125,24 @@ pub async fn serve(cfg: &Config, agent: &mut Agent) -> Result<(), String> {
                 continue;
             }
 
+            // `/compact` compresses the history on demand.
+            if is_command(&text, "compact") {
+                let typing = tokio::spawn(typing_loop(cfg.clone(), client.clone(), chat_id));
+                let outcome = agent.compact_now().await;
+                typing.abort();
+                let reply = match outcome {
+                    Ok((before, after)) if after < before => {
+                        format!("Compacted: {before} → {after} messages.")
+                    }
+                    Ok(_) => "Nothing to compact yet (history is already short).".to_string(),
+                    Err(e) => format!("compaction failed: {e}"),
+                };
+                if let Err(e) = send_message_id(&client, cfg, chat_id, &reply).await {
+                    eprintln!("thegan: could not confirm /compact: {e}");
+                }
+                continue;
+            }
+
             let msg_id = match send_message_id(&client, cfg, chat_id, "…").await {
                 Ok(id) => id,
                 Err(e) => {
@@ -178,7 +196,8 @@ async fn set_commands(client: &reqwest::Client, cfg: &Config) {
         .post(&url)
         .json(&json!({
             "commands": [
-                { "command": "new", "description": "Start a new session (clears history)" }
+                { "command": "new", "description": "Start a new session (clears history)" },
+                { "command": "compact", "description": "Compact the conversation history now" }
             ]
         }))
         .send()

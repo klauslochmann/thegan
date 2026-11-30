@@ -63,6 +63,8 @@ thegan --once "summarize the last backup log"
 
 - `/new` — start a fresh session; the conversation history is dropped (the
   process keeps running).
+- `/compact` — compress the history into a summary now, instead of waiting for
+  the token threshold.
 
 ## systemd
 

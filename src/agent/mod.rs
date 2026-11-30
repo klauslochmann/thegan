@@ -109,6 +109,14 @@ impl Agent {
         self.history.truncate(1);
     }
 
+    /// Force a compaction now, outside the token threshold. Backs `/compact`.
+    /// Returns `(before, after)` message counts.
+    pub async fn compact_now(&mut self) -> Result<(usize, usize), String> {
+        let before = self.history.len();
+        compact::compact(&self.provider, &mut self.history).await?;
+        Ok((before, self.history.len()))
+    }
+
     fn exhausted(&self) -> String {
         format!(
             "reached max_turns ({}) without a final answer",
