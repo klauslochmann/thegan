@@ -59,6 +59,11 @@ thegan --serve
 thegan --once "summarize the last backup log"
 ```
 
+### Chat commands
+
+- `/new` — start a fresh session; the conversation history is dropped (the
+  process keeps running).
+
 ## systemd
 
 See `contrib/thegan.service` for a user unit and

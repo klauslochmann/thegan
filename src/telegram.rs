@@ -50,6 +50,7 @@ fn base(cfg: &Config) -> String {
 /// Run the long-poll loop forever.
 pub async fn serve(cfg: &Config, agent: &mut Agent) -> Result<(), String> {
     let client = reqwest::Client::new();
+    set_commands(&client, cfg).await;
 
     // Resume where we left off. Without this, a restart re-fetches the update
     // that was in flight (its `offset` was never confirmed) and answers it
@@ -108,6 +109,22 @@ pub async fn serve(cfg: &Config, agent: &mut Agent) -> Result<(), String> {
             }
             let chat_id = message.chat.id;
 
+            // `/new` starts a fresh session: drop the history, keep the prompt.
+            if is_command(&text, "new") {
+                agent.reset();
+                if let Err(e) = send_message_id(
+                    &client,
+                    cfg,
+                    chat_id,
+                    "New session started — conversation history cleared.",
+                )
+                .await
+                {
+                    eprintln!("thegan: could not confirm /new: {e}");
+                }
+                continue;
+            }
+
             let msg_id = match send_message_id(&client, cfg, chat_id, "…").await {
                 Ok(id) => id,
                 Err(e) => {
@@ -152,6 +169,31 @@ pub async fn send_message(cfg: &Config, text: &str) -> Result<(), String> {
         send_message_id(&client, cfg, chat, &part).await?;
     }
     Ok(())
+}
+
+/// Publish the slash commands so Telegram renders a menu button.
+async fn set_commands(client: &reqwest::Client, cfg: &Config) {
+    let url = format!("{}/setMyCommands", base(cfg));
+    let _ = client
+        .post(&url)
+        .json(&json!({
+            "commands": [
+                { "command": "new", "description": "Start a new session (clears history)" }
+            ]
+        }))
+        .send()
+        .await;
+}
+
+/// True if `text` is the slash command `name` (tolerating a `@bot` suffix).
+fn is_command(text: &str, name: &str) -> bool {
+    let Some(token) = text.trim().split_whitespace().next() else {
+        return false;
+    };
+    let Some(rest) = token.strip_prefix('/') else {
+        return false;
+    };
+    rest.split('@').next().unwrap_or("").eq_ignore_ascii_case(name)
 }
 
 /// Where the Telegram update cursor is remembered between restarts. This is a

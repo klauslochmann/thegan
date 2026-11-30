@@ -104,6 +104,11 @@ impl Agent {
         }
     }
 
+    /// Drop the conversation, keeping only the system prompt. Backs `/new`.
+    pub fn reset(&mut self) {
+        self.history.truncate(1);
+    }
+
     fn exhausted(&self) -> String {
         format!(
             "reached max_turns ({}) without a final answer",
