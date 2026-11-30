@@ -22,6 +22,9 @@ be: a small, loyal helper.
 - **Replies stream.** The model's text is edited into the Telegram message as
   it arrives, throttled to about one edit per second; the final answer is
   written in one last edit.
+- **System prompt shaped like Pi's.** Identity + tools + rules + working
+  directory, following the structure of Pi's `system-prompt.ts` but toned for a
+  chat assistant that should act on the machine rather than answer abstractly.
 
 The one thing it does more than "minimal": it **compacts** the history with an
 extra model call once the context grows large, so long turns keep working.

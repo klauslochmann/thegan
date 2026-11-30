@@ -18,7 +18,17 @@ pub struct Agent {
 impl Agent {
     pub fn new(cfg: Config, tools: ToolRegistry) -> Self {
         let provider = Provider::new(&cfg.openrouter_key, &cfg.model);
-        let history = vec![Message::system(&cfg.system_prompt)];
+        // Pi's prompt carries the working directory; do the same so the model
+        // knows where it is on the machine.
+        let system = match std::env::current_dir() {
+            Ok(dir) => format!(
+                "{}\n\nCurrent working directory: {}",
+                cfg.system_prompt,
+                dir.display()
+            ),
+            Err(_) => cfg.system_prompt.clone(),
+        };
+        let history = vec![Message::system(&system)];
         Self {
             cfg,
             provider,

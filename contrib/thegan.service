@@ -5,6 +5,7 @@ Wants=network-online.target
 
 [Service]
 EnvironmentFile=%h/.config/thegan/env
+WorkingDirectory=%h
 ExecStart=%h/.cargo/bin/thegan --serve
 Restart=always
 RestartSec=3
