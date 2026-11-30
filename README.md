@@ -1,2 +1,65 @@
 # thegan
-A minimal, Telegram-only agent in Rust — own agent loop, few dependencies, systemd for background work.
+
+A minimal, Telegram-only agent in Rust. Its name is Old High German for a
+*thegan* — a retainer or sworn servant, which is exactly what it is meant to
+be: a small, loyal helper.
+
+## Design goals
+
+- **100% Rust, almost no dependencies.** Only `tokio`, `reqwest`, `serde` and
+  `serde_json`. No framework, no SDK.
+- **Our own agent loop**, ported from the Pi agent. One turn loop, sequential
+  tool calls, a hard `max_turns` cap.
+- **Telegram only.** The whole interface is `getUpdates` long-polling plus
+  `sendMessage`, hand-rolled against the Bot API.
+- **No security layer.** Every tool is always enabled. Run it in a place you
+  trust; do not expose it.
+- **No memory.** Conversation history lives in RAM only and dies with the
+  process. No database, no files.
+- **No sub-agents.**
+- **Background work via systemd.** There is no built-in scheduler. Timers call
+  the binary in one-shot mode (`thegan --once "<prompt>"`).
+
+The one thing it does more than "minimal": it **compacts** the history with an
+extra model call once the context grows large, so long turns keep working.
+
+## Provider
+
+`thegan` talks to **OpenRouter only** (`https://openrouter.ai/api/v1`). One API
+key, one model string.
+
+## Configuration (environment)
+
+| Variable | Required | Default |
+| --- | --- | --- |
+| `TELEGRAM_TOKEN` | yes | — |
+| `OPENROUTER_API_KEY` | yes | — |
+| `THEGAN_MODEL` | no | `openai/gpt-4o-mini` |
+| `THEGAN_CHAT` | for `--once` | — |
+| `THEGAN_PROMPT` | no | built-in |
+| `THEGAN_MAX_TURNS` | no | `50` |
+| `THEGAN_COMPACT_AT` | no | `24000` |
+
+## Usage
+
+```sh
+# long-running Telegram listener
+thegan --serve
+
+# one turn, result pushed to THEGAN_CHAT (for systemd timers)
+thegan --once "summarize the last backup log"
+```
+
+## systemd
+
+See `contrib/thegan.service` for a user unit and
+`contrib/thegan-backup.timer` for an example scheduled job.
+
+## License
+
+Dual-licensed under either of
+
+- Apache License, Version 2.0 (`LICENSE-APACHE`)
+- MIT license (`LICENSE-MIT`)
+
+at your option.

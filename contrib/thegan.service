@@ -1,0 +1,13 @@
+[Unit]
+Description=Thegan — minimal Telegram agent
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+EnvironmentFile=%h/.config/thegan/env
+ExecStart=%h/.cargo/bin/thegan --serve
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=default.target
