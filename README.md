@@ -40,7 +40,7 @@ key, one model string.
 | --- | --- | --- |
 | `TELEGRAM_TOKEN` | yes | — |
 | `OPENROUTER_API_KEY` | yes | — |
-| `THEGAN_MODEL` | no | `openai/gpt-4o-mini` |
+| `THEGAN_MODEL` | no | `deepseek/deepseek-v4.1-flash` |
 | `THEGAN_CHAT` | for `--once` | — |
 | `THEGAN_PROMPT` | no | built-in |
 | `THEGAN_MAX_TURNS` | no | `50` |
