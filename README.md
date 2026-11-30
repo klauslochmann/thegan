@@ -15,7 +15,9 @@ be: a small, loyal helper.
 - **No security layer.** Every tool is always enabled. Run it in a place you
   trust; do not expose it.
 - **No memory.** Conversation history lives in RAM only and dies with the
-  process. No database, no files.
+  process. No database. The only file it writes is a one-integer cursor
+  (`$XDG_STATE_HOME/thegan/offset`) so that a restart resumes the Telegram
+  feed instead of replaying the message that was in flight.
 - **No sub-agents.**
 - **Background work via systemd.** There is no built-in scheduler. Timers call
   the binary in one-shot mode (`thegan --once "<prompt>"`).

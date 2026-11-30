@@ -4,6 +4,7 @@
 //! placeholder message is edited as model tokens arrive, then finalized.
 //! Hand-rolled against the Bot API — no SDK.
 
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
@@ -49,7 +50,20 @@ fn base(cfg: &Config) -> String {
 /// Run the long-poll loop forever.
 pub async fn serve(cfg: &Config, agent: &mut Agent) -> Result<(), String> {
     let client = reqwest::Client::new();
-    let mut offset: i64 = 0;
+
+    // Resume where we left off. Without this, a restart re-fetches the update
+    // that was in flight (its `offset` was never confirmed) and answers it
+    // twice. On a fresh start we skip whatever is already queued instead of
+    // replaying old commands.
+    let mut offset: i64 = match read_offset() {
+        Some(o) => o,
+        None => {
+            let next = last_update_id(&client, cfg).await.map_or(0, |id| id + 1);
+            write_offset(next);
+            next
+        }
+    };
+    eprintln!("thegan: telegram updates from offset {offset}");
 
     loop {
         let url = format!("{}/getUpdates", base(cfg));
@@ -77,7 +91,10 @@ pub async fn serve(cfg: &Config, agent: &mut Agent) -> Result<(), String> {
         };
 
         for update in updates.result {
+            // Persist before handling the update: at-most-once, so a restart
+            // mid-turn can never execute the same command twice.
             offset = update.update_id + 1;
+            write_offset(offset);
             let Some(message) = update.message else {
                 continue;
             };
@@ -135,6 +152,49 @@ pub async fn send_message(cfg: &Config, text: &str) -> Result<(), String> {
         send_message_id(&client, cfg, chat, &part).await?;
     }
     Ok(())
+}
+
+/// Where the Telegram update cursor is remembered between restarts. This is a
+/// position marker, not conversation state: history still dies with the
+/// process.
+fn offset_file() -> PathBuf {
+    let base = std::env::var_os("XDG_STATE_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/state")))
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join("thegan").join("offset")
+}
+
+fn read_offset() -> Option<i64> {
+    std::fs::read_to_string(offset_file())
+        .ok()?
+        .trim()
+        .parse()
+        .ok()
+}
+
+fn write_offset(offset: i64) {
+    let path = offset_file();
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    if let Err(e) = std::fs::write(&path, offset.to_string()) {
+        eprintln!("thegan: could not persist offset: {e}");
+    }
+}
+
+/// The id of the newest queued update, if any (used to skip a fresh backlog).
+async fn last_update_id(client: &reqwest::Client, cfg: &Config) -> Option<i64> {
+    let url = format!("{}/getUpdates", base(cfg));
+    let resp = client
+        .post(&url)
+        .json(&json!({ "offset": -1 }))
+        .timeout(Duration::from_secs(15))
+        .send()
+        .await
+        .ok()?;
+    let updates: Updates = resp.json().await.ok()?;
+    updates.result.last().map(|u| u.update_id)
 }
 
 /// Keep Telegram's "typing…" indicator lit while a turn is in flight.
