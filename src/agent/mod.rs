@@ -35,32 +35,69 @@ impl Agent {
         for _ in 0..self.cfg.max_turns {
             let (msg, usage) = self.provider.complete(&self.history, &specs).await?;
 
-            // Compaction hook: fold older turns into a summary when the last
-            // call reported a context larger than the configured budget.
             if usage.total_tokens >= self.cfg.compact_threshold {
                 compact::compact(&self.provider, &mut self.history).await?;
             }
 
-            match msg.tool_calls.clone() {
-                Some(calls) if !calls.is_empty() => {
-                    self.history.push(msg);
-                    for call in &calls {
-                        let result =
-                            self.tools.call(&call.function.name, &call.function.arguments);
-                        self.history.push(Message::tool(&call.id, &result));
-                    }
-                }
-                _ => {
-                    let text = msg.content.clone().unwrap_or_default();
-                    self.history.push(msg);
-                    return Ok(text);
-                }
+            if let Some(result) = self.absorb(msg) {
+                return Ok(result);
             }
         }
 
-        Err(format!(
+        Err(self.exhausted())
+    }
+
+    /// Like [`run_turn`], but forwards text deltas to `on_text` as they stream.
+    pub async fn run_turn_stream<F: FnMut(&str)>(
+        &mut self,
+        user_input: &str,
+        mut on_text: F,
+    ) -> Result<String, String> {
+        self.history.push(Message::user(user_input));
+        let specs = self.tools.specs();
+
+        for _ in 0..self.cfg.max_turns {
+            let (msg, usage) = self
+                .provider
+                .stream_complete(&self.history, &specs, &mut on_text)
+                .await?;
+
+            if usage.total_tokens >= self.cfg.compact_threshold {
+                compact::compact(&self.provider, &mut self.history).await?;
+            }
+
+            if let Some(result) = self.absorb(msg) {
+                return Ok(result);
+            }
+        }
+
+        Err(self.exhausted())
+    }
+
+    /// Handle one assistant message: either run its tool calls (returning
+    /// `None`, so the loop continues) or finish with its text.
+    fn absorb(&mut self, msg: Message) -> Option<String> {
+        match msg.tool_calls.clone() {
+            Some(calls) if !calls.is_empty() => {
+                self.history.push(msg);
+                for call in &calls {
+                    let result = self.tools.call(&call.function.name, &call.function.arguments);
+                    self.history.push(Message::tool(&call.id, &result));
+                }
+                None
+            }
+            _ => {
+                let text = msg.content.clone().unwrap_or_default();
+                self.history.push(msg);
+                Some(text)
+            }
+        }
+    }
+
+    fn exhausted(&self) -> String {
+        format!(
             "reached max_turns ({}) without a final answer",
             self.cfg.max_turns
-        ))
+        )
     }
 }

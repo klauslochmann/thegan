@@ -1,16 +1,22 @@
-//! Telegram channel: long-poll `getUpdates`, reply with `sendMessage`.
+//! Telegram channel.
+//!
+//! Long-poll `getUpdates`, reply with `sendMessage`. Replies stream: a
+//! placeholder message is edited as model tokens arrive, then finalized.
 //! Hand-rolled against the Bot API — no SDK.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use serde_json::json;
+use tokio::sync::mpsc;
 
 use crate::agent::Agent;
 use crate::config::Config;
 
 const MAX_LEN: usize = 4000;
 const POLL_TIMEOUT: u32 = 30;
+/// Minimum gap between two message edits while streaming.
+const EDIT_INTERVAL: Duration = Duration::from_millis(1200);
 
 #[derive(Deserialize)]
 struct Updates {
@@ -81,45 +87,134 @@ pub async fn serve(cfg: &Config, agent: &mut Agent) -> Result<(), String> {
                     continue;
                 }
             }
-            let reply = agent
-                .run_turn(&text)
-                .await
-                .unwrap_or_else(|e| format!("error: {e}"));
-            if let Err(e) = send_chat(cfg, &client, message.chat.id, &reply).await {
-                eprintln!("thegan: send failed: {e}");
+            let chat_id = message.chat.id;
+
+            let msg_id = match send_message_id(&client, cfg, chat_id, "…").await {
+                Ok(id) => id,
+                Err(e) => {
+                    eprintln!("thegan: could not open reply message: {e}");
+                    continue;
+                }
+            };
+
+            let (tx, rx) = mpsc::channel::<String>(64);
+            let editor = tokio::spawn(edit_loop(cfg.clone(), client.clone(), chat_id, msg_id, rx));
+
+            let mut snapshot = String::new();
+            let result = agent
+                .run_turn_stream(&text, |delta| {
+                    snapshot.push_str(delta);
+                    let _ = tx.try_send(snapshot.clone());
+                })
+                .await;
+
+            drop(tx);
+            let _ = editor.await;
+
+            let reply = result.unwrap_or_else(|e| format!("error: {e}"));
+            if let Err(e) = finalize(&client, cfg, chat_id, msg_id, &reply).await {
+                eprintln!("thegan: could not finalize reply: {e}");
             }
         }
     }
 }
 
-/// One-shot reply, used by `--once` jobs.
+/// One-shot reply, used by `--once` jobs. No streaming.
 pub async fn send_message(cfg: &Config, text: &str) -> Result<(), String> {
     let chat = cfg
         .allowed_chat
         .ok_or("THEGAN_CHAT is required for --once")?;
     let client = reqwest::Client::new();
-    send_chat(cfg, &client, chat, text).await
-}
-
-async fn send_chat(
-    cfg: &Config,
-    client: &reqwest::Client,
-    chat_id: i64,
-    text: &str,
-) -> Result<(), String> {
     for part in chunk(text, MAX_LEN) {
-        let url = format!("{}/sendMessage", base(cfg));
-        let resp = client
-            .post(&url)
-            .json(&json!({ "chat_id": chat_id, "text": part }))
-            .send()
-            .await
-            .map_err(|e| e.to_string())?;
-        if !resp.status().is_success() {
-            return Err(format!("telegram send failed: {}", resp.status()));
-        }
+        send_message_id(&client, cfg, chat, &part).await?;
     }
     Ok(())
+}
+
+/// Continuously edit the placeholder down to the latest snapshot, throttled.
+async fn edit_loop(
+    cfg: Config,
+    client: reqwest::Client,
+    chat_id: i64,
+    msg_id: i64,
+    mut rx: mpsc::Receiver<String>,
+) {
+    let interval = EDIT_INTERVAL;
+    let mut last = Instant::now() - interval;
+    let mut shown = String::new();
+    while let Some(snapshot) = rx.recv().await {
+        if last.elapsed() < interval || snapshot == shown {
+            continue;
+        }
+        last = Instant::now();
+        shown = snapshot.clone();
+        let _ = edit_text(&client, &cfg, chat_id, msg_id, &snapshot).await;
+    }
+}
+
+/// Replace the streamed placeholder with the final text, spilling any
+/// overflow into follow-up messages.
+async fn finalize(
+    client: &reqwest::Client,
+    cfg: &Config,
+    chat_id: i64,
+    msg_id: i64,
+    reply: &str,
+) -> Result<(), String> {
+    let text = if reply.trim().is_empty() {
+        "(no output)".to_string()
+    } else {
+        reply.to_string()
+    };
+    let parts = chunk(&text, MAX_LEN);
+    // Best effort: a failed edit (e.g. "message is not modified") is harmless.
+    let _ = edit_text(client, cfg, chat_id, msg_id, &parts[0]).await;
+    for part in &parts[1..] {
+        send_message_id(client, cfg, chat_id, part).await?;
+    }
+    Ok(())
+}
+
+async fn send_message_id(
+    client: &reqwest::Client,
+    cfg: &Config,
+    chat_id: i64,
+    text: &str,
+) -> Result<i64, String> {
+    let url = format!("{}/sendMessage", base(cfg));
+    let resp = client
+        .post(&url)
+        .json(&json!({ "chat_id": chat_id, "text": text }))
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    let value: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
+    value["result"]["message_id"]
+        .as_i64()
+        .ok_or_else(|| format!("unexpected reply: {value}"))
+}
+
+async fn edit_text(
+    client: &reqwest::Client,
+    cfg: &Config,
+    chat_id: i64,
+    msg_id: i64,
+    text: &str,
+) -> Result<(), String> {
+    let url = format!("{}/editMessageText", base(cfg));
+    let resp = client
+        .post(&url)
+        .json(&json!({ "chat_id": chat_id, "message_id": msg_id, "text": text }))
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    if resp.status().is_success() {
+        Ok(())
+    } else {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        Err(format!("edit {status}: {body}"))
+    }
 }
 
 /// Split text into chunks of at most `n` characters (Telegram caps at 4096).

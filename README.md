@@ -19,6 +19,9 @@ be: a small, loyal helper.
 - **No sub-agents.**
 - **Background work via systemd.** There is no built-in scheduler. Timers call
   the binary in one-shot mode (`thegan --once "<prompt>"`).
+- **Replies stream.** The model's text is edited into the Telegram message as
+  it arrives, throttled to about one edit per second; the final answer is
+  written in one last edit.
 
 The one thing it does more than "minimal": it **compacts** the history with an
 extra model call once the context grows large, so long turns keep working.
