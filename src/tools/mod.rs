@@ -8,6 +8,12 @@ mod write;
 
 use serde_json::{json, Value};
 
+/// Model-facing output caps. Without these a single log dump or `tail -c`
+/// blows the context window and forces repeated compactions, which lose the
+/// very details the answer needs. Mirrors Pi's limits.
+const MAX_OUTPUT_LINES: usize = 2000;
+const MAX_OUTPUT_BYTES: usize = 50 * 1024;
+
 pub struct ToolRegistry;
 
 impl ToolRegistry {
@@ -97,14 +103,91 @@ impl ToolRegistry {
             Ok(v) => v,
             Err(e) => return format!("error: invalid JSON arguments: {e}"),
         };
-        match name {
+        let raw = match name {
             "bash" => bash::run(&value),
             "read" => read::run(&value),
             "write" => write::run(&value),
             "edit" => edit::run(&value),
             "grep" => grep::run(&value),
             other => format!("error: unknown tool '{other}'"),
-        }
+        };
+        // bash keeps the tail (errors live at the bottom); the rest keep the head.
+        cap(&raw, name == "bash")
+    }
+}
+
+/// Trim tool output to the line and byte caps, keeping the chosen end and
+/// saying so, so the model knows it is not seeing everything.
+fn cap(text: &str, from_end: bool) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let total = lines.len();
+    let (kept, dropped): (Vec<&str>, usize) = if from_end {
+        let start = total.saturating_sub(MAX_OUTPUT_LINES);
+        (lines[start..].to_vec(), start)
+    } else {
+        let end = total.min(MAX_OUTPUT_LINES);
+        (lines[..end].to_vec(), total - end)
+    };
+
+    let mut truncated = dropped > 0;
+    let mut body = kept.join("\n");
+    if body.len() > MAX_OUTPUT_BYTES {
+        truncated = true;
+        body = if from_end {
+            let start = floor_boundary(&body, body.len() - MAX_OUTPUT_BYTES);
+            body[start..].to_string()
+        } else {
+            let end = floor_boundary(&body, MAX_OUTPUT_BYTES);
+            body[..end].to_string()
+        };
+    }
+
+    if !truncated {
+        return body;
+    }
+    if from_end {
+        format!("[showing the end of the output; {total} lines total]\n…\n{body}")
+    } else {
+        format!("{body}\n…\n[output truncated; {total} lines total]")
+    }
+}
+
+fn floor_boundary(s: &str, mut i: usize) -> usize {
+    while i > 0 && !s.is_char_boundary(i) {
+        i -= 1;
+    }
+    i
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{cap, MAX_OUTPUT_BYTES};
+
+    fn big() -> String {
+        (1..=5000)
+            .map(|i| i.to_string())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    #[test]
+    fn keeps_tail_with_marker() {
+        let out = cap(&big(), true);
+        assert!(out.ends_with("5000"));
+        assert!(out.contains("lines total"));
+        assert!(out.len() <= MAX_OUTPUT_BYTES + 256);
+    }
+
+    #[test]
+    fn keeps_head_with_marker() {
+        let out = cap(&big(), false);
+        assert!(out.starts_with("1\n"));
+        assert!(out.contains("output truncated"));
+    }
+
+    #[test]
+    fn passes_small_through() {
+        assert_eq!(cap("hello\nworld", true), "hello\nworld");
     }
 }
 

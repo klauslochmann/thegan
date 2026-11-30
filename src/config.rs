@@ -23,6 +23,9 @@ Rules:
 - Change or delete nothing without saying so first; prefer read-only commands
   unless the user asks for a change.
 - Read a file before editing it.
+- Use read to examine a file instead of cat or sed.
+- Tool output is capped (about 2000 lines / 50 KB); narrow commands with grep,
+  head or tail instead of dumping whole files or logs.
 - Skip narration: do not preface with "let me check". Act, then report.
 - Be concise. This is a chat: short plain-text answers, no markdown tables.
 - Answer in the user's language.

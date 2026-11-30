@@ -14,6 +14,9 @@ be: a small, loyal helper.
   `sendMessage`, hand-rolled against the Bot API.
 - **No security layer.** Every tool is always enabled. Run it in a place you
   trust; do not expose it.
+- **Capped tool output.** Tool results are trimmed to ~2000 lines / 50 KB and
+  `bash` is killed after `THEGAN_BASH_TIMEOUT` seconds, so one huge command
+  cannot blow up the context or wedge the agent.
 - **No memory.** Conversation history lives in RAM only and dies with the
   process. No database. The only file it writes is a one-integer cursor
   (`$XDG_STATE_HOME/thegan/offset`) so that a restart resumes the Telegram
@@ -50,6 +53,7 @@ key, one model string.
 | `THEGAN_PROMPT` | no | built-in |
 | `THEGAN_MAX_TURNS` | no | `50` |
 | `THEGAN_COMPACT_AT` | no | `24000` |
+| `THEGAN_BASH_TIMEOUT` | no | `60` (seconds) |
 | `THEGAN_LOG` | no | `info` (`quiet`/`info`/`debug`) |
 
 ## Usage
