@@ -114,7 +114,7 @@ same for all four. Endpoints can be pointed at a proxy or a mock with
 | `THEGAN_CURATE_AUTO` | no | `1` (`--curate` updates `core.md` fully automatically; `0` stages `core.candidate.md` for `/approve`) |
 | `THEGAN_PROMPT` | no | built-in |
 | `THEGAN_MAX_TURNS` | no | `50` |
-| `THEGAN_COMPACT_AT` | no | `24000` |
+| `THEGAN_COMPACT_AT` | no | `100000` |
 | `THEGAN_BASH_TIMEOUT` | no | `60` (seconds) |
 | `TAVILY_API_KEY` | no | — (enables the Tavily backend) |
 | `THEGAN_TAVILY_URL` | no | `https://api.tavily.com/search` (endpoint override) |

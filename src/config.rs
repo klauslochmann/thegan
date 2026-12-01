@@ -193,7 +193,7 @@ impl Config {
             system_prompt: env::var("THEGAN_PROMPT")
                 .unwrap_or_else(|_| DEFAULT_SYSTEM_PROMPT.to_string()),
             max_turns: (env_usize("THEGAN_MAX_TURNS", 50) as u32).max(1),
-            compact_threshold: (env_usize("THEGAN_COMPACT_AT", 24_000) as u64).max(1),
+            compact_threshold: (env_usize("THEGAN_COMPACT_AT", 100_000) as u64).max(1),
             utility_model: env::var("THEGAN_UTILITY_MODEL")
                 .unwrap_or_else(|_| "google/gemma-4-26b-a4b-it".to_string()),
             summary_interval: env_usize("THEGAN_SUMMARY_INTERVAL", 15).max(5) as u64,

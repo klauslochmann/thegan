@@ -171,7 +171,7 @@ snapshots older than 30 days — shall I?
 
 <span class="g">thegan ›</span> Done. 14 GB freed, rerun succeeded.
 
-<span class="c">anthropic/… · t580 · [##------] 5.1k/24k
+<span class="c">anthropic/… · t580 · [#-------] 5.1k/100k
  11 s · 3 calls · $0.0042</span></pre></div></div></section>
 
 <section id="raspberry-pi" aria-labelledby="pi"><div class="wrap two">
@@ -253,7 +253,7 @@ ENV = [
 ("THEGAN_MAX_TOKENS","no","4096","Token cap; Anthropic requires it, Gemini uses it when set."),
 ("THEGAN_UTILITY_MODEL","no","google/gemma-4-26b-a4b-it","Cheap model for live status summaries; empty disables them."),
 ("THEGAN_MAX_TURNS","no","50","Hard cap on tool-call turns per message."),
-("THEGAN_COMPACT_AT","no","24000","Token threshold that triggers history compaction."),
+("THEGAN_COMPACT_AT","no","100000","Token threshold that triggers history compaction."),
 ("THEGAN_BASH_TIMEOUT","no","60","Seconds before a bash tool call is killed."),
 ("THEGAN_TURN_TIMEOUT","no","300","Seconds before a stuck turn is force-stopped."),
 ("THEGAN_STREAM_STALL","no","60","Seconds before a stalled model stream is aborted."),
