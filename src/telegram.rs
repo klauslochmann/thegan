@@ -585,7 +585,22 @@ async fn run_turn(
     let mut snapshot = String::new();
     let tx_text = tx.clone();
     let tx_tool = tx.clone();
+    // Tool labels are collected here; a utility model turns them into one
+    // human-readable status line every `summary_interval` seconds.
+    let use_summary = !cfg.utility_model.is_empty();
+    let pending: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let answering = Arc::new(AtomicBool::new(false));
+    let _summarizer = AbortOnDrop(tokio::spawn(summary_loop(
+        cfg.clone(),
+        text.clone(),
+        pending.clone(),
+        answering.clone(),
+        tx.clone(),
+        use_summary,
+    )));
     drop(tx);
+    let answering_cb = answering.clone();
+    let pending_cb = pending.clone();
 
     let mut a = agent.lock().await;
     let outcome = tokio::select! {
@@ -593,10 +608,21 @@ async fn run_turn(
             &text,
             |delta| {
                 snapshot.push_str(delta);
+                answering_cb.store(true, Ordering::Relaxed);
                 let _ = tx_text.try_send(snapshot.clone());
             },
             |label| {
-                let _ = tx_tool.try_send(format!("⚙ {label}"));
+                if use_summary {
+                    if let Ok(mut p) = pending_cb.lock() {
+                        let first = p.is_empty();
+                        p.push(label.to_string());
+                        if first && p.len() == 1 {
+                            let _ = tx_tool.try_send("⚙ Arbeite …".to_string());
+                        }
+                    }
+                } else {
+                    let _ = tx_tool.try_send(format!("⚙ {label}"));
+                }
             },
             &cancel,
         ) => Some(r),
@@ -609,6 +635,7 @@ async fn run_turn(
     // the borrows would otherwise do) deadlocks here forever.
     drop(tx_text);
     drop(tx_tool);
+    drop(_summarizer); // holds a sender; abort before waiting for the editor
 
     if tokio::time::timeout(Duration::from_secs(10), &mut editor)
         .await
@@ -806,6 +833,71 @@ async fn send_chat_action(
         .await
         .map_err(|e| e.to_string())?;
     Ok(())
+}
+
+/// Every `summary_interval` seconds, summarise the tool calls collected since
+/// the last tick with the utility model and push the result as a status line.
+/// Silent while no new calls arrived, and stops once the answer streams.
+async fn summary_loop(
+    cfg: Config,
+    request: String,
+    pending: Arc<std::sync::Mutex<Vec<String>>>,
+    answering: Arc<AtomicBool>,
+    tx: mpsc::Sender<String>,
+    enabled: bool,
+) {
+    if !enabled {
+        return;
+    }
+    let provider = crate::agent::Provider::new(&cfg.openrouter_key, &cfg.utility_model);
+    let mut previous = String::new();
+    loop {
+        tokio::time::sleep(Duration::from_secs(cfg.summary_interval)).await;
+        if answering.load(Ordering::Relaxed) {
+            return;
+        }
+        let batch: Vec<String> = match pending.lock() {
+            Ok(mut p) => std::mem::take(&mut *p),
+            Err(_) => return,
+        };
+        if batch.is_empty() {
+            continue;
+        }
+        let calls = batch
+            .iter()
+            .map(|l| format!("- {l}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let prompt = format!(
+            "User request:\n{}\n\nPrevious status: {}\n\nTool calls since then:\n{}",
+            crate::log::snippet(&request, 400),
+            if previous.is_empty() { "(none)" } else { &previous },
+            calls
+        );
+        let msgs = vec![
+            crate::agent::Message::system(
+                "You write a one-line live status for a chat user while an agent works. \
+Summarise the tool calls in plain, human-readable language, in the language of the user request. \
+Max 120 characters, present tense, no commands, no paths unless essential, no markdown, no quotes. \
+Output only the status line.",
+            ),
+            crate::agent::Message::user(&prompt),
+        ];
+        let line = match tokio::time::timeout(Duration::from_secs(20), provider.complete(&msgs, &[])).await {
+            Ok(Ok((m, _))) => m.content.unwrap_or_default().trim().replace('\n', " "),
+            _ => String::new(),
+        };
+        if answering.load(Ordering::Relaxed) {
+            return;
+        }
+        let line = if line.is_empty() {
+            format!("{} Tool-Aufrufe …", batch.len())
+        } else {
+            crate::log::snippet(&line, 160)
+        };
+        previous = line.clone();
+        let _ = tx.send(format!("⚙ {line}")).await;
+    }
 }
 
 /// Continuously edit the placeholder down to the latest snapshot, throttled.

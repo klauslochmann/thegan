@@ -70,6 +70,11 @@ pub struct Config {
     pub max_turns: u32,
     /// Approximate token budget before the history is compacted.
     pub compact_threshold: u64,
+    /// Cheap model that summarises tool calls for the Telegram status line
+    /// (`THEGAN_UTILITY_MODEL`; empty disables and shows raw labels).
+    pub utility_model: String,
+    /// Seconds between tool-call summaries (`THEGAN_SUMMARY_INTERVAL`).
+    pub summary_interval: u64,
     /// Two-tier memory settings (core profile + episodic log).
     pub memory: MemoryConfig,
 }
@@ -115,6 +120,9 @@ impl Config {
                 .unwrap_or_else(|_| DEFAULT_SYSTEM_PROMPT.to_string()),
             max_turns: env_usize("THEGAN_MAX_TURNS", 50) as u32,
             compact_threshold: env_usize("THEGAN_COMPACT_AT", 24_000) as u64,
+            utility_model: env::var("THEGAN_UTILITY_MODEL")
+                .unwrap_or_else(|_| "google/gemma-4-26b-a4b-it".to_string()),
+            summary_interval: env_usize("THEGAN_SUMMARY_INTERVAL", 30).max(5) as u64,
             memory: MemoryConfig::from_env(),
         })
     }
