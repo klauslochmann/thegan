@@ -246,16 +246,26 @@ pub async fn serve(cfg: &Config, agent: &mut Agent) -> Result<(), String> {
             let (tx, rx) = mpsc::channel::<String>(64);
             let editor = tokio::spawn(edit_loop(cfg.clone(), client.clone(), chat_id, msg_id, rx));
 
+            // Two kinds of updates share the placeholder message: the answer as
+            // it streams, and a short "⚙ tool …" line while a tool runs.
             let mut snapshot = String::new();
+            let tx_text = tx.clone();
+            let tx_tool = tx.clone();
+            drop(tx);
             let result = agent
-                .run_turn_stream(&text, |delta| {
-                    snapshot.push_str(delta);
-                    let _ = tx.try_send(snapshot.clone());
-                })
+                .run_turn_stream(
+                    &text,
+                    |delta| {
+                        snapshot.push_str(delta);
+                        let _ = tx_text.try_send(snapshot.clone());
+                    },
+                    |label| {
+                        let _ = tx_tool.try_send(format!("⚙ {label}"));
+                    },
+                )
                 .await;
 
             typing.abort();
-            drop(tx);
             let _ = editor.await;
 
             let reply = result.unwrap_or_else(|e| {
@@ -408,7 +418,10 @@ async fn edit_loop(
     let mut last = Instant::now() - interval;
     let mut shown = String::new();
     while let Some(snapshot) = rx.recv().await {
-        if last.elapsed() < interval || snapshot == shown {
+        // Tool-status lines ("⚙ …") are shown immediately; streamed answer
+        // text is throttled to about one edit per second.
+        let is_status = snapshot.starts_with('⚙');
+        if !is_status && (last.elapsed() < interval || snapshot == shown) {
             continue;
         }
         last = Instant::now();

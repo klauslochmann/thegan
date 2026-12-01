@@ -110,7 +110,7 @@ impl Agent {
                 self.maybe_compact(usage.total_tokens).await?;
             }
 
-            if let Some(result) = self.absorb(msg) {
+            if let Some(result) = self.absorb(msg, &mut |_| {}) {
                 return Ok(result);
             }
         }
@@ -118,11 +118,14 @@ impl Agent {
         Err(self.exhausted())
     }
 
-    /// Like [`run_turn`], but forwards text deltas to `on_text` as they stream.
-    pub async fn run_turn_stream<F: FnMut(&str)>(
+    /// Like [`run_turn`], but forwards text deltas to `on_text` and a short
+    /// label for every tool call ("bash …", "read …") to `on_tool`, as they
+    /// happen — the Telegram layer uses it to show what is running.
+    pub async fn run_turn_stream<F: FnMut(&str), G: FnMut(&str)>(
         &mut self,
         user_input: &str,
         mut on_text: F,
+        mut on_tool: G,
     ) -> Result<String, String> {
         self.refresh_memory();
         self.history.push(Message::user(user_input));
@@ -139,7 +142,7 @@ impl Agent {
                 self.maybe_compact(usage.total_tokens).await?;
             }
 
-            if let Some(result) = self.absorb(msg) {
+            if let Some(result) = self.absorb(msg, &mut on_tool) {
                 return Ok(result);
             }
         }
@@ -149,16 +152,18 @@ impl Agent {
 
     /// Handle one assistant message: either run its tool calls (returning
     /// `None`, so the loop continues) or finish with its text.
-    fn absorb(&mut self, msg: Message) -> Option<String> {
+    fn absorb(&mut self, msg: Message, on_tool: &mut dyn FnMut(&str)) -> Option<String> {
         match msg.tool_calls.clone() {
             Some(calls) if !calls.is_empty() => {
                 self.history.push(msg);
                 for call in &calls {
-                    crate::info!(
-                        "→ {} {}",
+                    let label = format!(
+                        "{} {}",
                         call.function.name,
-                        crate::log::snippet(&call.function.arguments, 200)
+                        crate::log::snippet(&call.function.arguments, 120)
                     );
+                    crate::info!("→ {label}");
+                    on_tool(&label);
                     let result = self.call_tool(&call.function.name, &call.function.arguments);
                     crate::debug!("  ↳ {} bytes returned", result.len());
                     self.history.push(Message::tool(&call.id, &result));
