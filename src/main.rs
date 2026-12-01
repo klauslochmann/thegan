@@ -41,9 +41,16 @@ async fn run() -> Result<(), String> {
             telegram::send_message(&cfg, &reply).await?;
         }
         // Fold the log + staged proposals into a fresh core profile. Meant to
-        // be run from a systemd timer; needs no Telegram connection.
+        // be run from a systemd timer; needs no Telegram connection. Cheap on a
+        // tight schedule: unless `--force` is given it exits before any model
+        // call when nothing has been staged in `core.proposed.md`.
         Some("--curate") => {
+            let force = std::env::args().any(|a| a == "--force");
             let mem = Memory::new(cfg.memory.clone());
+            if !force && !mem.needs_curation() {
+                crate::info!("memory: no staged proposals; skipping curation");
+                return Ok(());
+            }
             let provider = agent::Provider::new(&cfg.openrouter_key, &cfg.model);
             let report = mem.curate(&provider).await?;
             crate::info!("memory: {report}");

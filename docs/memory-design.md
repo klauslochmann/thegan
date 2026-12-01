@@ -84,14 +84,17 @@ The core is **never** rewritten inline. Both distillation and `/promote` write
 to `core.proposed.md`, and a scheduled job folds everything back:
 
 ```sh
-thegan --curate     # one model call; rewrites core.md, clears proposals
+thegan --curate          # one model call; rewrites core.md, clears proposals
+thegan --curate --force  # run even when nothing has been staged
 ```
 
 `--curate` reads the staged proposals plus recent log entries, asks the model
 for a fresh, deduplicated profile under the byte budget, writes `core.md`
-atomically (temp file + rename) and clears the proposals. Run it from a timer
-(`contrib/thegan-memory.timer`) so the profile is reviewed on a schedule rather
-than mutated mid-conversation.
+atomically (temp file + rename) and clears the proposals. When
+`core.proposed.md` is empty it exits **before** any model call, so the timer
+(`contrib/thegan-memory.timer`, hourly) costs nothing until there is something
+to fold in — keeping the profile reviewed on a schedule rather than mutated
+mid-conversation.
 
 ## Bounds and failure modes
 

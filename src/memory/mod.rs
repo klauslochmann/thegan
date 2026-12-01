@@ -221,6 +221,13 @@ impl Memory {
         Ok(added)
     }
 
+    /// True when there are staged proposals worth folding into the profile.
+    /// Lets the `--curate` job run cheaply on a tight schedule: it exits before
+    /// spending a model call when nothing has been staged.
+    pub fn needs_curation(&self) -> bool {
+        self.cfg.enabled && !store::read_proposed(&self.cfg.dir).trim().is_empty()
+    }
+
     /// Fold the log + staged proposals into a fresh core profile.
     /// Backs `thegan --curate` (a systemd job). One model call.
     pub async fn curate(&self, provider: &Provider) -> Result<String, String> {
@@ -544,6 +551,17 @@ mod tests {
         let m = Memory::new(cfg(dir.clone()));
         let msg = m.core_message().unwrap();
         assert!(msg.content.unwrap().contains("name is Klaus"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn needs_curation_tracks_proposals() {
+        let dir = tmp("needs");
+        let _ = std::fs::remove_dir_all(&dir);
+        let m = Memory::new(cfg(dir.clone()));
+        assert!(!m.needs_curation());
+        store::append_proposed(&dir, "- candidate fact").unwrap();
+        assert!(m.needs_curation());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

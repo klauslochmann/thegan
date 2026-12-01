@@ -2,9 +2,11 @@
 Description=Curate Thegan's memory profile on a schedule
 
 [Timer]
-OnCalendar=daily
+# Hourly, but the job exits before any model call unless something has been
+# staged in core.proposed.md — so this is near-free until there are candidates.
+OnCalendar=hourly
 Persistent=true
-RandomizedDelaySec=1h
+RandomizedDelaySec=10min
 
 [Install]
 WantedBy=timers.target

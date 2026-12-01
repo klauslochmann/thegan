@@ -73,7 +73,8 @@ thegan --serve
 # one turn, result pushed to THEGAN_CHAT (for systemd timers)
 thegan --once "summarize the last backup log"
 
-# fold the log + staged proposals into a fresh core profile (systemd timer)
+# fold the log + staged proposals into a fresh core profile (systemd timer);
+# exits without a model call when nothing is staged, unless --force is given
 thegan --curate
 ```
 
@@ -86,12 +87,13 @@ Two files under `$THEGAN_MEMORY_DIR` (default `~/.local/share/thegan/`):
   it is re-read at the start of each turn.
 - `log.jsonl` — one JSON object per line (`id`, `ts`, `text`, `tags`, `src`,
   `pinned`), searchable on demand.
-
 The agent reaches the log through the `memory` tool (`search`, `add`, `list`,
 `pin`, `forget`, `promote`). The **core is never rewritten automatically**:
 distillation and `/new` stage suggestions into `core.proposed.md`, which
 `thegan --curate` folds back into `core.md` (ideally from a timer, so the
-always-injected layer stays small and reviewed). When the log exceeds
+always-injected layer stays small and reviewed). `--curate` exits before any
+model call when nothing has been staged, so the timer can run hourly for
+almost nothing; pass `--force` to run regardless. When the log exceeds
 `THEGAN_LOG_MAX` lines, the oldest non-pinned entries are rotated into
 `log.1.jsonl`.
 
