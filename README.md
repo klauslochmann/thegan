@@ -12,7 +12,10 @@ be: a small, loyal helper.
   tool calls, a hard `max_turns` cap.
 - **Telegram only.** The whole interface is `getUpdates` long-polling plus
   `sendMessage`, hand-rolled against the Bot API.
-- **No security layer.** Every tool is always enabled. Run it in a place you
+- **No tool permission layer.** Every tool is always enabled, but only the chat
+  in `THEGAN_CHAT` may talk to the bot (startup fails if it is missing or
+  malformed; `THEGAN_ALLOW_ANY=1` opts out). Stale Telegram messages
+  (`THEGAN_MAX_AGE`) are dropped. Run it in a place you
   trust; do not expose it.
 - **Capped tool output.** Tool results are trimmed to ~2000 lines / 50 KB and
   `bash` is killed after `THEGAN_BASH_TIMEOUT` seconds, so one huge command
@@ -118,13 +121,17 @@ Two files under `$THEGAN_MEMORY_DIR` (default `~/.local/share/thegan/`):
 - `log.jsonl` — one JSON object per line (`id`, `ts`, `text`, `tags`, `src`,
   `pinned`), searchable on demand.
 The agent reaches the log through the `memory` tool (`search`, `add`, `list`,
-`pin`, `forget`, `promote`). The **core is rewritten automatically** by `--curate` (set `THEGAN_CURATE_AUTO=0` to stage `core.candidate.md` for `/approve` instead):
-distillation and `/new` stage suggestions into `core.proposed.md`, which
-`thegan --curate` folds back into `core.md` (ideally from a timer, so the
-always-injected layer stays small and reviewed). `--curate` exits before any
-model call when nothing has been staged, so the timer can run hourly for
-almost nothing; pass `--force` to run regardless. When the log exceeds
-`THEGAN_LOG_MAX` lines, the oldest non-pinned entries are rotated into
+`pin`, `forget`, `promote`; `forget` takes an exact id). Distillation and `/new`
+stage suggestions into `core.proposed.md`; `thegan --curate` (hourly systemd
+timer) folds them, plus pinned and recent log entries, into a fresh `core.md`.
+**This is fully automatic** — no approval step. Set `THEGAN_CURATE_AUTO=0` if
+you prefer review: `--curate` then writes `core.candidate.md` and `/approve`
+(or `/reject`) decides. `--curate` exits before any model call when nothing has
+been staged, so the timer costs almost nothing; pass `--force` to run
+regardless. All read-modify-write access to the memory files is serialised with
+a file lock, and proposals are taken atomically, so the service, the curate job
+and background distillation cannot lose each other's writes. When the log
+exceeds `THEGAN_LOG_MAX` lines, the oldest non-pinned entries are rotated into
 `log.1.jsonl`.
 
 Durable facts are mined at the three points where history would otherwise be

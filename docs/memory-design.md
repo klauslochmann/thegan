@@ -84,17 +84,19 @@ The core is **never** rewritten inline. Both distillation and `/promote` write
 to `core.proposed.md`, and a scheduled job folds everything back:
 
 ```sh
-thegan --curate          # one model call; rewrites core.md, clears proposals
+thegan --curate          # one model call; rewrites core.md, consumes proposals
 thegan --curate --force  # run even when nothing has been staged
 ```
 
 `--curate` reads the staged proposals plus recent log entries, asks the model
 for a fresh, deduplicated profile under the byte budget, writes `core.md`
-atomically (temp file + rename) and clears the proposals. When
+atomically (temp file + rename) and consumes the proposals. The proposals are
+moved away up front (so lines appended during the model call are kept) and put
+back if the run fails. With `THEGAN_CURATE_AUTO=0` the result goes to
+`core.candidate.md` instead and needs `/approve`. When
 `core.proposed.md` is empty it exits **before** any model call, so the timer
 (`contrib/thegan-memory.timer`, hourly) costs nothing until there is something
-to fold in — keeping the profile reviewed on a schedule rather than mutated
-mid-conversation.
+to fold in — the profile changes on a schedule rather than mid-conversation.
 
 ## Bounds and failure modes
 
@@ -105,19 +107,22 @@ mid-conversation.
   entries are always kept.
 - **Missing / unreadable files**: treated as empty. A corrupt JSONL line is
   skipped, not fatal.
-- **Concurrency**: the log is appended with `O_APPEND` (a short line is
-  atomic), and `core.md` is replaced atomically, so a `--curate` run next to a
-  running `--serve` cannot tear a file.
+- **Concurrency**: every read-modify-write (add, forget, pin, promote, log
+  rotation, proposal take/restore, core replace) runs under an exclusive
+  `flock` on `<memory dir>/.lock`; files are replaced atomically. A `--curate`
+  run next to a running `--serve` can neither tear a file nor lose writes.
 - **Trust**: the model can write the log and stage core proposals, so both are
-  fenced as *data*. Reviewing `core.proposed.md` (via `--curate` or by hand) is
-  the checkpoint that keeps the always-injected layer honest.
+  fenced as *data* in the curation prompt. Curation is automatic by default;
+  content seen via tools can therefore reach the injected profile. Set
+  `THEGAN_CURATE_AUTO=0` to put `/approve` back as a checkpoint.
 
 ## Why not more
 
 - **No embeddings / vector DB**: a new dependency and a service for marginal
-  recall on a personal corpus. Substring search + a curated core covers it.
-- **No automatic core writes**: the injected layer is the highest-leverage
-  surface; making it review-gated avoids silent drift.
+  recall on a personal corpus. Multi-term search (ranked by matching terms) + a curated core covers it.
+- **Review gate is optional**: the injected layer is the highest-leverage
+  surface, but day-to-day use favours full automation, so curation applies
+  directly (`THEGAN_CURATE_AUTO=0` restores review).
 - **One file each**: diffable, greppable, trivially backed up, and replaceable
   with a single `rm`.
 
