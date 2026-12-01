@@ -68,6 +68,9 @@ footer .wrap{display:flex;justify-content:space-between;flex-wrap:wrap;gap:18px}
 article{max-width:800px;margin:0 auto;padding:60px 24px 40px}article h1{font-size:clamp(34px,5vw,52px);letter-spacing:-1px}
 article h2{margin-top:48px;font-size:30px}article p,article li{color:#c4cde6}article .crumbs{color:var(--mut);font-size:14px;margin-bottom:12px}
 article pre{background:#05070d;border:1px solid var(--line);border-radius:12px;padding:16px;overflow-x:auto;font-size:14px}
+.cpw{position:relative}.cpw>pre{padding-right:96px!important}
+.cpb{position:absolute;top:10px;right:10px;background:#1a2342;color:var(--fg);border:1px solid var(--line);border-radius:8px;padding:6px 12px;font:600 13px/1 -apple-system,"Segoe UI",sans-serif;cursor:pointer}
+.cpb:hover{background:#243059}.cpb.ok{color:var(--acc2);border-color:var(--acc2)}
 @media(max-width:860px){.grid{grid-template-columns:1fr}.two{grid-template-columns:1fr}.stats{grid-template-columns:repeat(2,1fr)}nav a:not(.gh){display:none}.hero{padding:64px 0 48px}}
 @media(prefers-reduced-motion:no-preference){.btn{transition:transform .15s}}
 """
@@ -136,7 +139,7 @@ def home():
 <span class="pill"><b>Built for Raspberry Pi</b> · Rust · MIT OR Apache-2.0</span>
 <h1>A tiny agent.<br><em>Loyal. Fast. Yours.</em></h1>
 <p class="lead">Thegan is an AI agent that lives in Telegram and feels at home on a Raspberry Pi: a single static binary, about 2&nbsp;MB of RAM at idle, no runtime, no database, no Docker.</p>
-<div class="term" style="max-width:640px;margin:0 auto 26px"><pre>curl -fsSL https://thegan.klauslochmann.com/install.sh | sh</pre></div>
+<div class="term" style="max-width:640px;margin:0 auto 26px"><pre class="cp">curl -fsSL https://thegan.klauslochmann.com/install.sh | sh</pre></div>
 <div class="cta"><a class="btn p" href="#raspberry-pi">Why Raspberry Pi</a><a class="btn" href="{REPO}" rel="noopener">View on GitHub ↗</a></div>
 <div class="stats">
 <div class="stat"><b>1.9 MB</b><span>static ARMv7 binary</span></div>
@@ -191,11 +194,11 @@ thegan: installed to ~/.local/bin/thegan
 <section class="alt" id="install" aria-labelledby="i"><div class="wrap"><h2 id="i">Running in five minutes</h2>
 <p class="sub">On a Raspberry Pi or any Linux box. You need a Telegram bot token and an OpenRouter API key. No Rust toolchain required.</p>
 <div class="steps">
-<div class="card"><h3>Install</h3><p>One line, prebuilt static binary for Linux and macOS (x86_64 and arm64), checksum-verified:</p><div class="term" style="margin-top:14px"><pre>curl -fsSL https://thegan.klauslochmann.com/install.sh | sh</pre></div><p style="margin-top:14px">Prefer to build it yourself? <code>cargo install --git {REPO}</code> works too. Binaries are also on the <a href="{REPO}/releases/latest" rel="noopener">releases page</a>.</p></div>
-<div class="card"><h3>Configure</h3><p>Create a bot with <a href="https://t.me/BotFather" rel="noopener nofollow">@BotFather</a>, then put the two secrets and your chat ID into <code>~/.config/thegan/env</code>.</p><div class="term" style="margin-top:14px"><pre>TELEGRAM_TOKEN=123456:ABC…
+<div class="card"><h3>Install</h3><p>One line, prebuilt static binary for Linux and macOS (x86_64 and arm64), checksum-verified:</p><div class="term" style="margin-top:14px"><pre class="cp">curl -fsSL https://thegan.klauslochmann.com/install.sh | sh</pre></div><p style="margin-top:14px">Prefer to build it yourself? <code>cargo install --git {REPO}</code> works too. Binaries are also on the <a href="{REPO}/releases/latest" rel="noopener">releases page</a>.</p></div>
+<div class="card"><h3>Configure</h3><p>Create a bot with <a href="https://t.me/BotFather" rel="noopener nofollow">@BotFather</a>, then put the two secrets and your chat ID into <code>~/.config/thegan/env</code>.</p><div class="term" style="margin-top:14px"><pre class="cp">TELEGRAM_TOKEN=123456:ABC…
 OPENROUTER_API_KEY=sk-or-…
 THEGAN_CHAT=&lt;your chat id&gt;</pre></div></div>
-<div class="card"><h3>Run</h3><p>Start the listener — or install the provided systemd user unit to keep it running.</p><div class="term" style="margin-top:14px"><pre>thegan --serve
+<div class="card"><h3>Run</h3><p>Start the listener — or install the provided systemd user unit to keep it running.</p><div class="term" style="margin-top:14px"><pre class="cp">thegan --serve
 <span class="c"># background job, result pushed to your chat</span>
 thegan --once "summarize the last backup log"</pre></div></div>
 </div><p style="margin-top:26px;color:var(--mut)">All settings are listed in the <a href="/docs.html">documentation</a>.</p></div></section>
@@ -217,7 +220,7 @@ thegan --once "summarize the last backup log"</pre></div></div>
 <section aria-labelledby="n"><div class="wrap" style="text-align:center"><h2 id="n">Meet your thegan.</h2>
 <p class="lead" style="margin-bottom:28px">Free, open source and small enough to read in an evening.</p>
 <div class="cta"><a class="btn p" href="{REPO}" rel="noopener">Star on GitHub ↗</a><a class="btn" href="/docs.html">Read the docs</a></div></div></section>
-</main>{FOOT}</body></html>"""
+</main>{FOOT}<script>document.querySelectorAll("pre.cp,article pre").forEach(function(p){var w=document.createElement("div");w.className="cpw";p.parentNode.insertBefore(w,p);w.appendChild(p);var b=document.createElement("button");b.type="button";b.className="cpb";b.textContent="Copy";b.setAttribute("aria-label","Copy to clipboard");b.onclick=function(){var t=p.innerText.replace(/\s+$/,"");var d=function(){b.textContent="Copied ✓";b.classList.add("ok");setTimeout(function(){b.textContent="Copy";b.classList.remove("ok")},1800)};if(navigator.clipboard&&window.isSecureContext){navigator.clipboard.writeText(t).then(d)}else{var a=document.createElement("textarea");a.value=t;document.body.appendChild(a);a.select();document.execCommand("copy");a.remove();d()}};w.appendChild(b)});</script></body></html>"""
 
 ENV = [
 ("TELEGRAM_TOKEN","yes","—","Bot token from @BotFather."),
@@ -278,7 +281,7 @@ Restart=always</pre>
 <h2 id="security">Security model</h2>
 <p>There is no tool permission layer: every tool is always enabled. Safety comes from the single allowed chat, dropping stale messages, capped tool output, and a system prompt that requires confirmation before state changes. Run Thegan on a machine you trust and do not expose it.</p>
 <p><a href="/memory.html">Read how memory works →</a></p>
-</article>{FOOT}</body></html>"""
+</article>{FOOT}<script>document.querySelectorAll("pre.cp,article pre").forEach(function(p){var w=document.createElement("div");w.className="cpw";p.parentNode.insertBefore(w,p);w.appendChild(p);var b=document.createElement("button");b.type="button";b.className="cpb";b.textContent="Copy";b.setAttribute("aria-label","Copy to clipboard");b.onclick=function(){var t=p.innerText.replace(/\s+$/,"");var d=function(){b.textContent="Copied ✓";b.classList.add("ok");setTimeout(function(){b.textContent="Copy";b.classList.remove("ok")},1800)};if(navigator.clipboard&&window.isSecureContext){navigator.clipboard.writeText(t).then(d)}else{var a=document.createElement("textarea");a.value=t;document.body.appendChild(a);a.select();document.execCommand("copy");a.remove();d()}};w.appendChild(b)});</script></body></html>"""
 
 def memory():
     bc = {"@context":"https://schema.org","@type":"BreadcrumbList","itemListElement":[
@@ -304,7 +307,7 @@ def memory():
 <h2 id="why">Why not embeddings?</h2>
 <p>For a personal assistant with a few thousand entries, ranked multi-term substring search plus a curated core is enough — and it needs no extra service, stays inspectable, and can be replaced with a single <code>rm</code>.</p>
 <p><a href="/docs.html">Back to the documentation →</a></p>
-</article>{FOOT}</body></html>"""
+</article>{FOOT}<script>document.querySelectorAll("pre.cp,article pre").forEach(function(p){var w=document.createElement("div");w.className="cpw";p.parentNode.insertBefore(w,p);w.appendChild(p);var b=document.createElement("button");b.type="button";b.className="cpb";b.textContent="Copy";b.setAttribute("aria-label","Copy to clipboard");b.onclick=function(){var t=p.innerText.replace(/\s+$/,"");var d=function(){b.textContent="Copied ✓";b.classList.add("ok");setTimeout(function(){b.textContent="Copy";b.classList.remove("ok")},1800)};if(navigator.clipboard&&window.isSecureContext){navigator.clipboard.writeText(t).then(d)}else{var a=document.createElement("textarea");a.value=t;document.body.appendChild(a);a.select();document.execCommand("copy");a.remove();d()}};w.appendChild(b)});</script></body></html>"""
 
 def w(name, content):
     with open(os.path.join(OUT,name),"w",encoding="utf-8") as f: f.write(content)
