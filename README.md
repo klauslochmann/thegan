@@ -97,6 +97,14 @@ key, one model string.
 | `THEGAN_NEW_DISTILL` | no | `on` |
 | `THEGAN_SHUTDOWN_DISTILL` | no | `on` |
 
+## Install
+
+```sh
+curl -fsSL https://thegan.klauslochmann.com/install.sh | sh
+```
+
+Prebuilt static binaries (Linux/macOS, x86_64/arm64) are attached to every [release](https://github.com/klauslochmann/thegan/releases). Or build from source: `cargo install --git https://github.com/klauslochmann/thegan`.
+
 ## Usage
 
 ```sh

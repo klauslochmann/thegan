@@ -173,9 +173,9 @@ snapshots older than 30 days — shall I?
 </div></div></section>
 
 <section class="alt" id="install" aria-labelledby="i"><div class="wrap"><h2 id="i">Running in five minutes</h2>
-<p class="sub">You need a Telegram bot token, an OpenRouter API key and a Rust toolchain.</p>
+<p class="sub">You need a Telegram bot token and an OpenRouter API key. No Rust toolchain required.</p>
 <div class="steps">
-<div class="card"><h3>Build</h3><p>Install straight from the repository:</p><div class="term" style="margin-top:14px"><pre>cargo install --git {REPO}</pre></div></div>
+<div class="card"><h3>Install</h3><p>One line, prebuilt static binary for Linux and macOS (x86_64 and arm64), checksum-verified:</p><div class="term" style="margin-top:14px"><pre>curl -fsSL https://thegan.klauslochmann.com/install.sh | sh</pre></div><p style="margin-top:14px">Prefer to build it yourself? <code>cargo install --git {REPO}</code> works too. Binaries are also on the <a href="{REPO}/releases/latest" rel="noopener">releases page</a>.</p></div>
 <div class="card"><h3>Configure</h3><p>Create a bot with <a href="https://t.me/BotFather" rel="noopener nofollow">@BotFather</a>, then put the two secrets and your chat ID into <code>~/.config/thegan/env</code>.</p><div class="term" style="margin-top:14px"><pre>TELEGRAM_TOKEN=123456:ABC…
 OPENROUTER_API_KEY=sk-or-…
 THEGAN_CHAT=&lt;your chat id&gt;</pre></div></div>
@@ -290,6 +290,7 @@ pages=[("/","1.0"),("/docs.html","0.8"),("/memory.html","0.7")]
 w("sitemap.xml",'<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n'+"".join(f"<url><loc>{BASE}{p}</loc><lastmod>{TODAY}</lastmod><priority>{pr}</priority></url>\n" for p,pr in pages)+"</urlset>\n")
 w("robots.txt",f"User-agent: *\nAllow: /\n\nSitemap: {BASE}/sitemap.xml\n")
 w("llms.txt",f"# Thegan\n\n> A minimal, Telegram-only AI agent in Rust: own agent loop, file-based memory, OpenRouter as the only provider, systemd for background work.\n\n- [Home]({BASE}/)\n- [Documentation]({BASE}/docs.html)\n- [Memory design]({BASE}/memory.html)\n- [Source code]({REPO})\n")
+import shutil; shutil.copy(os.path.join(os.path.dirname(os.path.abspath(__file__)),"..","install.sh"),os.path.join(OUT,"install.sh"))
 w("favicon.svg",'''<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#7c9cff"/><stop offset="1" stop-color="#4ee0c0"/></linearGradient></defs><g id="i"><rect width="64" height="64" rx="15" fill="#0d1220"/><rect x="1.5" y="1.5" width="61" height="61" rx="13.5" fill="none" stroke="url(#g)" stroke-width="3"/><path d="M18 20h28M32 20v26" stroke="url(#g)" stroke-width="7" stroke-linecap="round" fill="none"/></g></svg>''')
 
 # og.png
