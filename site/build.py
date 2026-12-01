@@ -5,6 +5,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 BASE = "https://thegan.klauslochmann.com"
 REPO = "https://github.com/klauslochmann/thegan"
+VERSION = "0.3.0"
 TODAY = datetime.date.today().isoformat()
 OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "dist")
 os.makedirs(OUT, exist_ok=True)
@@ -115,6 +116,7 @@ FAQ = [
  ("Which Raspberry Pi models are supported?","Any Pi that runs Raspberry Pi OS or another Linux with systemd: Pi 2, 3, 4, 5, Zero 2 W and Pi 400. 32-bit systems use the ARMv7 build, 64-bit systems the arm64 build. The installer picks the right one automatically. The Pi Zero (ARMv6) and Pi 1 are not covered by the prebuilt binaries."),
  ("Why the name Thegan?","Thegan is the Old High German word for a retainer or sworn servant — a small, loyal helper. That is exactly the role the agent is designed for."),
  ("Which language models can Thegan use?","Thegan speaks to four vendors — OpenRouter (the default), OpenAI, Anthropic and Google. Pick one with THEGAN_PROVIDER and set that vendor's API key; the model is chosen with THEGAN_MODEL. Tool calling, streaming and the status footer work the same for all four. The default is deepseek/deepseek-v4.1-flash via OpenRouter, and a cheaper utility model produces the live status summaries."),
+ ("Can I send it photos and files?","Yes. Send a photo, document, voice note, audio, video or sticker and Thegan downloads it with getFile, saves it under THEGAN_UPLOAD_DIR, and adds the saved path to the prompt so the agent can open it with its tools. Images are additionally inlined as vision content, so a vision-capable model sees them directly; set THEGAN_VISION=off to send only the path. If a model rejects image input, the turn is retried once without the image."),
  ("Is Thegan safe to run on my server?","Only the single Telegram chat configured in THEGAN_CHAT may talk to the bot, and stale messages are dropped. Tools run without a permission layer, so you should run it on a machine you trust and never expose it. The system prompt makes the agent ask for confirmation before it changes any state."),
  ("How does Thegan remember things?","Memory is two plain files: a small curated profile (core.md) that is injected into every turn, and an append-only searchable log (log.jsonl). Facts are distilled on compaction, on /new and on shutdown. There is no database and no vector store."),
  ("Does Thegan have a scheduler or sub-agents?","No. Background work is delegated to systemd: timers call the binary in one-shot mode with thegan --once \"<prompt>\". There are no sub-agents by design."),
@@ -140,7 +142,7 @@ def home():
     return h + f"""
 <main id="main">
 <div class="hero"><div class="wrap">
-<span class="pill"><b>Built for Raspberry Pi</b> · Rust · v0.2.0 · MIT OR Apache-2.0</span>
+<span class="pill"><b>Built for Raspberry Pi</b> · Rust · v{VERSION} · MIT OR Apache-2.0</span>
 <h1>A tiny agent.<br><em>Loyal. Fast. Yours.</em></h1>
 <p class="lead">Thegan is an AI agent that lives in Telegram and feels at home on a Raspberry Pi: a single static binary, about 2&nbsp;MB of RAM at idle, no runtime, no database, no Docker.</p>
 <div class="term" style="max-width:640px;margin:0 auto 26px"><pre class="cp">curl -fsSL https://thegan.klauslochmann.com/install.sh | sh</pre></div>
@@ -190,6 +192,7 @@ thegan: installed to ~/.local/bin/thegan
 <article class="card"><div class="ico">🦀</div><h3>100% Rust</h3><p>Only tokio, reqwest, serde and serde_json. No framework, no SDK — the Telegram Bot API and every model provider are hand-rolled.</p></article>
 <article class="card"><div class="ico">🔁</div><h3>Own agent loop</h3><p>One turn loop with sequential tool calls and a hard <code>max_turns</code> cap, ported from the Pi agent. Easy to read, easy to audit.</p></article>
 <article class="card"><div class="ico">🧠</div><h3>File-based memory</h3><p>A curated <code>core.md</code> injected every turn plus a searchable <code>log.jsonl</code>. No database, no embeddings — just files you can <code>grep</code>.</p></article>
+<article class="card"><div class="ico">📎</div><h3>Files in, files out</h3><p>Send a photo, PDF or voice note and Thegan fetches it, saves it and drops its path into the prompt. Images go straight to a vision model — no extra service.</p></article>
 <article class="card"><div class="ico">🛡️</div><h3>Locked to one chat</h3><p>Only the chat in <code>THEGAN_CHAT</code> may talk to the bot. Stale messages are dropped. State changes need confirmation first.</p></article>
 <article class="card"><div class="ico">⏱️</div><h3>systemd, not a scheduler</h3><p>Background work is a timer calling <code>thegan --once "…"</code>. Nothing to run, nothing to learn, nothing to break.</p></article>
 <article class="card"><div class="ico">🔌</div><h3>Bring your own model</h3><p>OpenAI, Anthropic, Google or any model OpenRouter offers. One <code>THEGAN_PROVIDER</code> switch, no code changes.</p></article>
@@ -253,6 +256,9 @@ ENV = [
 ("THEGAN_TURN_TIMEOUT","no","300","Seconds before a stuck turn is force-stopped."),
 ("THEGAN_STREAM_STALL","no","60","Seconds before a stalled model stream is aborted."),
 ("THEGAN_MAX_AGE","no","600","Telegram messages older than this many seconds are dropped."),
+("THEGAN_VISION","no","on","Send received images to the model as vision content; off sends only the saved path."),
+("THEGAN_UPLOAD_DIR","no","$XDG_DATA_HOME/thegan/uploads","Where received attachments are saved."),
+("THEGAN_MAX_UPLOAD_MB","no","20","Largest attachment to download, in MB (Telegram's bot limit)."),
 ("THEGAN_STATUS","no","on","Set to off to hide the status footer."),
 ("THEGAN_LOG","no","info","quiet, info or debug."),
 ("THEGAN_MEMORY","no","core+log","off, core or core+log."),
@@ -289,6 +295,9 @@ THEGAN_MODEL=claude-sonnet-4-6</pre>
 <div class="tblwrap"><table><thead><tr><th>Command</th><th>What it does</th></tr></thead><tbody>{cm}</tbody></table></div>
 <h2 id="tools">Built-in tools</h2>
 <p><code>bash</code>, <code>read</code>, <code>write</code>, <code>edit</code>, <code>grep</code> and <code>memory</code>. Tool results are capped at roughly 2000 lines / 50 KB, and <code>bash</code> is killed after <code>THEGAN_BASH_TIMEOUT</code> seconds, so one huge command cannot flood the context.</p>
+<h2 id="attachments">Attachments</h2>
+<p>Send a photo, document, voice note, audio, video or sticker and Thegan fetches it with <code>getFile</code>, saves it under <code>THEGAN_UPLOAD_DIR</code> and appends the saved path to the prompt, so the agent can open it with its own tools. A caption, if present, becomes the question. Attachments larger than <code>THEGAN_MAX_UPLOAD_MB</code> (default 20 MB — Telegram's own bot limit) are refused with a short notice.</p>
+<p>Images are additionally sent to the model as inline vision content. Set <code>THEGAN_VISION=off</code> to send only the path — useful for a text-only model or to avoid image tokens. If a model rejects image input, the turn is retried once automatically without the image.</p>
 <h2 id="raspberry-pi">Raspberry Pi</h2>
 <p>Thegan is designed for small ARM boards. The installer picks the matching prebuilt binary: <code>armv7</code> for 32-bit Raspberry Pi OS, <code>aarch64</code> for 64-bit. Supported: Pi 2, 3, 4, 5, Zero 2 W and 400.</p>
 <pre>curl -fsSL https://thegan.klauslochmann.com/install.sh | sh
@@ -414,7 +423,7 @@ w("index.html", home()); w("docs.html", docs()); w("memory.html", memory()); w("
 pages=[("/","1.0"),("/docs.html","0.8"),("/memory.html","0.7"),("/case.html","0.7")]
 w("sitemap.xml",'<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n'+"".join(f"<url><loc>{BASE}{p}</loc><lastmod>{TODAY}</lastmod><priority>{pr}</priority></url>\n" for p,pr in pages)+"</urlset>\n")
 w("robots.txt",f"User-agent: *\nAllow: /\n\nSitemap: {BASE}/sitemap.xml\n")
-w("llms.txt",f"# Thegan\n\n> A minimal, Telegram-only AI agent in Rust: own agent loop, file-based memory, OpenAI/Anthropic/Google/OpenRouter as providers, systemd for background work.\n\n- [Home]({BASE}/)\n- [Documentation]({BASE}/docs.html)\n- [Memory design]({BASE}/memory.html)\n- [Case: a home router]({BASE}/case.html)\n- [Source code]({REPO})\n")
+w("llms.txt",f"# Thegan\n\n> A minimal, Telegram-only AI agent in Rust: own agent loop, receives files and images, file-based memory, OpenAI/Anthropic/Google/OpenRouter as providers, systemd for background work.\n\n- [Home]({BASE}/)\n- [Documentation]({BASE}/docs.html)\n- [Memory design]({BASE}/memory.html)\n- [Case: a home router]({BASE}/case.html)\n- [Source code]({REPO})\n")
 import shutil; shutil.copy(os.path.join(os.path.dirname(os.path.abspath(__file__)),"..","install.sh"),os.path.join(OUT,"install.sh"))
 _sd = os.path.dirname(os.path.abspath(__file__))
 for _v in os.listdir(_sd):
