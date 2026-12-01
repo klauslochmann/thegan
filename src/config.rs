@@ -134,10 +134,54 @@ impl Config {
     pub fn from_env() -> Result<Self, String> {
         let telegram_token =
             env::var("TELEGRAM_TOKEN").map_err(|_| "TELEGRAM_TOKEN is not set".to_string())?;
-        let api = crate::agent::Api::from_env()?;
-        let api_key = api.api_key()?;
-        let model = env::var("THEGAN_MODEL").unwrap_or_else(|_| DEFAULT_MODEL.to_string());
-        let models = model_list(&model);
+        let env_api = crate::agent::Api::from_env()?;
+        let env_key = env_api.api_key()?;
+        let env_model = env::var("THEGAN_MODEL").unwrap_or_else(|_| DEFAULT_MODEL.to_string());
+        // A `/model` choice persists across restarts; the environment is the
+        // fallback. A stale entry (unknown provider, missing key) is logged and
+        // ignored rather than keeping the bot from starting at all.
+        let (api, api_key, model) = match read_model_choice() {
+            Some(saved) => {
+                // We only ever persist `provider:model`, so a prefix that is
+                // not a known provider means the file was written or edited by
+                // hand: refuse it and stay on the environment model.
+                let known = saved
+                    .split_once(':')
+                    .and_then(|(head, _)| crate::agent::Api::from_name(head))
+                    .is_some();
+                let (name, api) = crate::agent::split_model(&saved, env_api);
+                match (known, api.api_key()) {
+                    (true, Ok(key)) => {
+                        crate::info!("model: resuming saved choice {name} [{}]", api.label());
+                        (api, key, name.to_string())
+                    }
+                    (true, Err(e)) => {
+                        crate::error!(
+                            "model: saved choice {saved:?} is unusable ({e}); \
+                             falling back to {env_model} from the environment"
+                        );
+                        (env_api, env_key, env_model)
+                    }
+                    (false, _) => {
+                        crate::error!(
+                            "model: saved choice {saved:?} has no known provider prefix; \
+                             falling back to {env_model} from the environment"
+                        );
+                        (env_api, env_key, env_model)
+                    }
+                }
+            }
+            None => (env_api, env_key, env_model),
+        };
+        let mut models = model_list(&model);
+        // A resumed model stays visible (and selectable) even when the
+        // configured list has moved on.
+        if !models
+            .iter()
+            .any(|m| crate::agent::split_model(m, api).0 == model)
+        {
+            models.push(format!("{}:{model}", api.label()));
+        }
 
         Ok(Self {
             telegram_token,
@@ -162,6 +206,33 @@ impl Config {
             boot_notice: env_bool("THEGAN_BOOT_NOTICE", true),
             memory: MemoryConfig::from_env(),
         })
+    }
+}
+
+/// Where the `/model` choice is remembered between restarts.
+fn model_choice_file() -> PathBuf {
+    data_dir().join("thegan").join("model")
+}
+
+/// The persisted `/model` choice, if any.
+fn read_model_choice() -> Option<String> {
+    std::fs::read_to_string(model_choice_file())
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// Remember the `/model` choice for the next start. Atomic, so a crash
+/// mid-write cannot leave a torn file behind that changes the startup model.
+pub fn write_model_choice(entry: &str) {
+    let path = model_choice_file();
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let tmp = path.with_extension("tmp");
+    let write = std::fs::write(&tmp, entry.trim()).and_then(|_| std::fs::rename(&tmp, &path));
+    if let Err(e) = write {
+        crate::error!("model: could not persist the choice: {e}");
     }
 }
 

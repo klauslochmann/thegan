@@ -216,9 +216,11 @@ token usage and tool result sizes. `THEGAN_LOG=quiet` keeps only errors.
 - `/compact` — compress the history into a summary now, instead of waiting for
   the token threshold.
 - `/model` — list the models in `THEGAN_MODELS` and switch between them
-  (`/model 2` or `/model provider:model`). The change lasts for this session
-  only; the next start uses `THEGAN_MODEL` again. Entries without a `provider:`
-  prefix use `THEGAN_PROVIDER`.
+  (`/model 2` or `/model provider:model`). The choice is remembered in
+  `$XDG_DATA_HOME/thegan/model` and resumed on the next start; `THEGAN_MODEL`
+  is the fallback, used when the saved entry no longer resolves (unknown
+  provider prefix, missing API key). Entries without a `provider:` prefix use
+  `THEGAN_PROVIDER`.
 - `/memory` — show the curated profile and log statistics.
 - `/remember <text>` — append a durable fact to the log.
 - `/forget <id|text>` — remove matching log entries.

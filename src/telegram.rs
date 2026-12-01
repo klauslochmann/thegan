@@ -834,12 +834,23 @@ pub async fn serve(cfg: &Config, agent: Agent) -> Result<(), String> {
                 }
 
                 // `/model` lists the configured models; `/model <n|id>`
-                // switches the model for the rest of the session.
+                // switches the model — and remembers the choice, so the next
+                // process resumes it.
                 if is_command(text, "model") {
                     let arg = command_arg(text);
                     let reply = match agent.try_lock().ok().filter(|_| !is_busy(&current)) {
                         Some(a) if arg.is_empty() => a.model_list(),
-                        Some(mut a) => a.set_model(&arg).unwrap_or_else(|e| format!("error: {e}")),
+                        Some(mut a) => match a.set_model(&arg) {
+                            Ok(msg) => {
+                                crate::config::write_model_choice(&format!(
+                                    "{}:{}",
+                                    a.provider_label(),
+                                    a.active_model()
+                                ));
+                                format!("{msg}\nSaved — this is the model after a restart.")
+                            }
+                            Err(e) => format!("error: {e}"),
+                        },
                         None => busy().to_string(),
                     };
                     let _ = send_message_id(&client, cfg, chat_id, &reply).await;

@@ -454,7 +454,7 @@ impl Agent {
                 out.push_str(&format!("  {}. {} [{}]\n", i + 1, name, api.label()));
             }
         }
-        out.push_str("Switch applies to this session only.");
+        out.push_str("Switch persists across restarts.");
         out
     }
 
@@ -562,7 +562,7 @@ impl Agent {
 /// provider name (`openrouter:`, `openai:`, `anthropic:`, `google:`) selects
 /// the backend; a bare entry — including OpenRouter's `vendor/model` ids —
 /// keeps `default`.
-fn split_model(entry: &str, default: Api) -> (&str, Api) {
+pub(crate) fn split_model(entry: &str, default: Api) -> (&str, Api) {
     if let Some((head, rest)) = entry.split_once(':') {
         if let Some(api) = Api::from_name(head) {
             return (rest.trim(), api);
@@ -667,7 +667,7 @@ mod tests {
         let list = a.model_list();
         assert!(list.contains("* 2. b/two [google] (active)"), "{list}");
         assert!(list.contains("  1. a/one [openrouter]"), "{list}");
-        assert!(list.contains("session only"), "{list}");
+        assert!(list.contains("Switch persists across restarts."), "{list}");
     }
 
     #[test]
