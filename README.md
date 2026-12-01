@@ -29,7 +29,7 @@ be: a small, loyal helper.
   the binary in one-shot mode (`thegan --once "<prompt>"`, `thegan --curate`).
 - **Replies stream.** The model's text is edited into the Telegram message as
   it arrives, throttled to about one edit per second; the final answer is
-  written in one last edit. A "typing…" indicator is refreshed for as long as
+  written in one last edit, converted from Markdown to Telegram HTML (bold, italic, code, links, lists, quotes; tables become monospace blocks; plain text if Telegram rejects it). A "typing…" indicator is refreshed for as long as
   the turn runs, and the placeholder shows the running tool call (`⚙ bash …`).
   The stream ends at the server's `[DONE]` marker — never by waiting for the
   connection to close, which some upstreams keep open.

@@ -103,6 +103,8 @@ fn hostname() -> String {
 }
 
 const MAX_LEN: usize = 4000;
+/// Markdown chunk size; HTML escaping/tags add overhead below Telegram's 4096.
+const MD_CHUNK: usize = 3300;
 const POLL_TIMEOUT: u32 = 30;
 /// Minimum gap between two message edits while streaming.
 const EDIT_INTERVAL: Duration = Duration::from_millis(1200);
@@ -688,8 +690,8 @@ pub async fn send_message(cfg: &Config, text: &str) -> Result<(), String> {
         .allowed_chat
         .ok_or("THEGAN_CHAT is required for --once")?;
     let client = api_client();
-    for part in chunk(text, MAX_LEN) {
-        send_message_id(&client, cfg, chat, &part).await?;
+    for part in crate::tgmd::chunk_md(text, MD_CHUNK) {
+        send_rich(&client, cfg, chat, &part).await?;
     }
     Ok(())
 }
@@ -844,11 +846,17 @@ async fn finalize(
     } else {
         reply.to_string()
     };
-    let parts = chunk(&text, MAX_LEN);
-    // Best effort: a failed edit (e.g. "message is not modified") is harmless.
-    let _ = edit_text(client, cfg, chat_id, msg_id, &parts[0]).await;
+    let parts = crate::tgmd::chunk_md(&text, MD_CHUNK);
+    // Formatted edit; on a parse error fall back to plain text. Other failures
+    // (e.g. "message is not modified") are harmless.
+    let html = crate::tgmd::to_html(&parts[0]);
+    if let Err(e) = edit_html(client, cfg, chat_id, msg_id, &html).await {
+        if e.contains("parse entities") || e.contains("too long") {
+            let _ = edit_text(client, cfg, chat_id, msg_id, &chunk(&parts[0], MAX_LEN)[0]).await;
+        }
+    }
     for part in &parts[1..] {
-        send_message_id(client, cfg, chat_id, part).await?;
+        send_rich(client, cfg, chat_id, part).await?;
     }
     Ok(())
 }
@@ -870,6 +878,55 @@ async fn send_message_id(
     value["result"]["message_id"]
         .as_i64()
         .ok_or_else(|| format!("unexpected reply: {value}"))
+}
+
+/// Send Markdown as Telegram HTML, falling back to plain text if rejected.
+async fn send_rich(
+    client: &reqwest::Client,
+    cfg: &Config,
+    chat_id: i64,
+    md: &str,
+) -> Result<i64, String> {
+    let url = format!("{}/sendMessage", base(cfg));
+    let resp = client
+        .post(&url)
+        .json(
+            &json!({ "chat_id": chat_id, "text": crate::tgmd::to_html(md), "parse_mode": "HTML" }),
+        )
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    let value: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
+    match value["result"]["message_id"].as_i64() {
+        Some(id) => Ok(id),
+        None => {
+            crate::info!("HTML send rejected, falling back to plain: {value}");
+            send_message_id(client, cfg, chat_id, &chunk(md, MAX_LEN)[0]).await
+        }
+    }
+}
+
+async fn edit_html(
+    client: &reqwest::Client,
+    cfg: &Config,
+    chat_id: i64,
+    msg_id: i64,
+    html: &str,
+) -> Result<(), String> {
+    let url = format!("{}/editMessageText", base(cfg));
+    let resp = client
+        .post(&url)
+        .json(&json!({ "chat_id": chat_id, "message_id": msg_id, "text": html, "parse_mode": "HTML" }))
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    if resp.status().is_success() {
+        Ok(())
+    } else {
+        let status = resp.status();
+        let body = resp.text().await.unwrap_or_default();
+        Err(format!("edit {status}: {body}"))
+    }
 }
 
 async fn edit_text(

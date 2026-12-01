@@ -5,6 +5,7 @@ mod config;
 mod log;
 mod memory;
 mod telegram;
+mod tgmd;
 mod tools;
 
 use agent::Agent;
