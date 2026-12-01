@@ -81,6 +81,8 @@ NAV = f"""<header class="nav"><div class="wrap"><a class="brand" href="/" aria-l
 FOOT = f"""<footer><div class="wrap"><div><b style="color:var(--fg)">thegan</b> — a minimal, Telegram-only AI agent in Rust.<br>Dual-licensed MIT OR Apache-2.0 · © Klaus Lochmann</div>
 <div><a href="/">Home</a><a href="/docs.html">Docs</a><a href="/memory.html">Memory design</a><a href="{REPO}" rel="noopener">Source</a><a href="{REPO}/issues" rel="noopener">Issues</a></div></div></footer>"""
 
+JS = r'''<script>document.querySelectorAll("pre.cp,article pre").forEach(function(p){var w=document.createElement("div");w.className="cpw";p.parentNode.insertBefore(w,p);w.appendChild(p);var b=document.createElement("button");b.type="button";b.className="cpb";b.textContent="Copy";b.setAttribute("aria-label","Copy to clipboard");b.onclick=function(){var t=p.innerText.replace(/\s+$/,"");var d=function(){b.textContent="Copied ✓";b.classList.add("ok");setTimeout(function(){b.textContent="Copy";b.classList.remove("ok")},1800)};if(navigator.clipboard&&window.isSecureContext){navigator.clipboard.writeText(t).then(d)}else{var a=document.createElement("textarea");a.value=t;document.body.appendChild(a);a.select();document.execCommand("copy");a.remove();d()}};w.appendChild(b)});</script>'''
+
 def head(title, desc, path, extra="", og_type="website"):
     url = BASE + path
     return f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
@@ -220,7 +222,7 @@ thegan --once "summarize the last backup log"</pre></div></div>
 <section aria-labelledby="n"><div class="wrap" style="text-align:center"><h2 id="n">Meet your thegan.</h2>
 <p class="lead" style="margin-bottom:28px">Free, open source and small enough to read in an evening.</p>
 <div class="cta"><a class="btn p" href="{REPO}" rel="noopener">Star on GitHub ↗</a><a class="btn" href="/docs.html">Read the docs</a></div></div></section>
-</main>{FOOT}<script>document.querySelectorAll("pre.cp,article pre").forEach(function(p){var w=document.createElement("div");w.className="cpw";p.parentNode.insertBefore(w,p);w.appendChild(p);var b=document.createElement("button");b.type="button";b.className="cpb";b.textContent="Copy";b.setAttribute("aria-label","Copy to clipboard");b.onclick=function(){var t=p.innerText.replace(/\s+$/,"");var d=function(){b.textContent="Copied ✓";b.classList.add("ok");setTimeout(function(){b.textContent="Copy";b.classList.remove("ok")},1800)};if(navigator.clipboard&&window.isSecureContext){navigator.clipboard.writeText(t).then(d)}else{var a=document.createElement("textarea");a.value=t;document.body.appendChild(a);a.select();document.execCommand("copy");a.remove();d()}};w.appendChild(b)});</script></body></html>"""
+</main>{FOOT}{JS}</body></html>"""
 
 ENV = [
 ("TELEGRAM_TOKEN","yes","—","Bot token from @BotFather."),
@@ -281,7 +283,7 @@ Restart=always</pre>
 <h2 id="security">Security model</h2>
 <p>There is no tool permission layer: every tool is always enabled. Safety comes from the single allowed chat, dropping stale messages, capped tool output, and a system prompt that requires confirmation before state changes. Run Thegan on a machine you trust and do not expose it.</p>
 <p><a href="/memory.html">Read how memory works →</a></p>
-</article>{FOOT}<script>document.querySelectorAll("pre.cp,article pre").forEach(function(p){var w=document.createElement("div");w.className="cpw";p.parentNode.insertBefore(w,p);w.appendChild(p);var b=document.createElement("button");b.type="button";b.className="cpb";b.textContent="Copy";b.setAttribute("aria-label","Copy to clipboard");b.onclick=function(){var t=p.innerText.replace(/\s+$/,"");var d=function(){b.textContent="Copied ✓";b.classList.add("ok");setTimeout(function(){b.textContent="Copy";b.classList.remove("ok")},1800)};if(navigator.clipboard&&window.isSecureContext){navigator.clipboard.writeText(t).then(d)}else{var a=document.createElement("textarea");a.value=t;document.body.appendChild(a);a.select();document.execCommand("copy");a.remove();d()}};w.appendChild(b)});</script></body></html>"""
+</article>{FOOT}{JS}</body></html>"""
 
 def memory():
     bc = {"@context":"https://schema.org","@type":"BreadcrumbList","itemListElement":[
@@ -307,7 +309,7 @@ def memory():
 <h2 id="why">Why not embeddings?</h2>
 <p>For a personal assistant with a few thousand entries, ranked multi-term substring search plus a curated core is enough — and it needs no extra service, stays inspectable, and can be replaced with a single <code>rm</code>.</p>
 <p><a href="/docs.html">Back to the documentation →</a></p>
-</article>{FOOT}<script>document.querySelectorAll("pre.cp,article pre").forEach(function(p){var w=document.createElement("div");w.className="cpw";p.parentNode.insertBefore(w,p);w.appendChild(p);var b=document.createElement("button");b.type="button";b.className="cpb";b.textContent="Copy";b.setAttribute("aria-label","Copy to clipboard");b.onclick=function(){var t=p.innerText.replace(/\s+$/,"");var d=function(){b.textContent="Copied ✓";b.classList.add("ok");setTimeout(function(){b.textContent="Copy";b.classList.remove("ok")},1800)};if(navigator.clipboard&&window.isSecureContext){navigator.clipboard.writeText(t).then(d)}else{var a=document.createElement("textarea");a.value=t;document.body.appendChild(a);a.select();document.execCommand("copy");a.remove();d()}};w.appendChild(b)});</script></body></html>"""
+</article>{FOOT}{JS}</body></html>"""
 
 def w(name, content):
     with open(os.path.join(OUT,name),"w",encoding="utf-8") as f: f.write(content)
