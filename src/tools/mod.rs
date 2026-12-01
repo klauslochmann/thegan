@@ -42,10 +42,14 @@ impl ToolRegistry {
                 "type": "function",
                 "function": {
                     "name": "read",
-                    "description": "Read a UTF-8 text file and return its contents.",
+                    "description": "Read a text file. Output is capped (~2000 lines / 50 KB); for longer files page with `offset` (1-based start line) and `limit` (max lines).",
                     "parameters": {
                         "type": "object",
-                        "properties": { "path": { "type": "string" } },
+                        "properties": {
+                            "path": { "type": "string" },
+                            "offset": { "type": "integer" },
+                            "limit": { "type": "integer" }
+                        },
                         "required": ["path"]
                     }
                 }
@@ -69,7 +73,7 @@ impl ToolRegistry {
                 "type": "function",
                 "function": {
                     "name": "edit",
-                    "description": "Replace the first occurrence of 'old' with 'new' in a file.",
+                    "description": "Replace the single occurrence of 'old' with 'new' in a file. Fails if 'old' is empty, missing or ambiguous (matches more than once) — include enough context to be unique.",
                     "parameters": {
                         "type": "object",
                         "properties": {
@@ -85,7 +89,7 @@ impl ToolRegistry {
                 "type": "function",
                 "function": {
                     "name": "grep",
-                    "description": "Search files under a directory for a substring.",
+                    "description": "Search files under a directory (or a single file) for a substring. Skips binary/huge files and stops after 500 matches.",
                     "parameters": {
                         "type": "object",
                         "properties": {

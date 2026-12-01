@@ -44,6 +44,110 @@ pub fn archive_path(dir: &Path) -> PathBuf {
     dir.join("log.1.jsonl")
 }
 
+/// A curated profile waiting for approval (`/approve`) before it replaces
+/// `core.md`.
+pub fn candidate_path(dir: &Path) -> PathBuf {
+    dir.join("core.candidate.md")
+}
+
+/// Proposals taken by a running curation; restored if it fails.
+fn taken_path(dir: &Path) -> PathBuf {
+    dir.join("core.proposed.taken")
+}
+
+/// Run `f` while holding an exclusive advisory lock on the memory directory.
+///
+/// Every read-modify-write of the memory files goes through this, so the
+/// service, a `--curate` job and background distillation cannot lose each
+/// other's writes. `flock` locks belong to the open file description, so this
+/// also serialises threads of one process. Never nest calls.
+pub fn with_lock<T>(dir: &Path, f: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let lock = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(dir.join(".lock"))
+        .map_err(|e| format!("lock: {e}"))?;
+    lock.lock().map_err(|e| format!("lock: {e}"))?;
+    let out = f();
+    let _ = lock.unlock();
+    out
+}
+
+/// The profile a new curation should build on: a pending candidate if there
+/// is one, otherwise the approved core.
+pub fn read_candidate(dir: &Path) -> Option<String> {
+    fs::read_to_string(candidate_path(dir))
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+}
+
+pub fn write_candidate(dir: &Path, text: &str) -> Result<(), String> {
+    fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    let tmp = dir.join("core.candidate.md.tmp");
+    fs::write(&tmp, text).map_err(|e| e.to_string())?;
+    fs::rename(&tmp, candidate_path(dir)).map_err(|e| e.to_string())
+}
+
+/// Promote the pending candidate to the live core. Returns its size.
+pub fn approve_candidate(dir: &Path) -> Result<usize, String> {
+    with_lock(dir, || {
+        let text = read_candidate(dir).ok_or("no candidate profile pending")?;
+        write_core(dir, &text)?;
+        let _ = fs::remove_file(candidate_path(dir));
+        Ok(text.len())
+    })
+}
+
+/// Drop the pending candidate. Returns whether there was one.
+pub fn reject_candidate(dir: &Path) -> Result<bool, String> {
+    with_lock(dir, || match fs::remove_file(candidate_path(dir)) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e.to_string()),
+    })
+}
+
+/// Atomically take the staged proposals (the file is moved away), so lines
+/// appended while a slow curation runs are never lost.
+pub fn take_proposed(dir: &Path) -> Result<String, String> {
+    with_lock(dir, || {
+        let mut text = fs::read_to_string(taken_path(dir)).unwrap_or_default();
+        text.push_str(&read_proposed(dir));
+        if text.trim().is_empty() {
+            return Ok(String::new());
+        }
+        // Keep a copy under `.taken` until the curation succeeded.
+        fs::write(taken_path(dir), &text).map_err(|e| e.to_string())?;
+        clear_proposed(dir)?;
+        Ok(text)
+    })
+}
+
+/// A curation finished: the taken proposals are folded in, discard them.
+pub fn finish_taken(dir: &Path) {
+    let _ = fs::remove_file(taken_path(dir));
+}
+
+/// A curation failed: put the taken proposals back for the next run.
+pub fn restore_taken(dir: &Path) -> Result<(), String> {
+    with_lock(dir, || {
+        let taken = fs::read_to_string(taken_path(dir)).unwrap_or_default();
+        if taken.trim().is_empty() {
+            return Ok(());
+        }
+        let mut f = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(proposed_path(dir))
+            .map_err(|e| e.to_string())?;
+        f.write_all(taken.as_bytes()).map_err(|e| e.to_string())?;
+        let _ = fs::remove_file(taken_path(dir));
+        Ok(())
+    })
+}
+
 /// Current time as RFC 3339 UTC, computed without any date dependency.
 pub fn now_ts() -> String {
     let secs = std::time::SystemTime::now()
@@ -196,18 +300,37 @@ pub fn append_archive(dir: &Path, entries: &[Entry]) -> Result<(), String> {
     Ok(())
 }
 
-/// Case-insensitive substring search over text and tags, newest first.
+/// Case-insensitive term search over text and tags. Entries are ranked by how
+/// many query terms they contain (most first, newest first among equals), so
+/// "klaus preferences" still finds "Klaus prefers terse answers" via `klaus`.
 pub fn search(entries: &[Entry], query: &str, limit: usize) -> Vec<Entry> {
-    let q = query.to_lowercase();
-    entries
+    let q = query.trim().to_lowercase();
+    let mut terms: Vec<&str> = q
+        .split_whitespace()
+        .filter(|t| t.chars().count() >= 2)
+        .collect();
+    if terms.is_empty() && !q.is_empty() {
+        terms.push(q.as_str());
+    }
+    let mut scored: Vec<(usize, usize, &Entry)> = entries
         .iter()
-        .rev()
-        .filter(|e| {
-            e.text.to_lowercase().contains(&q)
-                || e.tags.iter().any(|t| t.to_lowercase().contains(&q))
+        .enumerate()
+        .filter_map(|(i, e)| {
+            let hay = format!(
+                "{} {}",
+                e.text.to_lowercase(),
+                e.tags.join(" ").to_lowercase()
+            );
+            let score = terms.iter().filter(|t| hay.contains(**t)).count();
+            (score > 0).then_some((score, i, e))
         })
+        .collect();
+    // Highest score first; later index (newer) first among equals.
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then(b.1.cmp(&a.1)));
+    scored
+        .into_iter()
         .take(limit)
-        .cloned()
+        .map(|(_, _, e)| e.clone())
         .collect()
 }
 
@@ -227,6 +350,42 @@ mod tests {
         let t = format_ts(1_700_000_000);
         assert!(t.starts_with("2023-11-14T"), "{t}");
         assert!(t.ends_with('Z'));
+    }
+
+    #[test]
+    fn search_ranks_by_matching_terms() {
+        let mk = |t: &str| Entry {
+            id: short_id(t),
+            ts: "2026-01-01T00:00:00Z".into(),
+            text: t.into(),
+            tags: vec![],
+            src: String::new(),
+            pinned: false,
+        };
+        let es = vec![
+            mk("Klaus prefers terse answers"),
+            mk("unrelated"),
+            mk("klaus likes tea"),
+        ];
+        let hits = search(&es, "klaus terse", 10);
+        assert_eq!(hits.len(), 2);
+        assert!(hits[0].text.contains("terse"), "best match first");
+        assert!(search(&es, "zzz", 10).is_empty());
+    }
+
+    #[test]
+    fn locks_serialise_and_proposals_survive() {
+        let dir = std::env::temp_dir().join(format!("thegan-store-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        append_proposed(&dir, "- a").unwrap();
+        let taken = take_proposed(&dir).unwrap();
+        assert!(taken.contains("- a"));
+        // appended while "curating"
+        append_proposed(&dir, "- b").unwrap();
+        restore_taken(&dir).unwrap();
+        let p = read_proposed(&dir);
+        assert!(p.contains("- a") && p.contains("- b"), "{p}");
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

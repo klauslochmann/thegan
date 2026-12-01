@@ -62,7 +62,13 @@ fn run_with_timeout(
     let mut cancelled = false;
     loop {
         match child.try_wait() {
-            Ok(Some(_)) => break,
+            Ok(Some(_)) => {
+                // The shell is gone, but a background child (`cmd &`, `nohup …`)
+                // may still hold our pipes open and would block the drain
+                // threads forever. Reap the whole group now.
+                kill_group(pgid);
+                break;
+            }
             Ok(None) => {
                 // A `/stop` must interrupt even a long-running command.
                 if cancel.load(Ordering::Relaxed) {
@@ -83,8 +89,8 @@ fn run_with_timeout(
         }
     }
 
-    let stdout = out_h.join().unwrap_or_default();
-    let stderr = err_h.join().unwrap_or_default();
+    let stdout = join_bounded(out_h);
+    let stderr = join_bounded(err_h);
     let mut text = String::from_utf8_lossy(&stdout).into_owned();
     let err = String::from_utf8_lossy(&stderr);
     if !err.is_empty() {
@@ -112,6 +118,21 @@ fn run_with_timeout(
         text.push_str("(no output)");
     }
     Ok(text)
+}
+
+/// Join a drain thread, but never wait longer than a couple of seconds: if
+/// something escaped the group and still holds the pipe we give up on the rest
+/// of its output (the thread ends when the pipe finally closes).
+fn join_bounded(h: std::thread::JoinHandle<Vec<u8>>) -> Vec<u8> {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    while !h.is_finished() {
+        if Instant::now() >= deadline {
+            return b"\n[output reader abandoned: a background process kept the pipe open]"
+                .to_vec();
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    h.join().unwrap_or_default()
 }
 
 /// Kill a whole process group (negative pid) so grandchildren cannot keep the
@@ -142,4 +163,30 @@ fn drain(reader: &mut impl Read) -> Vec<u8> {
         }
     }
     buf
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn background_child_does_not_wedge() {
+        let cancel = AtomicBool::new(false);
+        let t = Instant::now();
+        let out =
+            run_with_timeout("echo hi; sleep 30 &", Duration::from_secs(20), &cancel).unwrap();
+        assert!(out.contains("hi"), "{out}");
+        assert!(
+            t.elapsed() < Duration::from_secs(8),
+            "took {:?}",
+            t.elapsed()
+        );
+    }
+
+    #[test]
+    fn timeout_kills() {
+        let cancel = AtomicBool::new(false);
+        let out = run_with_timeout("sleep 30", Duration::from_secs(1), &cancel).unwrap();
+        assert!(out.contains("timed out"), "{out}");
+    }
 }

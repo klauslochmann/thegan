@@ -93,6 +93,10 @@ pub struct MemoryConfig {
     pub distill_on_new: bool,
     /// Distill durable facts out of the history on SIGTERM/SIGINT.
     pub distill_on_shutdown: bool,
+    /// Let `--curate` replace `core.md` directly instead of staging a
+    /// candidate for `/approve`. Off by default: the profile is injected into
+    /// every prompt, so it stays review-gated.
+    pub curate_auto: bool,
 }
 
 impl Config {
@@ -106,13 +110,29 @@ impl Config {
             telegram_token,
             openrouter_key,
             model: env::var("THEGAN_MODEL").unwrap_or_else(|_| DEFAULT_MODEL.to_string()),
-            allowed_chat: env::var("THEGAN_CHAT").ok().and_then(|v| v.parse().ok()),
+            allowed_chat: allowed_chat()?,
             system_prompt: env::var("THEGAN_PROMPT")
                 .unwrap_or_else(|_| DEFAULT_SYSTEM_PROMPT.to_string()),
             max_turns: env_usize("THEGAN_MAX_TURNS", 50) as u32,
             compact_threshold: env_usize("THEGAN_COMPACT_AT", 24_000) as u64,
             memory: MemoryConfig::from_env(),
         })
+    }
+}
+
+/// `THEGAN_CHAT` must name the one chat allowed to use the bot. Missing or
+/// malformed is a hard error: silently falling back to "everyone" would hand
+/// an unrestricted shell to anybody who finds the bot. Set `THEGAN_ALLOW_ANY=1`
+/// to opt out explicitly.
+fn allowed_chat() -> Result<Option<i64>, String> {
+    match env::var("THEGAN_CHAT") {
+        Ok(v) => v
+            .trim()
+            .parse::<i64>()
+            .map(Some)
+            .map_err(|_| format!("THEGAN_CHAT={v:?} is not a valid chat id")),
+        Err(_) if env_bool("THEGAN_ALLOW_ANY", false) => Ok(None),
+        Err(_) => Err("THEGAN_CHAT is not set (set THEGAN_ALLOW_ANY=1 to allow any chat)".into()),
     }
 }
 
@@ -129,15 +149,19 @@ impl MemoryConfig {
         let dir = env::var("THEGAN_MEMORY_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|_| data_dir().join("thegan"));
+        // The injected slice may never be smaller than the profile itself,
+        // or the tail of core.md would be silently cut off.
+        let core_max = env_usize("THEGAN_CORE_MAX", 8_192);
         Self {
             enabled,
             log_enabled,
             dir,
-            core_max_bytes: env_usize("THEGAN_CORE_MAX", 8_192),
-            inject_bytes: env_usize("THEGAN_INJECT_MAX", 6_000),
+            core_max_bytes: core_max,
+            inject_bytes: env_usize("THEGAN_INJECT_MAX", core_max).max(core_max),
             log_max_lines: env_usize("THEGAN_LOG_MAX", 20_000),
             distill_on_new: env_bool("THEGAN_NEW_DISTILL", true),
             distill_on_shutdown: env_bool("THEGAN_SHUTDOWN_DISTILL", true),
+            curate_auto: env_bool("THEGAN_CURATE_AUTO", false),
         }
     }
 }

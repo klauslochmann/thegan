@@ -124,11 +124,44 @@ struct Update {
 struct TgMessage {
     chat: Chat,
     text: Option<String>,
+    #[serde(default)]
+    date: i64,
 }
 
 #[derive(Deserialize)]
 struct Chat {
     id: i64,
+}
+
+/// Aborts the wrapped task when dropped, so helper tasks (typing indicator,
+/// editor) can never outlive a turn that was aborted or timed out.
+struct AbortOnDrop(JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Error text the agent returns when `/stop` interrupts a turn.
+pub(crate) const STOPPED: &str = "stopped by /stop";
+
+/// Messages older than this (seconds, `THEGAN_MAX_AGE`) are dropped on
+/// arrival: after a long outage we must not replay stale commands with a
+/// full shell behind them.
+fn max_age_secs() -> i64 {
+    std::env::var("THEGAN_MAX_AGE")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .filter(|&s| s > 0)
+        .unwrap_or(600)
+}
+
+fn now_secs() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
 }
 
 /// A turn (or compaction) running in the background, cancellable via `/stop`.
@@ -221,6 +254,20 @@ pub async fn serve(cfg: &Config, agent: Agent) -> Result<(), String> {
         let response = tokio::select! {
             _ = sigterm.recv() => return shutdown(&client, &agent, &mut current).await,
             _ = sigint.recv() => return shutdown(&client, &agent, &mut current).await,
+            // Wake as soon as the running turn ends (so a queued message
+            // starts immediately instead of after the next 30 s poll) and
+            // once a second to enforce the turn timeout.
+            _ = async {
+                match current.as_mut() {
+                    Some(r) => {
+                        tokio::select! {
+                            _ = &mut r.handle => {}
+                            _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                        }
+                    }
+                    None => std::future::pending::<()>().await,
+                }
+            } => continue,
             r = client
                 .post(&url)
                 .json(&json!({ "timeout": POLL_TIMEOUT, "offset": offset }))
@@ -261,6 +308,13 @@ pub async fn serve(cfg: &Config, agent: Agent) -> Result<(), String> {
                 }
             }
             let chat_id = message.chat.id;
+            if message.date > 0 && now_secs() - message.date > max_age_secs() {
+                crate::info!(
+                    "dropping stale message from chat {chat_id} ({}s old)",
+                    now_secs() - message.date
+                );
+                continue;
+            }
             crate::info!("← chat {chat_id}: {}", crate::log::snippet(&text, 200));
 
             // `/stop` cancels the running turn immediately — no lock, so it
@@ -289,8 +343,8 @@ pub async fn serve(cfg: &Config, agent: Agent) -> Result<(), String> {
                     .nth(1)
                     .map(|a| a.eq_ignore_ascii_case("forget"))
                     .unwrap_or(false);
-                let reply = match agent.try_lock() {
-                    Ok(mut a) => {
+                let reply = match agent.try_lock().ok().filter(|_| !is_busy(&current)) {
+                    Some(mut a) => {
                         let dropped = a.reset(!forget);
                         crate::info!("/new forget={forget}: {dropped} messages dropped");
                         if forget {
@@ -299,7 +353,24 @@ pub async fn serve(cfg: &Config, agent: Agent) -> Result<(), String> {
                             format!("New session. History cleared ({dropped} messages dropped; durable facts distilled in the background).")
                         }
                     }
-                    Err(_) => busy().to_string(),
+                    None => busy().to_string(),
+                };
+                let _ = send_message_id(&client, cfg, chat_id, &reply).await;
+                continue;
+            }
+
+            // `/approve` promotes the curated candidate profile to core.md;
+            // `/reject` discards it.
+            if is_command(&text, "approve") || is_command(&text, "reject") {
+                let approve = is_command(&text, "approve");
+                let reply = match agent.try_lock().ok().filter(|_| !is_busy(&current)) {
+                    Some(mut a) if a.memory_off() => {
+                        let _ = &mut a;
+                        "Memory is disabled (THEGAN_MEMORY=off).".to_string()
+                    }
+                    Some(mut a) => if approve { a.approve() } else { a.reject() }
+                        .unwrap_or_else(|e| format!("error: {e}")),
+                    None => busy().to_string(),
                 };
                 let _ = send_message_id(&client, cfg, chat_id, &reply).await;
                 continue;
@@ -307,9 +378,9 @@ pub async fn serve(cfg: &Config, agent: Agent) -> Result<(), String> {
 
             // `/memory` shows the curated profile and log statistics.
             if is_command(&text, "memory") {
-                let reply = match agent.try_lock() {
-                    Ok(a) => a.memory_status(),
-                    Err(_) => busy().to_string(),
+                let reply = match agent.try_lock().ok().filter(|_| !is_busy(&current)) {
+                    Some(a) => a.memory_status(),
+                    None => busy().to_string(),
                 };
                 let _ = send_message_id(&client, cfg, chat_id, &reply).await;
                 continue;
@@ -318,13 +389,13 @@ pub async fn serve(cfg: &Config, agent: Agent) -> Result<(), String> {
             // `/remember <text>` appends a durable fact to the log.
             if is_command(&text, "remember") {
                 let arg = command_arg(&text);
-                let reply = match agent.try_lock() {
-                    Ok(a) if a.memory_off() => {
+                let reply = match agent.try_lock().ok().filter(|_| !is_busy(&current)) {
+                    Some(a) if a.memory_off() => {
                         "Memory is disabled (THEGAN_MEMORY=off).".to_string()
                     }
-                    Ok(_) if arg.is_empty() => "usage: /remember <text>".to_string(),
-                    Ok(a) => a.remember(&arg).unwrap_or_else(|e| format!("error: {e}")),
-                    Err(_) => busy().to_string(),
+                    Some(_) if arg.is_empty() => "usage: /remember <text>".to_string(),
+                    Some(a) => a.remember(&arg).unwrap_or_else(|e| format!("error: {e}")),
+                    None => busy().to_string(),
                 };
                 let _ = send_message_id(&client, cfg, chat_id, &reply).await;
                 continue;
@@ -333,13 +404,13 @@ pub async fn serve(cfg: &Config, agent: Agent) -> Result<(), String> {
             // `/forget <id|text>` removes matching log entries.
             if is_command(&text, "forget") {
                 let arg = command_arg(&text);
-                let reply = match agent.try_lock() {
-                    Ok(a) if a.memory_off() => {
+                let reply = match agent.try_lock().ok().filter(|_| !is_busy(&current)) {
+                    Some(a) if a.memory_off() => {
                         "Memory is disabled (THEGAN_MEMORY=off).".to_string()
                     }
-                    Ok(_) if arg.is_empty() => "usage: /forget <id|text>".to_string(),
-                    Ok(a) => a.forget(&arg).unwrap_or_else(|e| format!("error: {e}")),
-                    Err(_) => busy().to_string(),
+                    Some(_) if arg.is_empty() => "usage: /forget <id|text>".to_string(),
+                    Some(a) => a.forget(&arg).unwrap_or_else(|e| format!("error: {e}")),
+                    None => busy().to_string(),
                 };
                 let _ = send_message_id(&client, cfg, chat_id, &reply).await;
                 continue;
@@ -348,13 +419,13 @@ pub async fn serve(cfg: &Config, agent: Agent) -> Result<(), String> {
             // `/promote <id>` stages a log entry for the curated profile.
             if is_command(&text, "promote") {
                 let arg = command_arg(&text);
-                let reply = match agent.try_lock() {
-                    Ok(a) if a.memory_off() => {
+                let reply = match agent.try_lock().ok().filter(|_| !is_busy(&current)) {
+                    Some(a) if a.memory_off() => {
                         "Memory is disabled (THEGAN_MEMORY=off).".to_string()
                     }
-                    Ok(_) if arg.is_empty() => "usage: /promote <id>".to_string(),
-                    Ok(a) => a.promote(&arg).unwrap_or_else(|e| format!("error: {e}")),
-                    Err(_) => busy().to_string(),
+                    Some(_) if arg.is_empty() => "usage: /promote <id>".to_string(),
+                    Some(a) => a.promote(&arg).unwrap_or_else(|e| format!("error: {e}")),
+                    None => busy().to_string(),
                 };
                 let _ = send_message_id(&client, cfg, chat_id, &reply).await;
                 continue;
@@ -380,6 +451,12 @@ pub async fn serve(cfg: &Config, agent: Agent) -> Result<(), String> {
             });
         }
     }
+}
+
+/// True while a turn or compaction is running *or just spawned* (its task may
+/// not hold the agent lock yet, so `try_lock` alone would race).
+fn is_busy(current: &Option<Running>) -> bool {
+    current.as_ref().is_some_and(|r| !r.handle.is_finished())
 }
 
 /// Reply when a command needs the agent while a turn is running.
@@ -493,9 +570,13 @@ async fn run_turn(
     };
 
     let started = Instant::now();
-    let typing = tokio::spawn(typing_loop(cfg.clone(), client.clone(), chat_id));
+    let _typing = AbortOnDrop(tokio::spawn(typing_loop(
+        cfg.clone(),
+        client.clone(),
+        chat_id,
+    )));
     let (tx, rx) = mpsc::channel::<String>(64);
-    let editor = tokio::spawn(edit_loop(cfg.clone(), client.clone(), chat_id, msg_id, rx));
+    let mut editor = tokio::spawn(edit_loop(cfg.clone(), client.clone(), chat_id, msg_id, rx));
 
     // Two kinds of updates share the placeholder message: the answer as it
     // streams, and a short "⚙ tool …" line while a tool runs.
@@ -527,12 +608,12 @@ async fn run_turn(
     drop(tx_text);
     drop(tx_tool);
 
-    typing.abort();
-    if tokio::time::timeout(Duration::from_secs(10), editor)
+    if tokio::time::timeout(Duration::from_secs(10), &mut editor)
         .await
         .is_err()
     {
-        crate::error!("reply editor did not stop; abandoning it");
+        crate::error!("reply editor did not stop; aborting it");
+        editor.abort();
     }
 
     let mut reply = match outcome {
@@ -549,7 +630,7 @@ async fn run_turn(
             crate::info!("↩ {reply}");
             reply
         }
-        Some(Err(e)) if e.contains("stopped") => {
+        Some(Err(e)) if e == STOPPED => {
             crate::info!("turn cancelled by /stop");
             "⏹ Stopped.".to_string()
         }
@@ -577,14 +658,17 @@ async fn run_compact(
     chat_id: i64,
     mut stop: watch::Receiver<bool>,
 ) {
-    let typing = tokio::spawn(typing_loop(cfg.clone(), client.clone(), chat_id));
+    let _typing = AbortOnDrop(tokio::spawn(typing_loop(
+        cfg.clone(),
+        client.clone(),
+        chat_id,
+    )));
     let mut a = agent.lock().await;
     let outcome = tokio::select! {
         r = a.compact_now() => Some(r),
         _ = stop.changed() => None,
     };
     drop(a);
-    typing.abort();
 
     let reply = match outcome {
         None => "⏹ Stopped.".to_string(),
@@ -623,7 +707,9 @@ async fn set_commands(client: &reqwest::Client, cfg: &Config) {
                 { "command": "memory", "description": "Show the curated memory profile" },
                 { "command": "remember", "description": "Remember a durable fact" },
                 { "command": "forget", "description": "Forget memory entries by id or text" },
-                { "command": "promote", "description": "Stage a memory entry for the profile" }
+                { "command": "promote", "description": "Stage a memory entry for the profile" },
+                { "command": "approve", "description": "Apply the curated candidate profile" },
+                { "command": "reject", "description": "Discard the curated candidate profile" }
             ]
         }))
         .send()
@@ -640,7 +726,7 @@ fn command_arg(text: &str) -> String {
 
 /// True if `text` is the slash command `name` (tolerating a `@bot` suffix).
 fn is_command(text: &str, name: &str) -> bool {
-    let Some(token) = text.trim().split_whitespace().next() else {
+    let Some(token) = text.split_whitespace().next() else {
         return false;
     };
     let Some(rest) = token.strip_prefix('/') else {

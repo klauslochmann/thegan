@@ -128,6 +128,7 @@ impl Agent {
     /// Run one user turn to completion: model -> tools -> model -> ... -> text.
     pub async fn run_turn(&mut self, user_input: &str) -> Result<String, String> {
         self.refresh_memory();
+        self.last = None;
         self.history.push(Message::user(user_input));
         let specs = self.specs();
         let cancel = AtomicBool::new(false);
@@ -147,14 +148,17 @@ impl Agent {
             stats.total_tokens += usage.total_tokens;
             stats.cost += usage.cost;
 
-            if usage.total_tokens >= self.cfg.compact_threshold {
-                self.maybe_compact(usage.total_tokens).await?;
-            }
-
             stats.tools += msg.tool_calls.as_ref().map(|c| c.len() as u32).unwrap_or(0);
             stats.elapsed_ms = started.elapsed().as_millis() as u64;
             self.last = Some(stats.clone());
-            if let Some(result) = self.absorb(msg, &mut |_| {}, &cancel) {
+            let finished = self.absorb(msg, &mut |_| {}, &cancel);
+            // Compact *after* the assistant message and its tool results are
+            // in the history, so the split never lands inside a tool exchange,
+            // and a failed compaction can never discard a received answer.
+            if usage.total_tokens >= self.cfg.compact_threshold {
+                self.try_compact(usage.total_tokens).await;
+            }
+            if let Some(result) = finished {
                 return Ok(result);
             }
         }
@@ -174,6 +178,7 @@ impl Agent {
         cancel: &AtomicBool,
     ) -> Result<String, String> {
         self.refresh_memory();
+        self.last = None;
         self.history.push(Message::user(user_input));
         let specs = self.specs();
         let started = Instant::now();
@@ -184,7 +189,7 @@ impl Agent {
 
         for turn in 1..=self.cfg.max_turns {
             if cancel.load(Ordering::Relaxed) {
-                return Err("stopped by /stop".into());
+                return Err(crate::telegram::STOPPED.into());
             }
             let (msg, usage) = self
                 .provider
@@ -198,14 +203,14 @@ impl Agent {
             stats.total_tokens += usage.total_tokens;
             stats.cost += usage.cost;
 
-            if usage.total_tokens >= self.cfg.compact_threshold {
-                self.maybe_compact(usage.total_tokens).await?;
-            }
-
             stats.tools += msg.tool_calls.as_ref().map(|c| c.len() as u32).unwrap_or(0);
             stats.elapsed_ms = started.elapsed().as_millis() as u64;
             self.last = Some(stats.clone());
-            if let Some(result) = self.absorb(msg, &mut on_tool, cancel) {
+            let finished = self.absorb(msg, &mut on_tool, cancel);
+            if usage.total_tokens >= self.cfg.compact_threshold && !cancel.load(Ordering::Relaxed) {
+                self.try_compact(usage.total_tokens).await;
+            }
+            if let Some(result) = finished {
                 return Ok(result);
             }
         }
@@ -254,6 +259,13 @@ impl Agent {
             usage.prompt_tokens,
             usage.completion_tokens
         );
+    }
+
+    /// Best-effort compaction: a failure is logged and the turn goes on.
+    async fn try_compact(&mut self, tokens: u64) {
+        if let Err(e) = self.maybe_compact(tokens).await {
+            crate::error!("compaction failed (history kept): {e}");
+        }
     }
 
     async fn maybe_compact(&mut self, tokens: u64) -> Result<(), String> {
@@ -342,6 +354,16 @@ impl Agent {
             "removed {n} entr{}",
             if n == 1 { "y" } else { "ies" }
         ))
+    }
+
+    pub fn approve(&mut self) -> Result<String, String> {
+        let msg = self.memory.approve()?;
+        self.refresh_memory();
+        Ok(msg)
+    }
+
+    pub fn reject(&self) -> Result<String, String> {
+        self.memory.reject()
     }
 
     pub fn promote(&self, id: &str) -> Result<String, String> {

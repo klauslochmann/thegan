@@ -292,6 +292,8 @@ impl Provider {
         let mut buf: Vec<u8> = Vec::new();
 
         let stall = stream_stall();
+        let mut saw_done = false;
+        let mut finish: Option<String> = None;
         // The stream is done at `[DONE]`; we must not wait for the connection
         // to close, because some upstreams keep it open (or keep sending
         // keep-alive bytes), which would hang the turn forever.
@@ -316,15 +318,31 @@ impl Provider {
                 }
                 if data == "[DONE]" {
                     crate::debug!("stream: saw [DONE], ending");
+                    saw_done = true;
                     break 'stream;
                 }
                 let Ok(parsed) = serde_json::from_str::<StreamChunk>(data) else {
+                    // Mid-stream errors arrive as `{"error": {...}}` — surface
+                    // them instead of silently producing an empty turn.
+                    if let Ok(v) = serde_json::from_str::<Value>(data) {
+                        if let Some(err) = v.get("error") {
+                            let msg = err
+                                .get("message")
+                                .and_then(Value::as_str)
+                                .map(String::from)
+                                .unwrap_or_else(|| err.to_string());
+                            return Err(format!("openrouter stream error: {msg}"));
+                        }
+                    }
                     continue;
                 };
                 if let Some(u) = parsed.usage {
                     usage = Usage::from(u);
                 }
                 for choice in parsed.choices {
+                    if let Some(fr) = choice.finish_reason {
+                        finish = Some(fr);
+                    }
                     if let Some(text) = choice.delta.content {
                         if !text.is_empty() {
                             content.push_str(&text);
@@ -356,6 +374,15 @@ impl Provider {
                     }
                 }
             }
+        }
+
+        // A connection that closes before `[DONE]` *and* without a finish
+        // reason is a truncated reply, not a complete one.
+        if !saw_done && finish.is_none() {
+            return Err("stream ended unexpectedly (connection closed before completion)".into());
+        }
+        if finish.as_deref() == Some("length") && acc.is_empty() && content.is_empty() {
+            return Err("model hit its output limit without producing anything".into());
         }
 
         let tool_calls = if acc.is_empty() {
@@ -418,6 +445,7 @@ struct RawUsage {
     prompt_tokens: u64,
     #[serde(default)]
     completion_tokens: u64,
+    #[serde(default)]
     total_tokens: u64,
     #[serde(default)]
     cost: f64,
@@ -428,7 +456,12 @@ impl From<RawUsage> for Usage {
         Self {
             prompt_tokens: u.prompt_tokens,
             completion_tokens: u.completion_tokens,
-            total_tokens: u.total_tokens,
+            // Some upstreams omit the total; derive it so compaction still triggers.
+            total_tokens: if u.total_tokens > 0 {
+                u.total_tokens
+            } else {
+                u.prompt_tokens + u.completion_tokens
+            },
             cost: u.cost,
         }
     }
@@ -436,16 +469,20 @@ impl From<RawUsage> for Usage {
 
 #[derive(Deserialize)]
 struct StreamChunk {
+    #[serde(default)]
     choices: Vec<StreamChoice>,
     usage: Option<RawUsage>,
 }
 
 #[derive(Deserialize)]
 struct StreamChoice {
+    #[serde(default)]
     delta: Delta,
+    #[serde(default)]
+    finish_reason: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 struct Delta {
     content: Option<String>,
     tool_calls: Option<Vec<ToolCallDelta>>,
@@ -453,6 +490,7 @@ struct Delta {
 
 #[derive(Deserialize)]
 struct ToolCallDelta {
+    #[serde(default)]
     index: u64,
     id: Option<String>,
     #[serde(rename = "type")]
