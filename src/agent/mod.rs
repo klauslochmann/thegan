@@ -122,7 +122,17 @@ impl Agent {
         if name == "memory" {
             return self.memory.call(args);
         }
-        self.tools.call(name, args, cancel)
+        // Tools block the thread (sync process wait). `block_in_place` hands this
+        // worker's queue - including tasks the turn just spawned (typing,
+        // status summaries) - to other workers, so they keep running.
+        if tokio::runtime::Handle::try_current()
+            .map(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+            .unwrap_or(false)
+        {
+            tokio::task::block_in_place(|| self.tools.call(name, args, cancel))
+        } else {
+            self.tools.call(name, args, cancel)
+        }
     }
 
     /// Run one user turn to completion: model -> tools -> model -> ... -> text.
