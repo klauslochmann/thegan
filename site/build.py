@@ -144,7 +144,7 @@ def home():
 <h1>A tiny agent.<br><em>Loyal. Fast. Yours.</em></h1>
 <p class="lead">Thegan is an AI agent that lives in Telegram and feels at home on a Raspberry Pi: a single static binary, about 2&nbsp;MB of RAM at idle, no runtime, no database, no Docker.</p>
 <div class="term" style="max-width:640px;margin:0 auto 26px"><pre class="cp">curl -fsSL https://thegan.klauslochmann.com/install.sh | sh</pre></div>
-<div class="cta"><a class="btn p" href="#raspberry-pi">Why Raspberry Pi</a><a class="btn" href="{REPO}" rel="noopener">View on GitHub ↗</a></div>
+<div class="cta"><a class="btn p" href="#raspberry-pi">Why Raspberry Pi</a><a class="btn" href="/case.html">Runs on a router →</a><a class="btn" href="{REPO}" rel="noopener">View on GitHub ↗</a></div>
 <div class="stats">
 <div class="stat"><b>1.9 MB</b><span>static ARMv7 binary</span></div>
 <div class="stat"><b>~2 MB</b><span>RAM at idle (Pi 3)</span></div>
@@ -174,7 +174,7 @@ snapshots older than 30 days — shall I?
 <section id="raspberry-pi" aria-labelledby="pi"><div class="wrap two">
 <div><h2 id="pi">Made for the Pi in your drawer</h2>
 <p class="sub" style="margin-bottom:0">Most AI agents want Node, Python, Docker and a gigabyte of RAM. Thegan runs on a Raspberry Pi 3 Model B with 1&nbsp;GB — and barely notices.</p>
-<ul class="chk"><li><b>One static binary.</b> No runtime, no libc surprises — prebuilt for 32-bit Raspberry Pi OS (ARMv7), 64-bit (arm64) and x86_64.</li><li><b>~2 MB RAM idle.</b> Measured on a Pi 3 Model B running Raspberry Pi OS (Debian 13): about 2&nbsp;MB resident, 5 threads, near-zero CPU while waiting.</li><li><b>No inbound ports.</b> Telegram long-polling goes outbound only — no port forwarding, no dynamic DNS, no TLS certificates.</li><li><b>Runs forever.</b> A systemd user unit with linger starts it at boot and restarts it on failure.</li><li><b>SD-card friendly.</b> Memory is two small text files; no database writes hammering your card.</li><li><b>The model runs in the cloud.</b> Your Pi is the hands, the model provider is the brain — a reply costs a fraction of a cent.</li></ul><p style="margin-top:18px;color:var(--mut)">The same static binary also runs on an OpenWrt router — <a href="/case.html">read the router case</a>.</p></div>
+<ul class="chk"><li><b>One static binary.</b> No runtime, no libc surprises — prebuilt for 32-bit Raspberry Pi OS (ARMv7), 64-bit (arm64) and x86_64.</li><li><b>~2 MB RAM idle.</b> Measured on a Pi 3 Model B running Raspberry Pi OS (Debian 13): about 2&nbsp;MB resident, 5 threads, near-zero CPU while waiting.</li><li><b>No inbound ports.</b> Telegram long-polling goes outbound only — no port forwarding, no dynamic DNS, no TLS certificates.</li><li><b>Runs forever.</b> A systemd user unit with linger starts it at boot and restarts it on failure.</li><li><b>SD-card friendly.</b> Memory is two small text files; no database writes hammering your card.</li><li><b>The model runs in the cloud.</b> Your Pi is the hands, the model provider is the brain — a reply costs a fraction of a cent.</li></ul><p style="margin-top:22px"><a class="btn" href="/case.html">Case: Thegan on a home router →</a></p></div>
 <div class="term" role="img" aria-label="Installing Thegan on a Raspberry Pi"><div class="bar"><i></i><i></i><i></i></div><pre><span class="c">pi@raspberrypi:~$</span> curl -fsSL https://thegan.klauslochmann.com/install.sh | sh
 thegan: downloading thegan-armv7-unknown-linux-musleabihf ...
 thegan: installed to ~/.local/bin/thegan
