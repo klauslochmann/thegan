@@ -6,7 +6,8 @@ Wants=network-online.target
 [Service]
 EnvironmentFile=%h/.config/thegan/env
 WorkingDirectory=%h
-ExecStart=%h/.cargo/bin/thegan --serve
+# install.sh puts the binary in ~/.local/bin; if you used `cargo install --git`, use %h/.cargo/bin/thegan instead
+ExecStart=%h/.local/bin/thegan --serve
 Restart=always
 RestartSec=3
 

@@ -158,7 +158,7 @@ def home():
 <ul class="chk"><li><b>Streaming replies</b> edited into one message, Markdown converted to Telegram HTML.</li><li><b>Live status</b> from a cheap utility model while tools are running.</li><li><b>Never blocked</b> — <code>/stop</code> works even mid-turn; extra messages are queued.</li></ul></div>
 <div class="term" role="img" aria-label="Example Telegram conversation with Thegan"><div class="bar"><i></i><i></i><i></i></div><pre><span class="b">you ›</span> why is the backup job red?
 
-<span class="w">⚙ Prüfe das Backup-Log …</span>
+<span class="w">⚙ Checking the backup log …</span>
 
 <span class="g">thegan ›</span> The nightly job failed at 03:12: the
 target disk is 98% full. I can prune
@@ -175,7 +175,7 @@ snapshots older than 30 days — shall I?
 <div><h2 id="pi">Made for the Pi in your drawer</h2>
 <p class="sub" style="margin-bottom:0">Most AI agents want Node, Python, Docker and a gigabyte of RAM. Thegan runs on a Raspberry Pi 3 Model B with 1&nbsp;GB — and barely notices.</p>
 <ul class="chk"><li><b>One static binary.</b> No runtime, no libc surprises — prebuilt for 32-bit Raspberry Pi OS (ARMv7), 64-bit (arm64) and x86_64.</li><li><b>~2 MB RAM idle.</b> Measured on a Pi 3 Model B running Raspberry Pi OS (Debian 13): about 2&nbsp;MB resident, 5 threads, near-zero CPU while waiting.</li><li><b>No inbound ports.</b> Telegram long-polling goes outbound only — no port forwarding, no dynamic DNS, no TLS certificates.</li><li><b>Runs forever.</b> A systemd user unit with linger starts it at boot and restarts it on failure.</li><li><b>SD-card friendly.</b> Memory is two small text files; no database writes hammering your card.</li><li><b>The model runs in the cloud.</b> Your Pi is the hands, the model provider is the brain — a reply costs a fraction of a cent.</li></ul></div>
-<div class="term" role="img" aria-label="Installing Thegan on a Raspberry Pi"><div class="bar"><i></i><i></i><i></i></div><pre><span class="c">pi@raspberrypi:~$</span> curl -fsSL thegan.klauslochmann.com/install.sh | sh
+<div class="term" role="img" aria-label="Installing Thegan on a Raspberry Pi"><div class="bar"><i></i><i></i><i></i></div><pre><span class="c">pi@raspberrypi:~$</span> curl -fsSL https://thegan.klauslochmann.com/install.sh | sh
 thegan: downloading thegan-armv7-unknown-linux-musleabihf ...
 thegan: installed to ~/.local/bin/thegan
 
@@ -240,10 +240,12 @@ thegan --once "summarize the last backup log"</pre></div></div>
 ENV = [
 ("TELEGRAM_TOKEN","yes","—","Bot token from @BotFather."),
 ("THEGAN_PROVIDER","no","openrouter","openrouter, openai, anthropic or google."),
-("OPENROUTER_API_KEY","yes*","—","Key for the chosen provider (see above)."),
+("OPENROUTER_API_KEY","yes","—","Key for the chosen provider (see above)."),
 ("OPENAI_API_KEY / ANTHROPIC_API_KEY / GOOGLE_API_KEY","—","—","Set the one for your provider; Google also accepts GEMINI_API_KEY."),
 ("THEGAN_CHAT","yes*","—","The one chat allowed to use the bot (*unless THEGAN_ALLOW_ANY=1)."),
+("THEGAN_ALLOW_ANY","no","0","1 lets any chat use the bot — dangerous; skips the THEGAN_CHAT check."),
 ("THEGAN_MODEL","no","deepseek/deepseek-v4.1-flash","Main model for the agent loop."),
+("THEGAN_MAX_TOKENS","no","4096","Token cap; Anthropic requires it, Gemini uses it when set."),
 ("THEGAN_UTILITY_MODEL","no","google/gemma-4-26b-a4b-it","Cheap model for live status summaries; empty disables them."),
 ("THEGAN_MAX_TURNS","no","50","Hard cap on tool-call turns per message."),
 ("THEGAN_COMPACT_AT","no","24000","Token threshold that triggers history compaction."),
@@ -298,7 +300,7 @@ systemctl --user enable --now thegan</pre>
 <p>Run Thegan as a user service with the unit in <code>contrib/thegan.service</code>:</p>
 <pre>[Service]
 EnvironmentFile=%h/.config/thegan/env
-ExecStart=%h/.cargo/bin/thegan --serve
+ExecStart=%h/.local/bin/thegan --serve
 Restart=always</pre>
 <p>Scheduled jobs are plain systemd timers calling <code>thegan --once</code>. An hourly <code>thegan --curate</code> timer keeps the memory profile tidy; it exits before any model call unless something has been staged.</p>
 <h2 id="security">Security model</h2>

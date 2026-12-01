@@ -7,5 +7,5 @@ Wants=network-online.target
 Type=oneshot
 EnvironmentFile=%h/.config/thegan/env
 WorkingDirectory=%h
-ExecStart=%h/.cargo/bin/thegan --curate
+ExecStart=%h/.local/bin/thegan --curate
 # The core profile is written atomically; a failed run just keeps the old one.
