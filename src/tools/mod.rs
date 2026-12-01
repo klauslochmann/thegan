@@ -4,6 +4,7 @@ mod bash;
 mod edit;
 mod grep;
 mod read;
+mod web;
 mod write;
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -100,6 +101,36 @@ impl ToolRegistry {
                     }
                 }
             }),
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "web_search",
+                    "description": "Search the web (keyless) and return a short list of titles, URLs and snippets. Uses a SearxNG instance when THEGAN_SEARCH_URL is set, otherwise the DuckDuckGo Instant Answer API plus Wikipedia. Follow up with web_fetch to read a promising result.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "query": { "type": "string" },
+                            "count": { "type": "integer", "description": "max results (default 8)" }
+                        },
+                        "required": ["query"]
+                    }
+                }
+            }),
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "web_fetch",
+                    "description": "Fetch a URL over http(s) and return its readable text (HTML is stripped of tags and scripts). Use it to read a page found with web_search, documentation, news, or any public URL.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "url": { "type": "string" },
+                            "max_chars": { "type": "integer", "description": "cap on returned characters (default 20000)" }
+                        },
+                        "required": ["url"]
+                    }
+                }
+            }),
         ]
     }
 
@@ -120,6 +151,8 @@ impl ToolRegistry {
             "write" => write::run(&value),
             "edit" => edit::run(&value),
             "grep" => grep::run(&value),
+            "web_search" => web::search(&value),
+            "web_fetch" => web::fetch(&value),
             other => format!("error: unknown tool '{other}'"),
         };
         // bash keeps the tail (errors live at the bottom); the rest keep the head.

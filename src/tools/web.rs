@@ -1,0 +1,715 @@
+//! Web access: `web_search` (keyless search) and `web_fetch` (fetch a URL and
+//! extract readable text).
+//!
+//! Search backends, tried in order:
+//!   1. A **SearxNG** instance via `THEGAN_SEARCH_URL` (e.g.
+//!      `http://127.0.0.1:8080`) returning JSON. This is the only reliable way
+//!      to run a real, general web search with no API key — point it at your own
+//!      instance.
+//!   2. **DuckDuckGo Instant Answer API** (no key; only "instant answers").
+//!   3. **Wikipedia** search API (no key; factual).
+//!
+//! Public search engines (DuckDuckGo HTML, Mojeek, Brave, Ecosia, Startpage …)
+//! and the public SearxNG instances now all sit behind JavaScript/bot walls, so
+//! scraping them from a server is not a viable default. `web_fetch` works on any
+//! public URL and needs no backend.
+
+use std::time::Duration;
+
+use serde_json::Value;
+
+use super::arg;
+
+const UA: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Safari/537.36";
+/// A self-identifying agent for the search APIs. Some sites — Wikipedia's
+/// Varnish, for one — reject a *browser* UA on HTTP/1.1 (the only version
+/// reqwest speaks without the `http2` feature) as an obvious bot, while a
+/// descriptive UA is served normally.
+const API_UA: &str = "thegan/0.3 (https://thegan.klauslochmann.com)";
+
+/// Default cap on the text returned by `web_fetch` (chars), overridable per call
+/// with `max_chars` or globally with `THEGAN_WEB_MAX_CHARS`.
+const DEFAULT_MAX_CHARS: usize = 20_000;
+/// Hard cap on the raw response body we download.
+const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
+
+/// One search hit.
+struct Hit {
+    title: String,
+    url: String,
+    snippet: String,
+}
+
+fn timeout_secs() -> u64 {
+    std::env::var("THEGAN_WEB_TIMEOUT")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|&s| s > 0)
+        .unwrap_or(20)
+}
+
+fn client(ua: &str) -> reqwest::Client {
+    reqwest::Client::builder()
+        .user_agent(ua)
+        .timeout(Duration::from_secs(timeout_secs()))
+        .connect_timeout(Duration::from_secs(10))
+        .build()
+        .expect("build http client")
+}
+
+/// Run a future to completion on its own thread with a fresh runtime.
+///
+/// The agent's tool loop is synchronous (`block_in_place`), and a runtime can
+/// neither be created nor driven from inside an existing runtime context — so
+/// the HTTP work gets a small dedicated thread and runtime of its own.
+fn block_on<F, Fut, T>(f: F) -> T
+where
+    F: FnOnce() -> Fut + Send,
+    Fut: std::future::Future<Output = T>,
+    T: Send,
+{
+    std::thread::scope(|s| {
+        s.spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("build web runtime")
+                .block_on(f())
+        })
+        .join()
+        .expect("web worker thread panicked")
+    })
+}
+
+// ---------------------------------------------------------------------------
+// web_search
+// ---------------------------------------------------------------------------
+
+pub fn search(args: &Value) -> String {
+    let Some(query) = arg(args, "query") else {
+        return "error: missing 'query'".into();
+    };
+    let query = query.trim();
+    if query.is_empty() {
+        return "error: 'query' must not be empty".into();
+    }
+    let count = args
+        .get("count")
+        .and_then(Value::as_u64)
+        .unwrap_or(8)
+        .clamp(1, 20) as usize;
+    match block_on(|| run_search(query, count)) {
+        Ok(s) => s,
+        Err(e) => format!("error: {e}"),
+    }
+}
+
+async fn run_search(query: &str, count: usize) -> Result<String, String> {
+    let client = client(API_UA);
+
+    if let Ok(base) = std::env::var("THEGAN_SEARCH_URL") {
+        let base = base.trim().trim_end_matches('/').to_string();
+        if !base.is_empty() {
+            match searxng(&client, &base, query, count).await {
+                Ok(hits) if !hits.is_empty() => {
+                    return Ok(format_hits(&format!("SearxNG {base}"), &hits));
+                }
+                Ok(_) => crate::debug!("searxng returned no results; falling back"),
+                Err(e) => crate::debug!("searxng failed ({e}); falling back"),
+            }
+        }
+    }
+
+    let mut hits = Vec::new();
+    match ddg_instant(&client, query).await {
+        Ok(h) => hits.extend(h),
+        Err(e) => crate::debug!("duckduckgo instant answer failed: {e}"),
+    }
+    match wikipedia(&client, query, count).await {
+        Ok(h) => hits.extend(h),
+        Err(e) => crate::debug!("wikipedia search failed: {e}"),
+    }
+
+    if hits.is_empty() {
+        return Ok(format!(
+            "no results for {query:?}. Keyless search is limited — try web_fetch on a \
+             specific URL, or set THEGAN_SEARCH_URL to a SearxNG instance."
+        ));
+    }
+    hits.truncate(count);
+    Ok(format_hits("DuckDuckGo Instant Answer + Wikipedia", &hits))
+}
+
+fn format_hits(source: &str, hits: &[Hit]) -> String {
+    let mut out = format!("Results (source: {source}):\n");
+    for (i, h) in hits.iter().enumerate() {
+        let title = if h.title.trim().is_empty() {
+            "(untitled)"
+        } else {
+            h.title.trim()
+        };
+        out.push_str(&format!(
+            "{}. {}\n   {}\n   {}\n",
+            i + 1,
+            title,
+            h.url.trim(),
+            h.snippet.split_whitespace().collect::<Vec<_>>().join(" ")
+        ));
+    }
+    out.trim_end().to_string()
+}
+
+// --- SearxNG (JSON API) ----------------------------------------------------
+
+async fn searxng(
+    client: &reqwest::Client,
+    base: &str,
+    query: &str,
+    count: usize,
+) -> Result<Vec<Hit>, String> {
+    let url = format!("{base}/search?q={}&format=json&safesearch=0", enc(query));
+    let resp = client.get(&url).send().await.map_err(|e| e.to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!("searxng HTTP {}", resp.status()));
+    }
+    let text = resp.text().await.map_err(|e| e.to_string())?;
+    Ok(parse_searx(&text, count))
+}
+
+fn parse_searx(text: &str, count: usize) -> Vec<Hit> {
+    let Ok(v) = serde_json::from_str::<Value>(text) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    if let Some(arr) = v.get("results").and_then(Value::as_array) {
+        for r in arr.iter().take(count) {
+            out.push(Hit {
+                title: str_of(r, "title"),
+                url: str_of(r, "url"),
+                snippet: str_of(r, "content"),
+            });
+        }
+    }
+    out
+}
+
+// --- DuckDuckGo Instant Answer API -----------------------------------------
+
+async fn ddg_instant(client: &reqwest::Client, query: &str) -> Result<Vec<Hit>, String> {
+    let url = format!(
+        "https://api.duckduckgo.com/?q={}&format=json&no_html=1&skip_disambig=1&t=thegan",
+        enc(query)
+    );
+    let resp = client.get(&url).send().await.map_err(|e| e.to_string())?;
+    let text = resp.text().await.map_err(|e| e.to_string())?;
+    Ok(parse_ddg(&text))
+}
+
+fn parse_ddg(text: &str) -> Vec<Hit> {
+    let Ok(v) = serde_json::from_str::<Value>(text) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let abstract_text = str_of(&v, "AbstractText");
+    if !abstract_text.is_empty() {
+        out.push(Hit {
+            title: str_of(&v, "Heading"),
+            url: str_of(&v, "AbstractURL"),
+            snippet: abstract_text,
+        });
+    }
+    if let Some(topics) = v.get("RelatedTopics").and_then(Value::as_array) {
+        for t in topics {
+            push_topic(t, &mut out);
+        }
+    }
+    out
+}
+
+fn push_topic(t: &Value, out: &mut Vec<Hit>) {
+    if let Some(sub) = t.get("Topics").and_then(Value::as_array) {
+        for s in sub {
+            push_topic(s, out);
+        }
+        return;
+    }
+    let text = str_of(t, "Text");
+    let url = str_of(t, "FirstURL");
+    if !text.is_empty() && !url.is_empty() {
+        let title = text.split(" - ").next().unwrap_or(&text).to_string();
+        out.push(Hit {
+            title,
+            url,
+            snippet: text,
+        });
+    }
+}
+
+// --- Wikipedia -------------------------------------------------------------
+
+async fn wikipedia(
+    client: &reqwest::Client,
+    query: &str,
+    count: usize,
+) -> Result<Vec<Hit>, String> {
+    let url = format!(
+        "https://en.wikipedia.org/w/api.php?action=query&list=search&format=json&srlimit={count}\
+         &srprop=snippet&srsearch={}",
+        enc(query)
+    );
+    let resp = client.get(&url).send().await.map_err(|e| e.to_string())?;
+    let text = resp.text().await.map_err(|e| e.to_string())?;
+    Ok(parse_wikipedia(&text, count))
+}
+
+fn parse_wikipedia(text: &str, count: usize) -> Vec<Hit> {
+    let Ok(v) = serde_json::from_str::<Value>(text) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    if let Some(arr) = v.pointer("/query/search").and_then(Value::as_array) {
+        for r in arr.iter().take(count) {
+            let title = str_of(r, "title");
+            out.push(Hit {
+                url: format!(
+                    "https://en.wikipedia.org/wiki/{}",
+                    enc(&title.replace(' ', "_"))
+                ),
+                title,
+                snippet: collapse_ws(&decode_entities(&strip_tags(&str_of(r, "snippet")))),
+            });
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// web_fetch
+// ---------------------------------------------------------------------------
+
+pub fn fetch(args: &Value) -> String {
+    let Some(url) = arg(args, "url") else {
+        return "error: missing 'url'".into();
+    };
+    let url = url.trim();
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return "error: 'url' must start with http:// or https://".into();
+    }
+    let max_chars = args
+        .get("max_chars")
+        .and_then(Value::as_u64)
+        .map(|n| n as usize)
+        .or_else(|| {
+            std::env::var("THEGAN_WEB_MAX_CHARS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+        })
+        .unwrap_or(DEFAULT_MAX_CHARS)
+        .clamp(500, 400_000);
+
+    match block_on(|| fetch_url(url)) {
+        Ok((ctype, body)) => {
+            let text = if ctype.contains("html") {
+                let mut t = String::new();
+                if let Some(title) = html_title(&body) {
+                    t.push_str(&format!("# {title}\n\n"));
+                }
+                t.push_str(&html_to_text(&body));
+                t
+            } else {
+                body
+            };
+            let text = text.trim();
+            if text.is_empty() {
+                return format!("(no readable text at {url})");
+            }
+            truncate(text, max_chars)
+        }
+        Err(e) => format!("error: {e}"),
+    }
+}
+
+fn truncate(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let cut: String = text.chars().take(max_chars).collect();
+    format!("{cut}\n…\n[truncated at {max_chars} characters]")
+}
+
+async fn fetch_url(url: &str) -> Result<(String, String), String> {
+    let client = client(UA);
+    let resp = client
+        .get(url)
+        .header(
+            reqwest::header::ACCEPT,
+            "text/html,text/plain,application/xhtml+xml,application/json;q=0.9,*/*;q=0.5",
+        )
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    let status = resp.status();
+    if !status.is_success() {
+        return Err(format!("HTTP {status} for {url}"));
+    }
+    let ctype = resp
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    let mut resp = resp;
+    let mut buf: Vec<u8> = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
+        if buf.len() + chunk.len() > MAX_BODY_BYTES {
+            let take = MAX_BODY_BYTES - buf.len();
+            buf.extend_from_slice(&chunk[..take]);
+            break;
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok((ctype, String::from_utf8_lossy(&buf).into_owned()))
+}
+
+// ---------------------------------------------------------------------------
+// HTML → text
+// ---------------------------------------------------------------------------
+
+/// Strip tags, decode entities and collapse whitespace. Not a full parser, but
+/// good enough to hand a page to a language model.
+fn html_to_text(html: &str) -> String {
+    let mut out = String::with_capacity(html.len() / 3);
+    let n = html.len();
+    let mut i = 0usize;
+    while i < n {
+        if html.as_bytes()[i] != b'<' {
+            let start = i;
+            while i < n && html.as_bytes()[i] != b'<' {
+                i += 1;
+            }
+            out.push_str(&html[start..i]);
+            continue;
+        }
+        let rest = &html[i..];
+        let head = rest.get(..9).unwrap_or(rest).to_ascii_lowercase();
+        if head.starts_with("<script") {
+            i = skip_block(html, i, "</script>");
+            continue;
+        }
+        if head.starts_with("<style") {
+            i = skip_block(html, i, "</style>");
+            continue;
+        }
+        if head.starts_with("<noscript") {
+            i = skip_block(html, i, "</noscript>");
+            continue;
+        }
+        if rest.starts_with("<!--") {
+            match rest.find("-->") {
+                Some(p) => {
+                    i += p + 3;
+                    continue;
+                }
+                None => break,
+            }
+        }
+        let tagname: String = rest[1..]
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric() || *c == '/')
+            .collect();
+        if is_block_tag(tagname.trim_matches('/')) {
+            out.push('\n');
+        }
+        match rest.find('>') {
+            Some(p) => i += p + 1,
+            None => break,
+        }
+    }
+    collapse_ws(&decode_entities(&out))
+}
+
+fn skip_block(html: &str, start: usize, end: &str) -> usize {
+    match html[start..].find(end) {
+        Some(p) => start + p + end.len(),
+        None => html.len(),
+    }
+}
+
+fn is_block_tag(tag: &str) -> bool {
+    matches!(
+        tag,
+        "p" | "br"
+            | "div"
+            | "li"
+            | "ul"
+            | "ol"
+            | "tr"
+            | "table"
+            | "section"
+            | "article"
+            | "header"
+            | "footer"
+            | "h1"
+            | "h2"
+            | "h3"
+            | "h4"
+            | "h5"
+            | "h6"
+            | "blockquote"
+            | "pre"
+            | "hr"
+            | "form"
+            | "nav"
+            | "aside"
+            | "main"
+            | "figure"
+            | "figcaption"
+            | "dl"
+            | "dt"
+            | "dd"
+    )
+}
+
+fn html_title(html: &str) -> Option<String> {
+    let low = html.to_ascii_lowercase();
+    let start = low.find("<title")?;
+    let gt = low[start..].find('>')? + start + 1;
+    let end = low[gt..].find("</title>")? + gt;
+    let title = collapse_ws(&decode_entities(&html[gt..end]));
+    if title.is_empty() {
+        None
+    } else {
+        Some(title)
+    }
+}
+
+/// Remove everything between `<` and `>` (used for Wikipedia snippets).
+fn strip_tags(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut in_tag = false;
+    for c in s.chars() {
+        match c {
+            '<' => in_tag = true,
+            '>' => in_tag = false,
+            _ if !in_tag => out.push(c),
+            _ => {}
+        }
+    }
+    out
+}
+
+fn collapse_ws(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut blank = 0u32;
+    for line in s.split('\n') {
+        let line = line.split_whitespace().collect::<Vec<_>>().join(" ");
+        if line.is_empty() {
+            blank += 1;
+            if blank <= 1 {
+                out.push('\n');
+            }
+        } else {
+            blank = 0;
+            out.push_str(&line);
+            out.push('\n');
+        }
+    }
+    out.trim().to_string()
+}
+
+fn decode_entities(s: &str) -> String {
+    if !s.contains('&') {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    let mut rest = s;
+    while let Some(pos) = rest.find('&') {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos..];
+        // An entity is short; look for its terminator within a small window.
+        let semi = after
+            .char_indices()
+            .take_while(|(k, _)| *k <= 10)
+            .find(|(_, c)| *c == ';')
+            .map(|(k, _)| k);
+        match semi.and_then(|k| decode_entity(&after[..=k])) {
+            Some(c) => {
+                out.push(c);
+                rest = &after[semi.unwrap() + 1..];
+            }
+            None => {
+                out.push('&');
+                rest = &after[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Decode one `&name;` / `&#nn;` / `&#xhh;` entity.
+fn decode_entity(s: &str) -> Option<char> {
+    let inner = s.strip_prefix('&')?.strip_suffix(';')?;
+    if inner.is_empty() || inner.len() > 8 {
+        return None;
+    }
+    if let Some(hex) = inner
+        .strip_prefix("#x")
+        .or_else(|| inner.strip_prefix("#X"))
+    {
+        return u32::from_str_radix(hex, 16).ok().and_then(char::from_u32);
+    }
+    if let Some(dec) = inner.strip_prefix('#') {
+        return dec.parse::<u32>().ok().and_then(char::from_u32);
+    }
+    Some(match inner {
+        "amp" => '&',
+        "lt" => '<',
+        "gt" => '>',
+        "quot" => '"',
+        "apos" => '\'',
+        "nbsp" => ' ',
+        "hellip" => '…',
+        "mdash" => '—',
+        "ndash" => '–',
+        "rsquo" => '’',
+        "lsquo" => '‘',
+        "ldquo" => '“',
+        "rdquo" => '”',
+        "copy" => '©',
+        "reg" => '®',
+        "trade" => '™',
+        "deg" => '°',
+        "euro" => '€',
+        "pound" => '£',
+        "laquo" => '«',
+        "raquo" => '»',
+        "middot" => '·',
+        "bull" => '•',
+        "times" => '×',
+        "divide" => '÷',
+        "sect" => '§',
+        "para" => '¶',
+        "minus" => '−',
+        "ge" => '≥',
+        "le" => '≤',
+        "rarr" => '→',
+        "larr" => '←',
+        "harr" => '↔',
+        _ => return None,
+    })
+}
+
+/// Percent-encode every byte outside the RFC 3986 unreserved set (query values,
+/// path segments).
+fn enc(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    for b in s.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+fn str_of(v: &Value, key: &str) -> String {
+    v.get(key)
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn extracts_text_and_title() {
+        let html = "<html><head><title>A &amp; B</title><style>x{y:1}</style>\
+                    <script>var x=1;</script></head><body><h1>Hello</h1>\
+                    <p>World&nbsp;&mdash; ok</p><!-- c --><ul><li>one</li><li>two</li></ul>\
+                    </body></html>";
+        assert_eq!(html_title(html).as_deref(), Some("A & B"));
+        let text = html_to_text(html);
+        assert!(text.contains("Hello"));
+        assert!(text.contains("World — ok"), "{text}");
+        assert!(text.contains("one"));
+        assert!(!text.contains("var x"));
+        assert!(!text.contains("x{y"));
+        assert!(!text.contains("<!--"));
+    }
+
+    #[test]
+    fn decodes_entities() {
+        assert_eq!(
+            decode_entities("a &amp; b &#65; &#x42; &lt;"),
+            "a & b A B <"
+        );
+        assert_eq!(decode_entities("plain & unknown ;"), "plain & unknown ;");
+        assert_eq!(decode_entities("100% &euro; 5 &times; 3"), "100% € 5 × 3");
+    }
+
+    #[test]
+    fn encodes_query() {
+        assert_eq!(enc("a b&c=d/e"), "a%20b%26c%3Dd%2Fe");
+        assert_eq!(enc("caf\u{e9}"), "caf%C3%A9");
+    }
+
+    #[test]
+    fn parses_wikipedia() {
+        let body = r#"{"query":{"search":[
+            {"title":"OpenWrt","snippet":"an <span class=\"searchmatch\">open</span>-source project"}
+        ]}}"#;
+        let hits = parse_wikipedia(body, 5);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].title, "OpenWrt");
+        assert_eq!(hits[0].url, "https://en.wikipedia.org/wiki/OpenWrt");
+        assert_eq!(hits[0].snippet, "an open-source project");
+    }
+
+    #[test]
+    fn parses_ddg() {
+        let body = r#"{"Heading":"OpenWrt","AbstractText":"an OS","AbstractURL":"https://ex/1",
+            "RelatedTopics":[{"Text":"OpenWrt - wiki","FirstURL":"https://ex/2"},
+            {"Name":"x","Topics":[{"Text":"nested","FirstURL":"https://ex/3"}]}]}"#;
+        let hits = parse_ddg(body);
+        let urls: Vec<&str> = hits.iter().map(|h| h.url.as_str()).collect();
+        assert_eq!(urls, ["https://ex/1", "https://ex/2", "https://ex/3"]);
+        assert_eq!(hits[1].title, "OpenWrt");
+    }
+
+    #[test]
+    fn parses_searx() {
+        let body = r#"{"results":[{"title":"T","url":"https://u","content":"c"}]}"#;
+        let hits = parse_searx(body, 5);
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].url, "https://u");
+    }
+
+    #[test]
+    fn rejects_bad_url() {
+        assert!(fetch(&json!({"url": "file:///etc/passwd"})).contains("http"));
+        assert!(search(&json!({"query": "  "})).contains("must not be empty"));
+    }
+
+    // Live checks — run explicitly with `cargo test -- --ignored`.
+    #[test]
+    #[ignore]
+    fn live_fetch_example() {
+        let out = fetch(&json!({"url": "https://example.com"}));
+        assert!(out.contains("Example Domain"), "{out}");
+    }
+
+    #[test]
+    #[ignore]
+    fn live_search_wikipedia() {
+        let out = search(&json!({"query": "openwrt", "count": 3}));
+        assert!(out.contains("wikipedia.org"), "{out}");
+    }
+}
