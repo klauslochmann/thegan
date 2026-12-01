@@ -105,7 +105,7 @@ impl ToolRegistry {
                 "type": "function",
                 "function": {
                     "name": "web_search",
-                    "description": "Search the web (keyless) and return a short list of titles, URLs and snippets. Uses a SearxNG instance when THEGAN_SEARCH_URL is set, otherwise the DuckDuckGo Instant Answer API plus Wikipedia. Follow up with web_fetch to read a promising result.",
+                    "description": "Search the web and return a short list of titles, URLs and snippets. Tries the configured backends in order (THEGAN_SEARCH_BACKENDS: Tavily, SearxNG, DuckDuckGo, Wikipedia) and uses the first that yields results. Follow up with web_fetch to read a promising result.",
                     "parameters": {
                         "type": "object",
                         "properties": {

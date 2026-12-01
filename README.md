@@ -26,13 +26,15 @@ be: a small, loyal helper.
 - **Capped tool output.** Tool results are trimmed to ~2000 lines / 50 KB and
   `bash` is killed after `THEGAN_BASH_TIMEOUT` seconds, so one huge command
   cannot blow up the context or wedge the agent.
-- **Web access, no API key.** `web_fetch` downloads any http(s) URL and
-  returns its readable text (HTML stripped of tags and scripts). `web_search`
-  finds pages and returns short lists of titles, URLs and snippets. With
-  `THEGAN_SEARCH_URL` set it queries your own **SearxNG** instance (the reliable
-  keyless option); otherwise it falls back to the **DuckDuckGo Instant Answer
-  API** plus **Wikipedia**. The big engines now block scripted clients, so a
-  self-hosted SearxNG is the way to a real web search with no key.
+- **Web access.** `web_fetch` downloads any http(s) URL and returns its
+  readable text (HTML stripped of tags and scripts). `web_search` tries a
+  configurable ordered list of backends (`THEGAN_SEARCH_BACKENDS`, default
+  `tavily,searxng,duckduckgo,wikipedia`) and returns the first that has results:
+  **Tavily** (with `TAVILY_API_KEY`), a self-hosted **SearxNG**
+  (`THEGAN_SEARCH_URL`), the **DuckDuckGo Instant Answer API** and
+  **Wikipedia**. Unconfigured backends are skipped, so it works with no key at
+  all (via the two keyless APIs) and searches properly once you add Tavily or a
+  SearxNG. See [Web search](#web-search).
 - **Small, file-based memory.** A curated profile (`core.md`) is injected every
   turn; each turn's conversation is distilled into an append-only, searchable
   log (`log.jsonl`) on compaction, `/new` and shutdown. Plain files, no
@@ -112,7 +114,10 @@ same for all four. Endpoints can be pointed at a proxy or a mock with
 | `THEGAN_MAX_TURNS` | no | `50` |
 | `THEGAN_COMPACT_AT` | no | `24000` |
 | `THEGAN_BASH_TIMEOUT` | no | `60` (seconds) |
-| `THEGAN_SEARCH_URL` | no | — (SearxNG base URL, e.g. `http://127.0.0.1:8080`; empty = keyless fallbacks) |
+| `TAVILY_API_KEY` | no | — (enables the Tavily backend) |
+| `THEGAN_TAVILY_URL` | no | `https://api.tavily.com/search` (endpoint override) |
+| `THEGAN_SEARCH_BACKENDS` | no | `tavily,searxng,duckduckgo,wikipedia` (order in which search backends are tried) |
+| `THEGAN_SEARCH_URL` | no | — (SearxNG base URL, e.g. `http://127.0.0.1:8080`) |
 | `THEGAN_WEB_TIMEOUT` | no | `20` (seconds per web request) |
 | `THEGAN_WEB_MAX_CHARS` | no | `20000` (cap on `web_fetch` output) |
 | `THEGAN_HTTP_TIMEOUT` | no | `120` (seconds; non-streaming request deadline) |
@@ -215,21 +220,24 @@ token usage and tool result sizes. `THEGAN_LOG=quiet` keeps only errors.
 
 The agent has two web tools: `web_search` (find pages) and `web_fetch` (read
 one). `web_fetch` works on any public URL out of the box, no key. `web_search`
-is **keyless** and picks a backend in this order:
+tries a fixed list of backends in order and returns the first that yields
+results; the order is `THEGAN_SEARCH_BACKENDS`
+(default `tavily,searxng,duckduckgo,wikipedia`):
 
-1. **SearxNG** — if `THEGAN_SEARCH_URL` is set (for example
-   `http://127.0.0.1:8080`), it is queried with `format=json`. This is the only
-   way to get a real, general web search with no API key: run your own instance
-   (`docker run -d -p 8080:8080 searxng/searxng`) and point `THEGAN_SEARCH_URL`
-   at it.
-2. **DuckDuckGo Instant Answer API** — no key, but only "instant answers"
+1. **Tavily** — a real web search; requires `TAVILY_API_KEY`. The default first
+   choice.
+2. **SearxNG** — your own instance (`THEGAN_SEARCH_URL`, queried with
+   `format=json`); run `docker run -d -p 8080:8080 searxng/searxng`.
+3. **DuckDuckGo Instant Answer API** — no key, but only "instant answers"
    (abstracts, related topics).
-3. **Wikipedia** — no key; solid for factual queries.
+4. **Wikipedia** — no key; solid for factual queries.
 
+A backend that is not configured (no key, no URL) is skipped, so with no
+configuration at all `web_search` still works through the two keyless backends.
 Public search engines (DuckDuckGo HTML, Mojeek, Brave, Ecosia, Startpage) and
-the public SearxNG instances now sit behind JavaScript/bot walls and return
-nothing useful to a script, which is why the fallbacks above are limited. For
-real searching, run SearxNG.
+the public SearxNG instances sit behind JavaScript/bot walls and return nothing
+useful to a script, which is why Tavily or a self-hosted SearxNG is the way to
+a real search.
 
 ### Attachments
 

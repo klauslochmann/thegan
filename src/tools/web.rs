@@ -1,18 +1,21 @@
-//! Web access: `web_search` (keyless search) and `web_fetch` (fetch a URL and
-//! extract readable text).
+//! Web access: `web_search` (search) and `web_fetch` (fetch a URL and extract
+//! readable text).
 //!
-//! Search backends, tried in order:
-//!   1. A **SearxNG** instance via `THEGAN_SEARCH_URL` (e.g.
-//!      `http://127.0.0.1:8080`) returning JSON. This is the only reliable way
-//!      to run a real, general web search with no API key — point it at your own
-//!      instance.
-//!   2. **DuckDuckGo Instant Answer API** (no key; only "instant answers").
-//!   3. **Wikipedia** search API (no key; factual).
+//! `web_search` tries a configurable, ordered list of backends
+//! (`THEGAN_SEARCH_BACKENDS`, default `tavily,searxng,duckduckgo,wikipedia`) and
+//! returns the first non-empty result set:
+//!   1. **Tavily** — a real web search; needs `TAVILY_API_KEY`.
+//!   2. **SearxNG** — a self-hosted instance via `THEGAN_SEARCH_URL`.
+//!   3. **DuckDuckGo Instant Answer API** — keyless, but only "instant answers".
+//!   4. **Wikipedia** — keyless; factual.
+//!
+//! A backend that is not configured (no key / no URL) is skipped.
 //!
 //! Public search engines (DuckDuckGo HTML, Mojeek, Brave, Ecosia, Startpage …)
 //! and the public SearxNG instances now all sit behind JavaScript/bot walls, so
-//! scraping them from a server is not a viable default. `web_fetch` works on any
-//! public URL and needs no backend.
+//! scraping them from a server is not viable — hence Tavily or a self-hosted
+//! SearxNG for real search, and the two keyless APIs as a fallback. `web_fetch`
+//! works on any public URL and needs no backend.
 
 use std::time::Duration;
 
@@ -104,40 +107,183 @@ pub fn search(args: &Value) -> String {
     }
 }
 
+/// Search backends, tried in the order set by `THEGAN_SEARCH_BACKENDS`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Backend {
+    Tavily,
+    Searxng,
+    DuckDuckGo,
+    Wikipedia,
+}
+
+impl Backend {
+    fn parse(s: &str) -> Option<Backend> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "tavily" => Some(Backend::Tavily),
+            "searxng" | "searx" => Some(Backend::Searxng),
+            "duckduckgo" | "ddg" => Some(Backend::DuckDuckGo),
+            "wikipedia" | "wiki" => Some(Backend::Wikipedia),
+            _ => None,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Backend::Tavily => "Tavily",
+            Backend::Searxng => "SearxNG",
+            Backend::DuckDuckGo => "DuckDuckGo Instant Answer",
+            Backend::Wikipedia => "Wikipedia",
+        }
+    }
+
+    /// Whether this backend has everything it needs to run right now.
+    fn configured(self) -> bool {
+        match self {
+            Backend::Tavily => tavily_key().is_some(),
+            Backend::Searxng => search_url().is_some(),
+            Backend::DuckDuckGo | Backend::Wikipedia => true,
+        }
+    }
+}
+
+/// Default order: Tavily (when a key is set), then a self-hosted SearxNG, then
+/// the two keyless APIs.
+const DEFAULT_BACKENDS: &str = "tavily,searxng,duckduckgo,wikipedia";
+
+/// Parse `THEGAN_SEARCH_BACKENDS` into an ordered, de-duplicated backend list.
+/// Unknown names are logged and skipped; an empty result falls back to the
+/// default order.
+fn backend_order() -> Vec<Backend> {
+    let raw =
+        std::env::var("THEGAN_SEARCH_BACKENDS").unwrap_or_else(|_| DEFAULT_BACKENDS.to_string());
+    let mut out = Vec::new();
+    for part in raw.split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        match Backend::parse(part) {
+            Some(b) if !out.contains(&b) => out.push(b),
+            Some(_) => {}
+            None => {
+                crate::error!("unknown search backend {part:?} in THEGAN_SEARCH_BACKENDS; ignoring")
+            }
+        }
+    }
+    if out.is_empty() {
+        out = DEFAULT_BACKENDS
+            .split(',')
+            .filter_map(Backend::parse)
+            .collect();
+    }
+    out
+}
+
+fn tavily_key() -> Option<String> {
+    std::env::var("TAVILY_API_KEY")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn search_url() -> Option<String> {
+    std::env::var("THEGAN_SEARCH_URL")
+        .ok()
+        .map(|s| s.trim().trim_end_matches('/').to_string())
+        .filter(|s| !s.is_empty())
+}
+
 async fn run_search(query: &str, count: usize) -> Result<String, String> {
     let client = client(API_UA);
+    let mut tried: Vec<&str> = Vec::new();
+    let mut failed: Vec<String> = Vec::new();
 
-    if let Ok(base) = std::env::var("THEGAN_SEARCH_URL") {
-        let base = base.trim().trim_end_matches('/').to_string();
-        if !base.is_empty() {
-            match searxng(&client, &base, query, count).await {
-                Ok(hits) if !hits.is_empty() => {
-                    return Ok(format_hits(&format!("SearxNG {base}"), &hits));
-                }
-                Ok(_) => crate::debug!("searxng returned no results; falling back"),
-                Err(e) => crate::debug!("searxng failed ({e}); falling back"),
+    for backend in backend_order() {
+        if !backend.configured() {
+            continue;
+        }
+        let result = match backend {
+            Backend::Tavily => tavily(&client, query, count).await,
+            Backend::Searxng => {
+                let base = search_url().unwrap_or_default();
+                searxng(&client, &base, query, count).await
+            }
+            Backend::DuckDuckGo => ddg_instant(&client, query).await,
+            Backend::Wikipedia => wikipedia(&client, query, count).await,
+        };
+        match result {
+            Ok(mut hits) if !hits.is_empty() => {
+                hits.truncate(count);
+                return Ok(format_hits(backend.label(), &hits));
+            }
+            Ok(_) => tried.push(backend.label()),
+            Err(e) => {
+                crate::debug!("{} failed: {e}", backend.label());
+                failed.push(format!("{} ({e})", backend.label()));
             }
         }
     }
 
-    let mut hits = Vec::new();
-    match ddg_instant(&client, query).await {
-        Ok(h) => hits.extend(h),
-        Err(e) => crate::debug!("duckduckgo instant answer failed: {e}"),
+    let mut out = format!("no results for {query:?}.");
+    if !tried.is_empty() {
+        out.push_str(&format!(" Tried: {}.", tried.join(", ")));
     }
-    match wikipedia(&client, query, count).await {
-        Ok(h) => hits.extend(h),
-        Err(e) => crate::debug!("wikipedia search failed: {e}"),
+    if !failed.is_empty() {
+        out.push_str(&format!(" Failed: {}.", failed.join("; ")));
     }
+    if tavily_key().is_none() && search_url().is_none() {
+        out.push_str(" Set TAVILY_API_KEY or THEGAN_SEARCH_URL for a stronger search.");
+    }
+    Ok(out)
+}
 
-    if hits.is_empty() {
-        return Ok(format!(
-            "no results for {query:?}. Keyless search is limited — try web_fetch on a \
-             specific URL, or set THEGAN_SEARCH_URL to a SearxNG instance."
+// --- Tavily ----------------------------------------------------------------
+
+async fn tavily(client: &reqwest::Client, query: &str, count: usize) -> Result<Vec<Hit>, String> {
+    let key = tavily_key().ok_or("TAVILY_API_KEY is not set")?;
+    let url = std::env::var("THEGAN_TAVILY_URL")
+        .unwrap_or_else(|_| "https://api.tavily.com/search".to_string());
+    let body = serde_json::json!({
+        "api_key": key,
+        "query": query,
+        "max_results": count,
+        "search_depth": "basic",
+        "include_answer": false,
+        "include_raw_content": false,
+    });
+    let resp = client
+        .post(&url)
+        .header(reqwest::header::AUTHORIZATION, format!("Bearer {key}"))
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    let status = resp.status();
+    let text = resp.text().await.map_err(|e| e.to_string())?;
+    if !status.is_success() {
+        return Err(format!(
+            "tavily HTTP {status}: {}",
+            text.chars().take(200).collect::<String>()
         ));
     }
-    hits.truncate(count);
-    Ok(format_hits("DuckDuckGo Instant Answer + Wikipedia", &hits))
+    Ok(parse_tavily(&text, count))
+}
+
+fn parse_tavily(text: &str, count: usize) -> Vec<Hit> {
+    let Ok(v) = serde_json::from_str::<Value>(text) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    if let Some(arr) = v.get("results").and_then(Value::as_array) {
+        for r in arr.iter().take(count) {
+            out.push(Hit {
+                title: str_of(r, "title"),
+                url: str_of(r, "url"),
+                snippet: str_of(r, "content"),
+            });
+        }
+    }
+    out
 }
 
 fn format_hits(source: &str, hits: &[Hit]) -> String {
@@ -693,6 +839,26 @@ mod tests {
     }
 
     #[test]
+    fn parses_tavily() {
+        let body = r#"{"query":"q","results":[
+            {"title":"A","url":"https://a","content":"snippet a","score":0.9},
+            {"title":"B","url":"https://b","content":"snippet b"}]}"#;
+        let hits = parse_tavily(body, 5);
+        let urls: Vec<&str> = hits.iter().map(|h| h.url.as_str()).collect();
+        assert_eq!(urls, ["https://a", "https://b"]);
+        assert_eq!(hits[0].title, "A");
+        assert_eq!(hits[1].snippet, "snippet b");
+    }
+
+    #[test]
+    fn parses_backend_names() {
+        assert_eq!(Backend::parse("Tavily"), Some(Backend::Tavily));
+        assert_eq!(Backend::parse(" ddg "), Some(Backend::DuckDuckGo));
+        assert_eq!(Backend::parse("searx"), Some(Backend::Searxng));
+        assert_eq!(Backend::parse("bogus"), None);
+    }
+
+    #[test]
     fn rejects_bad_url() {
         assert!(fetch(&json!({"url": "file:///etc/passwd"})).contains("http"));
         assert!(search(&json!({"query": "  "})).contains("must not be empty"));
@@ -711,5 +877,52 @@ mod tests {
     fn live_search_wikipedia() {
         let out = search(&json!({"query": "openwrt", "count": 3}));
         assert!(out.contains("wikipedia.org"), "{out}");
+    }
+
+    // Self-contained: a local mock server checks the Tavily request shape and
+    // response parsing without touching the network. Run with
+    // `cargo test -- --ignored mock_tavily`.
+    #[test]
+    #[ignore]
+    fn mock_tavily_roundtrip() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let n = sock.read(&mut buf).unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            assert!(req.starts_with("POST /search "), "bad request line: {req}");
+            assert!(
+                req.to_ascii_lowercase()
+                    .contains("authorization: bearer tvly-test"),
+                "missing auth header: {req}"
+            );
+            assert!(
+                req.contains("\"api_key\":\"tvly-test\""),
+                "missing api_key: {req}"
+            );
+            let body =
+                r#"{"results":[{"title":"Mock","url":"https://mock.example/x","content":"hi"}]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            sock.write_all(resp.as_bytes()).unwrap();
+        });
+
+        std::env::set_var("THEGAN_TAVILY_URL", format!("http://{addr}/search"));
+        std::env::set_var("TAVILY_API_KEY", "tvly-test");
+        std::env::set_var("THEGAN_SEARCH_BACKENDS", "tavily");
+        let out = search(&json!({"query": "mock", "count": 2}));
+        std::env::remove_var("THEGAN_TAVILY_URL");
+        std::env::remove_var("TAVILY_API_KEY");
+        std::env::remove_var("THEGAN_SEARCH_BACKENDS");
+        server.join().unwrap();
+        assert!(out.contains("https://mock.example/x"), "{out}");
+        assert!(out.contains("Tavily"), "{out}");
     }
 }
