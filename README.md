@@ -57,6 +57,8 @@ key, one model string.
 | `THEGAN_MAX_TURNS` | no | `50` |
 | `THEGAN_COMPACT_AT` | no | `24000` |
 | `THEGAN_BASH_TIMEOUT` | no | `60` (seconds) |
+| `THEGAN_HTTP_TIMEOUT` | no | `120` (seconds; non-streaming request deadline) |
+| `THEGAN_STREAM_STALL` | no | `60` (seconds; abort a stalled stream) |
 | `THEGAN_LOG` | no | `info` (`quiet`/`info`/`debug`) |
 | `THEGAN_MEMORY` | no | `core+log` (`off`/`core`/`core+log`) |
 | `THEGAN_MEMORY_DIR` | no | `$XDG_DATA_HOME/thegan` |

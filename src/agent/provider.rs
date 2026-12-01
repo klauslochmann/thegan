@@ -5,8 +5,34 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::env;
+use std::time::Duration;
 
 const ENDPOINT: &str = "https://openrouter.ai/api/v1/chat/completions";
+
+/// Overall deadline for a non-streaming request (compaction, distillation, the
+/// `--once` path). Override with `THEGAN_HTTP_TIMEOUT` (seconds).
+const DEFAULT_HTTP_TIMEOUT: u64 = 120;
+/// How long a streaming response may go without a single byte before we give
+/// up. A stalled stream must never wedge the whole bot. Override with
+/// `THEGAN_STREAM_STALL` (seconds).
+const DEFAULT_STREAM_STALL: u64 = 60;
+
+fn http_timeout() -> Duration {
+    Duration::from_secs(env_secs("THEGAN_HTTP_TIMEOUT", DEFAULT_HTTP_TIMEOUT))
+}
+
+fn stream_stall() -> Duration {
+    Duration::from_secs(env_secs("THEGAN_STREAM_STALL", DEFAULT_STREAM_STALL))
+}
+
+fn env_secs(key: &str, default: u64) -> u64 {
+    env::var(key)
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .filter(|&s| s > 0)
+        .unwrap_or(default)
+}
 
 /// One chat message. The `Option` fields map onto the OpenAI-compatible wire
 /// format; absent fields are omitted rather than sent as `null`.
@@ -82,8 +108,15 @@ pub struct Provider {
 
 impl Provider {
     pub fn new(api_key: &str, model: &str) -> Self {
+        // A connect timeout keeps a black-holed TCP handshake from hanging the
+        // request; per-request deadlines are layered on in `complete` and
+        // `stream_complete`.
+        let client = reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(15))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
         Self {
-            client: reqwest::Client::new(),
+            client,
             api_key: api_key.into(),
             model: model.into(),
         }
@@ -108,6 +141,7 @@ impl Provider {
             .post(ENDPOINT)
             .bearer_auth(&self.api_key)
             .json(&body)
+            .timeout(http_timeout())
             .send()
             .await
             .map_err(|e| format!("request failed: {e}"))?;
@@ -149,13 +183,18 @@ impl Provider {
             body["tools"] = serde_json::json!(tools);
         }
 
-        let mut resp = self
+        let send = self
             .client
             .post(ENDPOINT)
             .bearer_auth(&self.api_key)
             .json(&body)
-            .send()
+            .send();
+        // Bound the wait for response headers; the body is covered by the
+        // per-chunk stall timeout below.
+        let deadline = http_timeout();
+        let mut resp = tokio::time::timeout(deadline, send)
             .await
+            .map_err(|_| format!("no response headers within {}s", deadline.as_secs()))?
             .map_err(|e| format!("request failed: {e}"))?;
 
         if !resp.status().is_success() {
@@ -171,11 +210,14 @@ impl Provider {
         // character split across two network chunks cannot be corrupted.
         let mut buf: Vec<u8> = Vec::new();
 
-        while let Some(chunk) = resp
-            .chunk()
-            .await
-            .map_err(|e| format!("stream error: {e}"))?
-        {
+        let stall = stream_stall();
+        loop {
+            let chunk = match tokio::time::timeout(stall, resp.chunk()).await {
+                Ok(Ok(Some(c))) => c,
+                Ok(Ok(None)) => break,
+                Ok(Err(e)) => return Err(format!("stream error: {e}")),
+                Err(_) => return Err(format!("stream stalled: no data for {}s", stall.as_secs())),
+            };
             buf.extend_from_slice(&chunk);
             while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
                 let line: Vec<u8> = buf.drain(..=pos).collect();
