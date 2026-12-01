@@ -48,7 +48,9 @@ async fn run() -> Result<(), String> {
                 agent.run_turn(&prompt).await?
             };
             if let Some(stats) = agent.last_stats() {
-                if let Some(footer) = telegram::status_footer(stats, &cfg) {
+                if let Some(footer) =
+                    telegram::status_footer(stats, agent.provider_label().as_str(), &cfg)
+                {
                     reply.push_str("\n\n");
                     reply.push_str(&footer);
                 }

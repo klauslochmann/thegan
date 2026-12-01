@@ -42,6 +42,10 @@ pub struct Agent {
     memory_index: Option<usize>,
     /// Stats of the most recent turn, for the status footer.
     last: Option<TurnStats>,
+    /// Provider the process started with. A `THEGAN_MODELS` entry without a
+    /// `provider:` prefix means this one, and a `/model` switch must not
+    /// change what the other entries point at.
+    base_api: Api,
 }
 
 impl Agent {
@@ -70,6 +74,7 @@ impl Agent {
             None => None,
         };
 
+        let base_api = cfg.api;
         Self {
             cfg,
             provider,
@@ -78,6 +83,7 @@ impl Agent {
             history,
             memory_index,
             last: None,
+            base_api,
         }
     }
 
@@ -418,6 +424,104 @@ impl Agent {
         !self.memory.enabled()
     }
 
+    // --- model switching (`/model`) --------------------------------------
+
+    /// The model this session is currently using (may differ from the
+    /// `THEGAN_MODEL` the process started with, after `/model`).
+    pub fn active_model(&self) -> String {
+        self.cfg.model.clone()
+    }
+
+    /// Provider label of the active model.
+    pub fn provider_label(&self) -> String {
+        self.cfg.api.label().to_string()
+    }
+
+    /// Human-readable numbered list of `THEGAN_MODELS`, with the active model
+    /// marked and annotated with its provider.
+    pub fn model_list(&self) -> String {
+        let mut out = String::from("Models (send /model <number> or /model <id>):\n");
+        for (i, entry) in self.cfg.models.iter().enumerate() {
+            let (name, api) = split_model(entry, self.base_api);
+            if name == self.cfg.model {
+                out.push_str(&format!(
+                    "* {}. {} [{}] (active)\n",
+                    i + 1,
+                    name,
+                    api.label()
+                ));
+            } else {
+                out.push_str(&format!("  {}. {} [{}]\n", i + 1, name, api.label()));
+            }
+        }
+        out.push_str("Switch applies to this session only.");
+        out
+    }
+
+    /// Switch the model for this session. `arg` is a 1-based number from
+    /// [`Agent::model_list`] or an exact model id. The provider may be given as
+    /// `provider:model`; a bare entry keeps the provider configured for it in
+    /// `THEGAN_MODELS`. Only known entries are accepted.
+    pub fn set_model(&mut self, arg: &str) -> Result<String, String> {
+        let arg = arg.trim();
+        if arg.is_empty() {
+            return Err(self.model_list());
+        }
+        // A number selects by position; anything else must match a listed
+        // entry verbatim (with or without its provider prefix).
+        let entry = match arg.parse::<usize>() {
+            Ok(n) if n >= 1 && n <= self.cfg.models.len() => self.cfg.models[n - 1].clone(),
+            Ok(n) => {
+                return Err(format!(
+                    "no model number {n} — /model lists {} entries",
+                    self.cfg.models.len()
+                ))
+            }
+            Err(_) => match self.resolve_model(arg) {
+                Some(entry) => entry,
+                None => {
+                    return Err(format!(
+                        "{arg:?} is not one of the configured models.\n{}",
+                        self.model_list()
+                    ))
+                }
+            },
+        };
+
+        let (model, api) = split_model(&entry, self.base_api);
+        // Fail before touching state, so a missing key leaves the agent on the
+        // model that actually works.
+        let key = api
+            .api_key()
+            .map_err(|e| format!("cannot switch to {}: {e}", api.label()))?;
+        let note = if model == self.cfg.model && api == self.cfg.api {
+            "already active".to_string()
+        } else {
+            format!("switched to {model} [{}]", api.label())
+        };
+        self.cfg.api = api;
+        self.cfg.api_key = key.clone();
+        self.cfg.model = model.to_string();
+        self.provider = Provider::new(api, &key, model);
+        Ok(note)
+    }
+
+    /// Match `arg` against the configured entries, either as a full
+    /// `provider:model` string or as a bare model id.
+    fn resolve_model(&self, arg: &str) -> Option<String> {
+        let (want, want_api) = split_model(arg, self.base_api);
+        let explicit = arg.contains(':');
+        self.cfg.models.iter().find_map(|entry| {
+            let (name, api) = split_model(entry, self.base_api);
+            let hit = if explicit {
+                name == want && api == want_api
+            } else {
+                name == arg
+            };
+            hit.then(|| entry.clone())
+        })
+    }
+
     pub fn remember(&self, text: &str) -> Result<String, String> {
         let entry = self.memory.add(text, Vec::new(), "user")?;
         Ok(format!("remembered [{}]: {}", entry.id, entry.text))
@@ -454,6 +558,19 @@ impl Agent {
     }
 }
 
+/// Split a `THEGAN_MODELS` entry into `(model, api)`. A leading recognised
+/// provider name (`openrouter:`, `openai:`, `anthropic:`, `google:`) selects
+/// the backend; a bare entry — including OpenRouter's `vendor/model` ids —
+/// keeps `default`.
+fn split_model(entry: &str, default: Api) -> (&str, Api) {
+    if let Some((head, rest)) = entry.split_once(':') {
+        if let Some(api) = Api::from_name(head) {
+            return (rest.trim(), api);
+        }
+    }
+    (entry.trim(), default)
+}
+
 /// True when the most recent user message carries inline images.
 fn last_user_has_images(history: &[Message]) -> bool {
     history
@@ -477,4 +594,129 @@ fn strip_user_images(history: &mut [Message]) {
 fn looks_like_vision_error(err: &str) -> bool {
     let e = err.to_ascii_lowercase();
     e.contains("image") || e.contains("vision") || e.contains("modality")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::MemoryConfig;
+    use crate::tools::ToolRegistry;
+
+    fn cfg(models: &[&str], model: &str) -> Config {
+        Config {
+            telegram_token: "TEST".into(),
+            api: Api::OpenRouter,
+            api_key: "k".into(),
+            model: model.into(),
+            models: models.iter().map(|m| m.to_string()).collect(),
+            allowed_chat: None,
+            system_prompt: String::new(),
+            max_turns: 1,
+            compact_threshold: 1000,
+            utility_model: String::new(),
+            summary_interval: 15,
+            summary_first: 10,
+            upload_dir: std::env::temp_dir().join("thegan-test-model"),
+            vision: true,
+            max_upload_bytes: 1024,
+            boot_notice: false,
+            memory: MemoryConfig {
+                enabled: false,
+                log_enabled: false,
+                dir: std::env::temp_dir().join("thegan-test-model-mem"),
+                core_max_bytes: 0,
+                inject_bytes: 0,
+                log_max_lines: 0,
+                distill_on_new: false,
+                distill_on_shutdown: false,
+                curate_auto: true,
+            },
+        }
+    }
+
+    fn agent(models: &[&str], model: &str) -> Agent {
+        Agent::new(cfg(models, model), ToolRegistry::new())
+    }
+
+    /// A leading `provider:` prefix picks the backend; a bare model id keeps
+    /// the default, however many slashes it has.
+    #[test]
+    fn split_model_reads_provider_prefix() {
+        assert_eq!(
+            split_model("openai:gpt-5.2", Api::OpenRouter),
+            ("gpt-5.2", Api::OpenAi)
+        );
+        assert_eq!(
+            split_model("gemini:gemini-3-pro", Api::OpenRouter),
+            ("gemini-3-pro", Api::Google)
+        );
+        assert_eq!(
+            split_model("deepseek/deepseek-v4.1-flash", Api::Google),
+            ("deepseek/deepseek-v4.1-flash", Api::Google)
+        );
+        // An unknown prefix is part of the model id, not a provider.
+        assert_eq!(
+            split_model("qwen/qwen3:free", Api::OpenRouter),
+            ("qwen/qwen3:free", Api::OpenRouter)
+        );
+    }
+
+    #[test]
+    fn model_list_marks_the_active_entry() {
+        let a = agent(&["a/one", "google:b/two"], "b/two");
+        let list = a.model_list();
+        assert!(list.contains("* 2. b/two [google] (active)"), "{list}");
+        assert!(list.contains("  1. a/one [openrouter]"), "{list}");
+        assert!(list.contains("session only"), "{list}");
+    }
+
+    #[test]
+    fn set_model_accepts_number_and_id() {
+        // The switch refuses a provider whose key is missing, so both providers
+        // exercised here need a key — a bare `cargo test` shell has neither.
+        std::env::set_var("GOOGLE_API_KEY", "test-key");
+        std::env::set_var("OPENROUTER_API_KEY", "test-key");
+        let mut a = agent(&["a/one", "google:b/two"], "a/one");
+        assert_eq!(a.set_model("2").unwrap(), "switched to b/two [google]");
+        assert_eq!(a.active_model(), "b/two");
+        assert_eq!(a.provider_label(), "google");
+        // A bare id resolves too, and the entry keeps its provider.
+        assert_eq!(
+            a.set_model("a/one").unwrap(),
+            "switched to a/one [openrouter]"
+        );
+        assert_eq!(a.provider_label(), "openrouter");
+        // The full prefixed form is accepted as well.
+        assert_eq!(
+            a.set_model("google:b/two").unwrap(),
+            "switched to b/two [google]"
+        );
+        assert!(a.set_model("2").unwrap().contains("already active"));
+    }
+
+    #[test]
+    fn set_model_rejects_unknown_and_out_of_range() {
+        let mut a = agent(&["a/one"], "a/one");
+        let err = a.set_model("9").unwrap_err();
+        assert!(err.contains("no model number 9"), "{err}");
+        let err = a.set_model("openai:gpt-5.2").unwrap_err();
+        assert!(err.contains("not one of the configured models"), "{err}");
+        // Unchanged after a rejected switch.
+        assert_eq!(a.active_model(), "a/one");
+        assert_eq!(a.provider_label(), "openrouter");
+        // Empty argument falls back to the list, not an error message.
+        assert!(a.set_model("").unwrap_err().contains("1. a/one"));
+    }
+
+    /// A provider whose key is missing must fail the switch loudly and leave
+    /// the working model in place.
+    #[test]
+    fn set_model_needs_the_provider_key() {
+        std::env::remove_var("OPENAI_API_KEY");
+        let mut a = agent(&["a/one", "openai:gpt-5.2"], "a/one");
+        let err = a.set_model("2").unwrap_err();
+        assert!(err.contains("OPENAI_API_KEY"), "{err}");
+        assert_eq!(a.active_model(), "a/one");
+        assert_eq!(a.provider_label(), "openrouter");
+    }
 }

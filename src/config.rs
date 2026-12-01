@@ -72,6 +72,10 @@ pub struct Config {
     /// API key for `api` (vendor-specific env var).
     pub api_key: String,
     pub model: String,
+    /// Models offered by `/model`, as `[provider:]model` entries
+    /// (`THEGAN_MODELS`, comma-separated). Empty or missing means the list is
+    /// just `model`, so `/model` stays a no-op on a plain setup.
+    pub models: Vec<String>,
     pub allowed_chat: Option<i64>,
     pub system_prompt: String,
     pub max_turns: u32,
@@ -132,12 +136,15 @@ impl Config {
             env::var("TELEGRAM_TOKEN").map_err(|_| "TELEGRAM_TOKEN is not set".to_string())?;
         let api = crate::agent::Api::from_env()?;
         let api_key = api.api_key()?;
+        let model = env::var("THEGAN_MODEL").unwrap_or_else(|_| DEFAULT_MODEL.to_string());
+        let models = model_list(&model);
 
         Ok(Self {
             telegram_token,
             api,
             api_key,
-            model: env::var("THEGAN_MODEL").unwrap_or_else(|_| DEFAULT_MODEL.to_string()),
+            model,
+            models,
             allowed_chat: allowed_chat()?,
             system_prompt: env::var("THEGAN_PROMPT")
                 .unwrap_or_else(|_| DEFAULT_SYSTEM_PROMPT.to_string()),
@@ -156,6 +163,25 @@ impl Config {
             memory: MemoryConfig::from_env(),
         })
     }
+}
+
+/// `THEGAN_MODELS` as a list. Entries are trimmed and de-duplicated
+/// (first occurrence wins, so `/model` numbers stay stable); an unset or empty
+/// variable falls back to the single startup model.
+fn model_list(model: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    if let Ok(v) = env::var("THEGAN_MODELS") {
+        for part in v.split(',') {
+            let part = part.trim();
+            if !part.is_empty() && !out.iter().any(|m| m == part) {
+                out.push(part.to_string());
+            }
+        }
+    }
+    if out.is_empty() {
+        out.push(model.to_string());
+    }
+    out
 }
 
 /// `THEGAN_CHAT` must name the one chat allowed to use the bot. Missing or
@@ -224,5 +250,35 @@ fn env_bool(key: &str, default: bool) -> bool {
         Ok("off") | Ok("false") | Ok("0") | Ok("no") => false,
         Ok("on") | Ok("true") | Ok("1") | Ok("yes") => true,
         _ => default,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `THEGAN_MODELS` parsing: trimmed, de-duplicated, first occurrence wins,
+    /// and an unset or empty variable degrades to the single startup model.
+    #[test]
+    fn model_list_parses_env() {
+        std::env::remove_var("THEGAN_MODELS");
+        assert_eq!(model_list("only/one"), vec!["only/one".to_string()]);
+
+        std::env::set_var("THEGAN_MODELS", "  ,  ");
+        assert_eq!(model_list("only/one"), vec!["only/one".to_string()]);
+
+        std::env::set_var(
+            "THEGAN_MODELS",
+            " a/one , google:b/two ,a/one, ,openai:c/three ",
+        );
+        assert_eq!(
+            model_list("ignored"),
+            vec![
+                "a/one".to_string(),
+                "google:b/two".to_string(),
+                "openai:c/three".to_string()
+            ]
+        );
+        std::env::remove_var("THEGAN_MODELS");
     }
 }

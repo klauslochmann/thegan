@@ -106,6 +106,7 @@ same for all four. Endpoints can be pointed at a proxy or a mock with
 | `ANTHROPIC_API_KEY` | yes for `anthropic` | — |
 | `GOOGLE_API_KEY` / `GEMINI_API_KEY` | yes for `google` | — |
 | `THEGAN_MODEL` | no | `deepseek/deepseek-v4.1-flash` |
+| `THEGAN_MODELS` | no | — (comma-separated `[provider:]model` entries offered by `/model`; unset means just `THEGAN_MODEL`) |
 | `THEGAN_MAX_TOKENS` | no | `4096` (Anthropic requires it; Gemini uses it when set) |
 | `THEGAN_CHAT` | yes (unless `THEGAN_ALLOW_ANY=1`) | — (a malformed value is a startup error) |
 | `THEGAN_ALLOW_ANY` | no | `0` (`1` lets any chat use the bot — dangerous) |
@@ -214,6 +215,10 @@ token usage and tool result sizes. `THEGAN_LOG=quiet` keeps only errors.
   just clears everything.
 - `/compact` — compress the history into a summary now, instead of waiting for
   the token threshold.
+- `/model` — list the models in `THEGAN_MODELS` and switch between them
+  (`/model 2` or `/model provider:model`). The change lasts for this session
+  only; the next start uses `THEGAN_MODEL` again. Entries without a `provider:`
+  prefix use `THEGAN_PROVIDER`.
 - `/memory` — show the curated profile and log statistics.
 - `/remember <text>` — append a durable fact to the log.
 - `/forget <id|text>` — remove matching log entries.

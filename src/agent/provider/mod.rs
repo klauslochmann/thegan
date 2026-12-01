@@ -93,19 +93,30 @@ pub enum Api {
 }
 
 impl Api {
+    /// Parse a provider name (`openrouter` | `openai` | `anthropic`/`claude` |
+    /// `google`/`gemini`); empty means the default. `None` for anything else,
+    /// so callers can decide whether a typo is fatal (`THEGAN_PROVIDER`) or
+    /// just an unknown entry in `THEGAN_MODELS`.
+    pub fn from_name(v: &str) -> Option<Self> {
+        match v.trim().to_ascii_lowercase().as_str() {
+            "" | "openrouter" => Some(Api::OpenRouter),
+            "openai" => Some(Api::OpenAi),
+            "anthropic" | "claude" => Some(Api::Anthropic),
+            "google" | "gemini" => Some(Api::Google),
+            _ => None,
+        }
+    }
+
     /// Read `THEGAN_PROVIDER` (`openrouter` | `openai` | `anthropic` | `google`).
     /// Defaults to OpenRouter, so existing setups keep working unchanged.
     pub fn from_env() -> Result<Self, String> {
         match env::var("THEGAN_PROVIDER") {
-            Ok(v) => match v.trim().to_ascii_lowercase().as_str() {
-                "" | "openrouter" => Ok(Api::OpenRouter),
-                "openai" => Ok(Api::OpenAi),
-                "anthropic" | "claude" => Ok(Api::Anthropic),
-                "google" | "gemini" => Ok(Api::Google),
-                other => Err(format!(
-                    "THEGAN_PROVIDER={other:?} is not one of openrouter, openai, anthropic, google"
-                )),
-            },
+            Ok(v) => Self::from_name(&v).ok_or_else(|| {
+                format!(
+                    "THEGAN_PROVIDER={:?} is not one of openrouter, openai, anthropic, google",
+                    v.trim()
+                )
+            }),
             Err(_) => Ok(Api::OpenRouter),
         }
     }

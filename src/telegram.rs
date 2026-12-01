@@ -25,7 +25,11 @@ use crate::config::Config;
 
 /// Plain-text status footer at the end of a turn: provider, model, context
 /// fill, duration and (when prices are configured) cost. No emoji.
-pub(crate) fn status_footer(stats: &crate::agent::TurnStats, cfg: &Config) -> Option<String> {
+pub(crate) fn status_footer(
+    stats: &crate::agent::TurnStats,
+    provider: &str,
+    cfg: &Config,
+) -> Option<String> {
     if matches!(
         std::env::var("THEGAN_STATUS").as_deref(),
         Ok("off") | Ok("0") | Ok("false") | Ok("no")
@@ -57,7 +61,7 @@ pub(crate) fn status_footer(stats: &crate::agent::TurnStats, cfg: &Config) -> Op
             line.push_str(" | $0.0000");
         }
     }
-    Some(format!("{} {}\n{}", cfg.api.label(), stats.model, line))
+    Some(format!("{} {}\n{}", provider, stats.model, line))
 }
 
 /// Compact token counts: 812, 12.3k, 1.2m.
@@ -118,9 +122,6 @@ const EDIT_INTERVAL: Duration = Duration::from_millis(1200);
 const TYPING_INTERVAL: Duration = Duration::from_secs(4);
 /// How often the placeholder's elapsed clock is refreshed during a turn.
 const DRAFT_TICK: Duration = Duration::from_secs(5);
-/// Telegram rejects an edit above 4096 characters; keep the live draft under
-/// that by showing only the newest part of a long streamed answer.
-const DRAFT_MAX_CHARS: usize = 3500;
 
 #[derive(Deserialize)]
 struct Updates {
@@ -831,6 +832,19 @@ pub async fn serve(cfg: &Config, agent: Agent) -> Result<(), String> {
                     let _ = send_message_id(&client, cfg, chat_id, &reply).await;
                     continue;
                 }
+
+                // `/model` lists the configured models; `/model <n|id>`
+                // switches the model for the rest of the session.
+                if is_command(text, "model") {
+                    let arg = command_arg(text);
+                    let reply = match agent.try_lock().ok().filter(|_| !is_busy(&current)) {
+                        Some(a) if arg.is_empty() => a.model_list(),
+                        Some(mut a) => a.set_model(&arg).unwrap_or_else(|e| format!("error: {e}")),
+                        None => busy().to_string(),
+                    };
+                    let _ = send_message_id(&client, cfg, chat_id, &reply).await;
+                    continue;
+                }
             }
 
             // A model turn (or `/compact`) runs concurrently — one at a time;
@@ -1012,7 +1026,7 @@ async fn run_turn(
     let request = user.text_content();
     // A failed placeholder (e.g. a 429 that outlived the retry) must not drop
     // the message: the turn runs anyway and the answer is sent fresh.
-    let msg_id = match send_message_id(&client, &cfg, chat_id, "…").await {
+    let msg_id = match send_message_id(&client, &cfg, chat_id, "⚙ Arbeite …").await {
         Ok(id) => Some(id),
         Err(e) => {
             crate::error!("could not open reply message ({e}); answering without placeholder");
@@ -1030,13 +1044,15 @@ async fn run_turn(
     let mut editor = msg_id
         .map(|id| tokio::spawn(edit_loop(cfg.clone(), client.clone(), chat_id, id, rx)));
 
-    // One placeholder, one content: the answer as it streams plus a status
-    // trailer whose elapsed seconds keep moving. Previously the streamed text
-    // and the "⚙ …" line were separate writers that clobbered each other and
-    // both went quiet during a tool phase, so a mid-sentence fragment could sit
-    // frozen on screen for minutes.
+    // While the turn runs the placeholder carries exactly one thing: the
+    // summarised status line and its clock. No streamed answer text (that
+    // looked like a half-finished reply), no tool syntax. The finished reply
+    // replaces the placeholder when the turn ends.
     let draft = Arc::new(std::sync::Mutex::new(Draft::new(started)));
-    let tx_text = tx.clone();
+    {
+        let mut d = draft.lock().unwrap_or_else(|e| e.into_inner());
+        d.status = "⚙ Arbeite …".to_string();
+    }
     let tx_tool = tx.clone();
     // Tool labels are collected here; a utility model turns them into one
     // human-readable status line every `summary_interval` seconds.
@@ -1052,59 +1068,41 @@ async fn run_turn(
         tx.clone(),
         use_summary,
     )));
-    // Keeps the trailer's clock ticking between tool calls.
+    // Keeps the status clock ticking between tool calls.
     let _ticker = AbortOnDrop(tokio::spawn(ticker_loop(draft.clone(), tx.clone())));
     drop(tx);
     let pending_cb = pending.clone();
     let notify_cb = notify.clone();
-    let draft_text = draft.clone();
     let draft_tool = draft.clone();
 
     let mut a = agent.lock().await;
     let outcome = tokio::select! {
         r = a.run_turn_stream_msg(
             user,
-            |delta| {
-                let snap = {
-                    let mut d = draft_text.lock().unwrap_or_else(|e| e.into_inner());
-                    if d.after_tool && !d.text.is_empty() {
-                        // Drop the blank tail the previous message ended with,
-                        // so the new paragraph starts with exactly one gap.
-                        let keep = d.text.trim_end().len();
-                        d.text.truncate(keep);
-                        d.text.push_str("\n\n");
-                    }
-                    d.after_tool = false;
-                    d.text.push_str(delta);
-                    d.render()
-                };
-                if !snap.is_empty() {
-                    let _ = tx_text.try_send(snap);
-                }
-            },
+            // Streamed text is deliberately dropped: the answer arrives once,
+            // complete, at the end of the turn.
+            |_delta| {},
             |label| {
+                // Without the summariser the line names the tool only; the
+                // command itself never reaches the chat.
+                let status = if use_summary {
+                    None
+                } else {
+                    Some(format!(
+                        "⚙ {} …",
+                        label.split_whitespace().next().unwrap_or("Arbeit")
+                    ))
+                };
                 if use_summary {
                     if let Ok(mut p) = pending_cb.lock() {
                         p.push(label.to_string());
                     }
                     notify_cb.notify_one();
-                    // While the summariser is on, never show raw tool syntax:
-                    // the placeholder keeps a plain line until the first
-                    // summary replaces it (and keeps replacing it).
+                }
+                if let Some(status) = status {
                     let snap = {
                         let mut d = draft_tool.lock().unwrap_or_else(|e| e.into_inner());
-                        d.after_tool = true;
-                        if d.status.is_empty() {
-                            d.status = "⚙ Arbeite …".to_string();
-                        }
-                        d.render()
-                    };
-                    let _ = tx_tool.try_send(snap);
-                } else {
-                    let snap = {
-                        let mut d = draft_tool.lock().unwrap_or_else(|e| e.into_inner());
-                        d.status = format!("⚙ {label}");
-                        d.after_tool = true;
+                        d.status = status;
                         d.render()
                     };
                     let _ = tx_tool.try_send(snap);
@@ -1115,11 +1113,13 @@ async fn run_turn(
         _ = stop.changed() => None,
     };
     let stats = a.last_stats().cloned();
+    // The live provider label, not the startup config: `/model` may have moved
+    // this session to another backend mid-conversation.
+    let provider = a.provider_label();
     drop(a);
     // Close the update channel *before* waiting for the editor: it exits only
     // once every sender is gone. Dropping them at the end of the function (as
     // the borrows would otherwise do) deadlocks here forever.
-    drop(tx_text);
     drop(tx_tool);
     drop(_summarizer); // holds a sender; abort before waiting for the editor
 
@@ -1154,7 +1154,7 @@ async fn run_turn(
         }
     };
     if let Some(stats) = stats.as_ref() {
-        if let Some(footer) = status_footer(stats, &cfg) {
+        if let Some(footer) = status_footer(stats, &provider, &cfg) {
             reply.push_str("\n\n");
             reply.push_str(&footer);
         }
@@ -1182,6 +1182,10 @@ async fn run_compact(
         r = a.compact_now() => Some(r),
         _ = stop.changed() => None,
     };
+    // `/model` may have switched since startup: footers follow the live
+    // provider/model, not the config the process booted with.
+    let provider = a.provider_label();
+    let model = a.active_model();
     drop(a);
 
     let reply = match outcome {
@@ -1189,7 +1193,7 @@ async fn run_compact(
         Some(Ok((before, after, usage))) if after < before => {
             format!(
                 "Compacted: {before} → {after} messages.\n{}",
-                compact_footer(&cfg, &usage)
+                compact_footer(&provider, &model, &usage)
             )
         }
         Some(Ok(_)) => "Nothing to compact yet (history is already short).".to_string(),
@@ -1201,11 +1205,11 @@ async fn run_compact(
 
 /// One-line accounting for a compaction call: provider, model, host, tokens
 /// and the amount the provider charged (sub-cent amounts with more digits).
-fn compact_footer(cfg: &Config, usage: &crate::agent::Usage) -> String {
+fn compact_footer(provider: &str, model: &str, usage: &crate::agent::Usage) -> String {
     let mut line = format!(
         "{} {} {} | {} in / {} out",
-        cfg.api.label(),
-        cfg.model,
+        provider,
+        model,
         hostname(),
         fmt_tokens(usage.prompt_tokens),
         fmt_tokens(usage.completion_tokens)
@@ -1240,6 +1244,7 @@ async fn set_commands(client: &reqwest::Client, cfg: &Config) {
                 { "command": "stop", "description": "Cancel the running turn immediately" },
                 { "command": "new", "description": "New session (distills durable facts; add 'forget' to skip)" },
                 { "command": "compact", "description": "Compact the conversation history now" },
+                { "command": "model", "description": "List or switch the model for this session" },
                 { "command": "memory", "description": "Show the curated memory profile" },
                 { "command": "remember", "description": "Remember a durable fact" },
                 { "command": "forget", "description": "Forget memory entries by id or text" },
@@ -1413,62 +1418,32 @@ async fn send_chat_action(
     Ok(())
 }
 
-/// The placeholder's whole content, shared by its three writers (streamed
-/// answer text, tool status, elapsed ticker). Keeping it in one place is the
-/// point: with separate writers they overwrote each other and both went quiet
-/// during a long tool phase, freezing a mid-sentence fragment on screen.
+/// What the placeholder shows while a turn runs: one status line and a clock.
+/// Nothing else — no streamed answer text, no tool syntax. The finished reply
+/// replaces the placeholder when the turn ends.
 struct Draft {
-    text: String,
     status: String,
     started: Instant,
-    /// Set when a tool ran, so the next streamed text (a new assistant
-    /// message) starts on its own paragraph instead of gluing onto the
-    /// commentary that preceded the call.
-    after_tool: bool,
 }
 
 impl Draft {
     fn new(started: Instant) -> Self {
         Self {
-            text: String::new(),
             status: String::new(),
             started,
-            after_tool: false,
         }
     }
 
-    /// The tail of the streamed answer (Telegram rejects an over-long edit)
-    /// plus the status line and its running clock.
     fn render(&self) -> String {
-        // `trim_end`: the model often ends its streamed text with blank lines,
-        // which would stack up in front of the trailer.
-        let mut out = tail_chars(self.text.trim_end(), DRAFT_MAX_CHARS);
         let status = self.status.trim_end();
-        if !status.is_empty() {
-            if !out.is_empty() {
-                out.push_str("\n\n");
-            }
-            out.push_str(status);
-            out.push_str(&format!(" · {}s", self.started.elapsed().as_secs()));
+        if status.is_empty() {
+            return String::new();
         }
-        out
+        format!("{status} · {}s", self.started.elapsed().as_secs())
     }
 }
 
-/// Last `max` characters of `s`, on a character boundary, with a leading
-/// marker when something was dropped. The live draft shows the newest text
-/// (that is what is still moving); `finalize` sends the full answer.
-fn tail_chars(s: &str, max: usize) -> String {
-    let n = s.chars().count();
-    if n <= max {
-        return s.to_string();
-    }
-    let mut out = String::from("…\n");
-    out.extend(s.chars().skip(n - max));
-    out
-}
-
-/// Keep the status trailer's clock moving so a busy turn never looks frozen.
+/// Keep the status line's clock moving so a busy turn never looks frozen.
 /// Cheap: no model call, and `edit_loop` drops a snapshot identical to what is
 /// already shown.
 async fn ticker_loop(draft: Arc<std::sync::Mutex<Draft>>, tx: mpsc::Sender<String>) {
@@ -1476,11 +1451,11 @@ async fn ticker_loop(draft: Arc<std::sync::Mutex<Draft>>, tx: mpsc::Sender<Strin
         tokio::time::sleep(DRAFT_TICK).await;
         let snap = {
             let d = draft.lock().unwrap_or_else(|e| e.into_inner());
-            if d.status.is_empty() {
-                continue;
-            }
             d.render()
         };
+        if snap.is_empty() {
+            continue;
+        }
         if tx.send(snap).await.is_err() {
             return;
         }
@@ -1781,27 +1756,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn draft_render_combines_text_status_and_clock() {
+    fn draft_render_is_status_plus_clock() {
         let mut d = Draft::new(Instant::now());
         assert_eq!(d.render(), "");
-        d.text = "hello".into();
-        assert_eq!(d.render(), "hello");
-        d.status = "⚙ bash seq".into();
+        d.status = "⚙ Ich lese die Konfiguration.".into();
         let r = d.render();
-        assert!(r.starts_with("hello\n\n⚙ bash seq · "), "{r}");
+        assert!(r.starts_with("⚙ Ich lese die Konfiguration. · "), "{r}");
         assert!(r.ends_with('s'), "{r}");
-        // Blank lines from the stream must not stack up before the trailer.
-        d.text = "hello\n\n\n".into();
-        assert!(d.render().starts_with("hello\n\n⚙ bash seq"), "{}", d.render());
-    }
-
-    #[test]
-    fn draft_tail_keeps_char_boundaries() {
-        let long = "ä".repeat(DRAFT_MAX_CHARS + 50);
-        let t = tail_chars(&long, DRAFT_MAX_CHARS);
-        assert_eq!(t.chars().count(), DRAFT_MAX_CHARS + 2); // "…\n" plus tail
-        assert!(t.starts_with('…'), "{t}");
-        assert_eq!(tail_chars("short", 10), "short");
     }
 
     #[test]
@@ -1901,6 +1862,7 @@ mod tests {
             api: crate::agent::Api::OpenRouter,
             api_key: "k".into(),
             model: "m".into(),
+            models: vec!["m".into()],
             allowed_chat: None,
             system_prompt: String::new(),
             max_turns: 1,
