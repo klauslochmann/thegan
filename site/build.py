@@ -1,0 +1,314 @@
+#!/usr/bin/env python3
+"""Static site generator for thegan.klauslochmann.com -> ./dist"""
+import os, html, datetime
+from PIL import Image, ImageDraw, ImageFont
+
+BASE = "https://thegan.klauslochmann.com"
+REPO = "https://github.com/klauslochmann/thegan"
+TODAY = datetime.date.today().isoformat()
+OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "dist")
+os.makedirs(OUT, exist_ok=True)
+
+CSS = """
+:root{--bg:#07090f;--bg2:#0d1220;--card:#10172a;--line:#1f2a47;--fg:#e7ecf8;--mut:#93a0c0;--acc:#7c9cff;--acc2:#4ee0c0;--warm:#ffb86b}
+*{box-sizing:border-box}html{scroll-behavior:smooth}
+body{margin:0;background:var(--bg);color:var(--fg);font:17px/1.65 -apple-system,BlinkMacSystemFont,"Segoe UI",Inter,Roboto,Helvetica,Arial,sans-serif;-webkit-font-smoothing:antialiased}
+a{color:var(--acc);text-decoration:none}a:hover{text-decoration:underline}
+code,pre,kbd{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,"DejaVu Sans Mono",monospace}
+.wrap{max-width:1080px;margin:0 auto;padding:0 24px}
+.skip{position:absolute;left:-999px}.skip:focus{left:8px;top:8px;background:#fff;color:#000;padding:8px;z-index:9}
+header.nav{position:sticky;top:0;z-index:5;backdrop-filter:blur(14px);background:rgba(7,9,15,.78);border-bottom:1px solid var(--line)}
+header.nav .wrap{display:flex;align-items:center;justify-content:space-between;height:64px}
+.brand{display:flex;align-items:center;gap:10px;font-weight:700;font-size:20px;color:var(--fg);letter-spacing:.2px}
+.brand:hover{text-decoration:none}
+nav a{color:var(--mut);margin-left:22px;font-size:15px}nav a:hover{color:var(--fg);text-decoration:none}
+nav a.gh{color:var(--fg);border:1px solid var(--line);padding:7px 14px;border-radius:999px;background:var(--card)}
+.hero{position:relative;overflow:hidden;padding:96px 0 72px;text-align:center}
+.hero:before{content:"";position:absolute;inset:-200px -100px auto;height:640px;background:radial-gradient(600px 300px at 30% 40%,rgba(124,156,255,.28),transparent 70%),radial-gradient(500px 280px at 72% 30%,rgba(78,224,192,.2),transparent 70%);pointer-events:none}
+.hero>.wrap{position:relative}
+.pill{display:inline-block;border:1px solid var(--line);background:rgba(16,23,42,.8);color:var(--mut);padding:6px 14px;border-radius:999px;font-size:13px;letter-spacing:.3px;margin-bottom:26px}
+.pill b{color:var(--acc2)}
+h1{font-size:clamp(40px,7vw,76px);line-height:1.04;margin:0 0 22px;letter-spacing:-1.5px;font-weight:800}
+h1 em{font-style:normal;background:linear-gradient(100deg,var(--acc),var(--acc2));-webkit-background-clip:text;background-clip:text;color:transparent}
+.lead{max-width:720px;margin:0 auto 34px;font-size:clamp(18px,2.2vw,22px);color:var(--mut)}
+.cta{display:flex;gap:14px;justify-content:center;flex-wrap:wrap}
+.btn{display:inline-block;padding:14px 26px;border-radius:12px;font-weight:600;border:1px solid var(--line);color:var(--fg);background:var(--card)}
+.btn.p{background:linear-gradient(100deg,var(--acc),#5b7bff);border-color:transparent;color:#06091a}
+.btn:hover{text-decoration:none;transform:translateY(-1px)}
+.stats{display:grid;grid-template-columns:repeat(4,1fr);gap:14px;margin:58px auto 0;max-width:860px}
+.stat{background:rgba(16,23,42,.7);border:1px solid var(--line);border-radius:16px;padding:18px 10px}
+.stat b{display:block;font-size:30px;letter-spacing:-.5px}.stat span{color:var(--mut);font-size:13px}
+section{padding:76px 0}section.alt{background:linear-gradient(180deg,var(--bg2),var(--bg))}
+h2{font-size:clamp(28px,4vw,42px);letter-spacing:-.8px;margin:0 0 14px;line-height:1.15}
+h3{margin:0 0 8px;font-size:20px}
+.sub{color:var(--mut);max-width:680px;margin:0 0 44px}
+.grid{display:grid;grid-template-columns:repeat(3,1fr);gap:18px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:18px;padding:26px}
+.card p{margin:0;color:var(--mut);font-size:15.5px}
+.ico{width:42px;height:42px;border-radius:12px;display:grid;place-items:center;background:linear-gradient(135deg,rgba(124,156,255,.25),rgba(78,224,192,.2));margin-bottom:16px;font-size:21px}
+.term{background:#05070d;border:1px solid var(--line);border-radius:16px;overflow:hidden;box-shadow:0 30px 80px rgba(0,0,0,.5);text-align:left}
+.term .bar{display:flex;gap:7px;padding:12px 16px;background:#0b1020;border-bottom:1px solid var(--line)}
+.term .bar i{width:11px;height:11px;border-radius:50%;background:#2a3557;display:block}
+.term pre{margin:0;padding:22px;font-size:14.5px;line-height:1.7;overflow-x:auto;color:#cfd8f3}
+.c{color:#5f6c92}.g{color:var(--acc2)}.b{color:var(--acc)}.w{color:var(--warm)}
+.two{display:grid;grid-template-columns:1fr 1fr;gap:44px;align-items:center}
+ul.chk{list-style:none;padding:0;margin:18px 0 0}ul.chk li{padding-left:30px;position:relative;margin:12px 0;color:var(--mut)}
+ul.chk li:before{content:"✓";position:absolute;left:0;color:var(--acc2);font-weight:700}ul.chk b{color:var(--fg)}
+table{width:100%;border-collapse:collapse;font-size:15px;background:var(--card);border:1px solid var(--line);border-radius:14px;overflow:hidden}
+th,td{text-align:left;padding:12px 16px;border-bottom:1px solid var(--line);vertical-align:top}
+th{background:#0b1020;color:var(--mut);font-weight:600;font-size:13px;text-transform:uppercase;letter-spacing:.6px}
+tr:last-child td{border-bottom:0}td code,p code,li code{background:#0b1020;border:1px solid var(--line);padding:1px 6px;border-radius:6px;font-size:.88em;color:#cfe0ff}
+.tblwrap{overflow-x:auto}
+details{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:18px 22px;margin:12px 0}
+summary{cursor:pointer;font-weight:600;font-size:18px}details p{color:var(--mut);margin:12px 0 0}
+.steps{counter-reset:s;display:grid;gap:18px}.steps .card{position:relative;padding-left:76px}
+.steps .card:before{counter-increment:s;content:counter(s);position:absolute;left:24px;top:24px;width:34px;height:34px;border-radius:10px;background:linear-gradient(135deg,var(--acc),var(--acc2));color:#06091a;font-weight:800;display:grid;place-items:center}
+footer{border-top:1px solid var(--line);padding:44px 0;color:var(--mut);font-size:14px}
+footer .wrap{display:flex;justify-content:space-between;flex-wrap:wrap;gap:18px}footer a{color:var(--mut);margin-right:18px}
+article{max-width:800px;margin:0 auto;padding:60px 24px 40px}article h1{font-size:clamp(34px,5vw,52px);letter-spacing:-1px}
+article h2{margin-top:48px;font-size:30px}article p,article li{color:#c4cde6}article .crumbs{color:var(--mut);font-size:14px;margin-bottom:12px}
+article pre{background:#05070d;border:1px solid var(--line);border-radius:12px;padding:16px;overflow-x:auto;font-size:14px}
+@media(max-width:860px){.grid{grid-template-columns:1fr}.two{grid-template-columns:1fr}.stats{grid-template-columns:repeat(2,1fr)}nav a:not(.gh){display:none}.hero{padding:64px 0 48px}}
+@media(prefers-reduced-motion:no-preference){.btn{transition:transform .15s}}
+"""
+
+NAV = f"""<header class="nav"><div class="wrap"><a class="brand" href="/" aria-label="Thegan home"><svg width="30" height="30" viewBox="0 0 64 64" aria-hidden="true"><use href="/favicon.svg#i"/></svg>thegan</a>
+<nav aria-label="Main"><a href="/#features">Features</a><a href="/#install">Install</a><a href="/docs.html">Docs</a><a href="/memory.html">Memory</a><a class="gh" href="{REPO}" rel="noopener">GitHub ↗</a></nav></div></header>"""
+
+FOOT = f"""<footer><div class="wrap"><div><b style="color:var(--fg)">thegan</b> — a minimal, Telegram-only AI agent in Rust.<br>Dual-licensed MIT OR Apache-2.0 · © Klaus Lochmann</div>
+<div><a href="/">Home</a><a href="/docs.html">Docs</a><a href="/memory.html">Memory design</a><a href="{REPO}" rel="noopener">Source</a><a href="{REPO}/issues" rel="noopener">Issues</a></div></div></footer>"""
+
+def head(title, desc, path, extra="", og_type="website"):
+    url = BASE + path
+    return f"""<!doctype html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{html.escape(title)}</title>
+<meta name="description" content="{html.escape(desc)}">
+<meta name="robots" content="index, follow, max-image-preview:large, max-snippet:-1">
+<link rel="canonical" href="{url}">
+<link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<meta name="theme-color" content="#07090f">
+<meta name="author" content="Klaus Lochmann">
+<meta property="og:type" content="{og_type}"><meta property="og:site_name" content="Thegan">
+<meta property="og:title" content="{html.escape(title)}"><meta property="og:description" content="{html.escape(desc)}">
+<meta property="og:url" content="{url}"><meta property="og:locale" content="en_US">
+<meta property="og:image" content="{BASE}/og.png"><meta property="og:image:type" content="image/png">
+<meta property="og:image:width" content="1200"><meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="Thegan — a minimal Telegram-only agent in Rust">
+<meta name="twitter:card" content="summary_large_image"><meta name="twitter:title" content="{html.escape(title)}">
+<meta name="twitter:description" content="{html.escape(desc)}"><meta name="twitter:image" content="{BASE}/og.png">
+<style>{CSS}</style>{extra}</head><body><a class="skip" href="#main">Skip to content</a>{NAV}"""
+
+import json
+def ld(obj): return '<script type="application/ld+json">'+json.dumps(obj,ensure_ascii=False)+'</script>'
+
+FAQ = [
+ ("What is Thegan?","Thegan is a minimal AI agent written in Rust that you talk to exclusively through Telegram. It has its own agent loop, six built-in tools (bash, read, write, edit, grep, memory), small file-based memory and talks to models through OpenRouter. The release binary is about 2.4 MB."),
+ ("Why the name Thegan?","Thegan is the Old High German word for a retainer or sworn servant — a small, loyal helper. That is exactly the role the agent is designed for."),
+ ("Which language models can Thegan use?","Thegan talks to OpenRouter only, so any model OpenRouter offers works. You choose one with the THEGAN_MODEL environment variable. The default is deepseek/deepseek-v4.1-flash, and a cheaper utility model produces the live status summaries."),
+ ("Is Thegan safe to run on my server?","Only the single Telegram chat configured in THEGAN_CHAT may talk to the bot, and stale messages are dropped. Tools run without a permission layer, so you should run it on a machine you trust and never expose it. The system prompt makes the agent ask for confirmation before it changes any state."),
+ ("How does Thegan remember things?","Memory is two plain files: a small curated profile (core.md) that is injected into every turn, and an append-only searchable log (log.jsonl). Facts are distilled on compaction, on /new and on shutdown. There is no database and no vector store."),
+ ("Does Thegan have a scheduler or sub-agents?","No. Background work is delegated to systemd: timers call the binary in one-shot mode with thegan --once \"<prompt>\". There are no sub-agents by design."),
+ ("What does it cost to run?","The binary itself is free and open source. You pay only for OpenRouter usage. Every reply ends with a status footer that shows the exact cost of the turn as reported by OpenRouter."),
+ ("What license is Thegan under?","Thegan is dual-licensed under MIT or Apache-2.0, at your option."),
+]
+
+def home():
+    sw = {"@context":"https://schema.org","@type":"SoftwareApplication","name":"Thegan",
+      "alternateName":"thegan","applicationCategory":"DeveloperApplication","operatingSystem":"Linux, macOS",
+      "description":"A minimal, Telegram-only AI agent written in Rust with its own agent loop, file-based memory and OpenRouter as the only provider.",
+      "url":BASE+"/","downloadUrl":REPO,"codeRepository":REPO,"programmingLanguage":"Rust",
+      "license":"https://opensource.org/licenses/MIT","isAccessibleForFree":True,
+      "offers":{"@type":"Offer","price":"0","priceCurrency":"USD"},
+      "author":{"@type":"Person","name":"Klaus Lochmann","url":"https://klauslochmann.com"},
+      "image":BASE+"/og.png"}
+    site = {"@context":"https://schema.org","@type":"WebSite","name":"Thegan","url":BASE+"/","inLanguage":"en"}
+    faq = {"@context":"https://schema.org","@type":"FAQPage","mainEntity":[{"@type":"Question","name":q,"acceptedAnswer":{"@type":"Answer","text":a}} for q,a in FAQ]}
+    faq_html = "".join(f"<details><summary>{html.escape(q)}</summary><p>{html.escape(a)}</p></details>" for q,a in FAQ)
+    h = head("Thegan — a minimal Telegram AI agent in Rust (2.4 MB, 4 dependencies)",
+      "Thegan is an open-source, Telegram-only AI agent in Rust: own agent loop, file-based memory, streaming replies, systemd for background work. One 2.4 MB binary, OpenRouter models.",
+      "/", ld(sw)+ld(site)+ld(faq))
+    return h + f"""
+<main id="main">
+<div class="hero"><div class="wrap">
+<span class="pill"><b>Open source</b> · Rust · MIT OR Apache-2.0</span>
+<h1>A tiny agent.<br><em>Loyal. Fast. Yours.</em></h1>
+<p class="lead">Thegan is a minimal AI agent that lives in Telegram. Its own agent loop, six tools, plain-file memory — in a single 2.4&nbsp;MB Rust binary with almost no dependencies.</p>
+<div class="cta"><a class="btn p" href="#install">Get started</a><a class="btn" href="{REPO}" rel="noopener">View on GitHub ↗</a></div>
+<div class="stats">
+<div class="stat"><b>2.4 MB</b><span>release binary</span></div>
+<div class="stat"><b>4</b><span>direct dependencies</span></div>
+<div class="stat"><b>6</b><span>built-in tools</span></div>
+<div class="stat"><b>0</b><span>databases</span></div></div>
+</div></div>
+
+<section class="alt" aria-labelledby="demo"><div class="wrap two">
+<div><h2 id="demo">Chat in. Work done.</h2>
+<p class="sub" style="margin-bottom:0">Message your bot like a colleague. Thegan streams its answer into the Telegram message as it is written, shows a live plain-language status while tools run, and ends every turn with the exact cost.</p>
+<ul class="chk"><li><b>Streaming replies</b> edited into one message, Markdown converted to Telegram HTML.</li><li><b>Live status</b> from a cheap utility model while tools are running.</li><li><b>Never blocked</b> — <code>/stop</code> works even mid-turn; extra messages are queued.</li></ul></div>
+<div class="term" role="img" aria-label="Example Telegram conversation with Thegan"><div class="bar"><i></i><i></i><i></i></div><pre><span class="b">you ›</span> why is the backup job red?
+
+<span class="w">⚙ Prüfe das Backup-Log …</span>
+
+<span class="g">thegan ›</span> The nightly job failed at 03:12: the
+target disk is 98% full. I can prune
+snapshots older than 30 days — shall I?
+
+<span class="b">you ›</span> yes
+
+<span class="g">thegan ›</span> Done. 14 GB freed, rerun succeeded.
+
+<span class="c">anthropic/… · t580 · [##------] 5.1k/24k
+ 11 s · 3 calls · $0.0042</span></pre></div></div></section>
+
+<section id="features" aria-labelledby="f"><div class="wrap"><h2 id="f">Small on purpose</h2>
+<p class="sub">Every feature earns its place. Everything else is left to the tools you already trust — Linux, systemd and plain files.</p>
+<div class="grid">
+<article class="card"><div class="ico">🦀</div><h3>100% Rust</h3><p>Only tokio, reqwest, serde and serde_json. No framework, no SDK — the Telegram Bot API and OpenRouter are hand-rolled.</p></article>
+<article class="card"><div class="ico">🔁</div><h3>Own agent loop</h3><p>One turn loop with sequential tool calls and a hard <code>max_turns</code> cap, ported from the Pi agent. Easy to read, easy to audit.</p></article>
+<article class="card"><div class="ico">🧠</div><h3>File-based memory</h3><p>A curated <code>core.md</code> injected every turn plus a searchable <code>log.jsonl</code>. No database, no embeddings — just files you can <code>grep</code>.</p></article>
+<article class="card"><div class="ico">🛡️</div><h3>Locked to one chat</h3><p>Only the chat in <code>THEGAN_CHAT</code> may talk to the bot. Stale messages are dropped. State changes need confirmation first.</p></article>
+<article class="card"><div class="ico">⏱️</div><h3>systemd, not a scheduler</h3><p>Background work is a timer calling <code>thegan --once "…"</code>. Nothing to run, nothing to learn, nothing to break.</p></article>
+<article class="card"><div class="ico">🧾</div><h3>Honest costs</h3><p>Each reply ends with provider, model, context fill and the turn's real cost — straight from OpenRouter's usage report.</p></article>
+</div></div></section>
+
+<section class="alt" id="install" aria-labelledby="i"><div class="wrap"><h2 id="i">Running in five minutes</h2>
+<p class="sub">You need a Telegram bot token, an OpenRouter API key and a Rust toolchain.</p>
+<div class="steps">
+<div class="card"><h3>Build</h3><p>Install straight from the repository:</p><div class="term" style="margin-top:14px"><pre>cargo install --git {REPO}</pre></div></div>
+<div class="card"><h3>Configure</h3><p>Create a bot with <a href="https://t.me/BotFather" rel="noopener nofollow">@BotFather</a>, then put the two secrets and your chat ID into <code>~/.config/thegan/env</code>.</p><div class="term" style="margin-top:14px"><pre>TELEGRAM_TOKEN=123456:ABC…
+OPENROUTER_API_KEY=sk-or-…
+THEGAN_CHAT=&lt;your chat id&gt;</pre></div></div>
+<div class="card"><h3>Run</h3><p>Start the listener — or install the provided systemd user unit to keep it running.</p><div class="term" style="margin-top:14px"><pre>thegan --serve
+<span class="c"># background job, result pushed to your chat</span>
+thegan --once "summarize the last backup log"</pre></div></div>
+</div><p style="margin-top:26px;color:var(--mut)">All settings are listed in the <a href="/docs.html">documentation</a>.</p></div></section>
+
+<section aria-labelledby="w"><div class="wrap"><h2 id="w">How it compares</h2>
+<p class="sub">Thegan trades breadth for clarity. If you want a multi-channel platform, look elsewhere; if you want a small agent you fully understand, read on.</p>
+<div class="tblwrap"><table><thead><tr><th>Aspect</th><th>Thegan</th><th>Typical agent frameworks</th></tr></thead><tbody>
+<tr><td>Channels</td><td>Telegram only</td><td>Many</td></tr>
+<tr><td>Dependencies</td><td>4 crates</td><td>Dozens to hundreds</td></tr>
+<tr><td>Memory</td><td>Two plain files</td><td>Database / vector store</td></tr>
+<tr><td>Scheduling</td><td>systemd timers</td><td>Built-in scheduler</td></tr>
+<tr><td>Sub-agents</td><td>None, by design</td><td>Common</td></tr>
+<tr><td>Provider</td><td>OpenRouter</td><td>Many SDKs</td></tr>
+</tbody></table></div></div></section>
+
+<section class="alt" aria-labelledby="q"><div class="wrap" style="max-width:820px"><h2 id="q">Frequently asked questions</h2><div style="margin-top:28px">{faq_html}</div></div></section>
+
+<section aria-labelledby="n"><div class="wrap" style="text-align:center"><h2 id="n">Meet your thegan.</h2>
+<p class="lead" style="margin-bottom:28px">Free, open source and small enough to read in an evening.</p>
+<div class="cta"><a class="btn p" href="{REPO}" rel="noopener">Star on GitHub ↗</a><a class="btn" href="/docs.html">Read the docs</a></div></div></section>
+</main>{FOOT}</body></html>"""
+
+ENV = [
+("TELEGRAM_TOKEN","yes","—","Bot token from @BotFather."),
+("OPENROUTER_API_KEY","yes","—","OpenRouter API key."),
+("THEGAN_CHAT","yes*","—","The one chat allowed to use the bot (*unless THEGAN_ALLOW_ANY=1)."),
+("THEGAN_MODEL","no","deepseek/deepseek-v4.1-flash","Main model for the agent loop."),
+("THEGAN_UTILITY_MODEL","no","google/gemma-4-26b-a4b-it","Cheap model for live status summaries; empty disables them."),
+("THEGAN_MAX_TURNS","no","50","Hard cap on tool-call turns per message."),
+("THEGAN_COMPACT_AT","no","24000","Token threshold that triggers history compaction."),
+("THEGAN_BASH_TIMEOUT","no","60","Seconds before a bash tool call is killed."),
+("THEGAN_TURN_TIMEOUT","no","300","Seconds before a stuck turn is force-stopped."),
+("THEGAN_STREAM_STALL","no","60","Seconds before a stalled model stream is aborted."),
+("THEGAN_MAX_AGE","no","600","Telegram messages older than this many seconds are dropped."),
+("THEGAN_STATUS","no","on","Set to off to hide the status footer."),
+("THEGAN_LOG","no","info","quiet, info or debug."),
+("THEGAN_MEMORY","no","core+log","off, core or core+log."),
+("THEGAN_MEMORY_DIR","no","$XDG_DATA_HOME/thegan","Where core.md and log.jsonl live."),
+("THEGAN_CURATE_AUTO","no","1","0 stages core.candidate.md for /approve."),
+]
+CMDS = [("/stop","Cancel the running turn immediately, even mid-turn."),("/new","Start a fresh session; durable facts are distilled in the background first. /new forget skips that."),("/compact","Compress the history into a summary now."),("/memory","Show the curated profile and log statistics."),("/remember &lt;text&gt;","Append a durable fact to the log."),("/forget &lt;id|text&gt;","Remove matching log entries."),("/promote &lt;id&gt;","Stage a log entry for the curated profile."),("/approve · /reject","Apply or discard the candidate profile (only with THEGAN_CURATE_AUTO=0).")]
+
+def docs():
+    rows = "".join(f"<tr><td><code>{a}</code></td><td>{b}</td><td><code>{html.escape(c)}</code></td><td>{html.escape(d)}</td></tr>" for a,b,c,d in ENV)
+    cm = "".join(f"<tr><td><code>{a}</code></td><td>{b}</td></tr>" for a,b in CMDS)
+    bc = {"@context":"https://schema.org","@type":"BreadcrumbList","itemListElement":[
+      {"@type":"ListItem","position":1,"name":"Thegan","item":BASE+"/"},
+      {"@type":"ListItem","position":2,"name":"Documentation","item":BASE+"/docs.html"}]}
+    art = {"@context":"https://schema.org","@type":"TechArticle","headline":"Thegan documentation","url":BASE+"/docs.html","inLanguage":"en","dateModified":TODAY,"author":{"@type":"Person","name":"Klaus Lochmann"}}
+    return head("Thegan documentation — configuration, commands and systemd","Install, configure and operate Thegan: environment variables, Telegram chat commands, one-shot mode and systemd units.","/docs.html",ld(bc)+ld(art),"article")+f"""
+<main id="main"><article><div class="crumbs"><a href="/">Thegan</a> › Documentation</div>
+<h1>Documentation</h1>
+<p>Thegan is a single binary with three modes. Everything is configured through environment variables; the full reference lives in the <a href="{REPO}#readme" rel="noopener">README</a>.</p>
+<h2 id="usage">Usage</h2>
+<pre>thegan --serve                       # long-running Telegram listener
+thegan --once "summarize the log"   # one turn, result pushed to THEGAN_CHAT
+thegan --curate                      # fold staged memory into core.md</pre>
+<h2 id="config">Configuration</h2>
+<div class="tblwrap"><table><thead><tr><th>Variable</th><th>Req.</th><th>Default</th><th>Meaning</th></tr></thead><tbody>{rows}</tbody></table></div>
+<p>More options (timeouts, retries, memory limits, price fallbacks) are documented in <code>contrib/env.example</code>.</p>
+<h2 id="commands">Chat commands</h2>
+<div class="tblwrap"><table><thead><tr><th>Command</th><th>What it does</th></tr></thead><tbody>{cm}</tbody></table></div>
+<h2 id="tools">Built-in tools</h2>
+<p><code>bash</code>, <code>read</code>, <code>write</code>, <code>edit</code>, <code>grep</code> and <code>memory</code>. Tool results are capped at roughly 2000 lines / 50 KB, and <code>bash</code> is killed after <code>THEGAN_BASH_TIMEOUT</code> seconds, so one huge command cannot flood the context.</p>
+<h2 id="systemd">systemd</h2>
+<p>Run Thegan as a user service with the unit in <code>contrib/thegan.service</code>:</p>
+<pre>[Service]
+EnvironmentFile=%h/.config/thegan/env
+ExecStart=%h/.cargo/bin/thegan --serve
+Restart=always</pre>
+<p>Scheduled jobs are plain systemd timers calling <code>thegan --once</code>. An hourly <code>thegan --curate</code> timer keeps the memory profile tidy; it exits before any model call unless something has been staged.</p>
+<h2 id="security">Security model</h2>
+<p>There is no tool permission layer: every tool is always enabled. Safety comes from the single allowed chat, dropping stale messages, capped tool output, and a system prompt that requires confirmation before state changes. Run Thegan on a machine you trust and do not expose it.</p>
+<p><a href="/memory.html">Read how memory works →</a></p>
+</article>{FOOT}</body></html>"""
+
+def memory():
+    bc = {"@context":"https://schema.org","@type":"BreadcrumbList","itemListElement":[
+      {"@type":"ListItem","position":1,"name":"Thegan","item":BASE+"/"},
+      {"@type":"ListItem","position":2,"name":"Memory design","item":BASE+"/memory.html"}]}
+    art = {"@context":"https://schema.org","@type":"TechArticle","headline":"Thegan memory design: two files, no database","url":BASE+"/memory.html","inLanguage":"en","dateModified":TODAY,"author":{"@type":"Person","name":"Klaus Lochmann"}}
+    return head("Thegan memory design — two plain files instead of a database","How a minimal AI agent remembers: a curated core profile, an append-only log, three distillation points and automatic curation — no database, no vector store.","/memory.html",ld(bc)+ld(art),"article")+f"""
+<main id="main"><article><div class="crumbs"><a href="/">Thegan</a> › Memory design</div>
+<h1>Memory: two files, no database</h1>
+<p>Thegan keeps durable facts across <code>/new</code> and process restarts without adding a dependency, without letting the context window grow, and without letting the always-injected layer drift. The whole thing is two plain files and one extra model call at the right moments.</p>
+<h2 id="tiers">Two tiers</h2>
+<div class="tblwrap"><table><thead><tr><th>Tier</th><th>File</th><th>Visibility</th></tr></thead><tbody>
+<tr><td><b>core</b></td><td><code>core.md</code> — curated, small</td><td>Injected into the system prompt every turn</td></tr>
+<tr><td><b>log</b></td><td><code>log.jsonl</code> — append-only, capped</td><td>Pulled in on demand via the <code>memory</code> tool</td></tr></tbody></table></div>
+<p>Both formats are human-readable on purpose: you can <code>cat</code>, <code>grep</code> and edit them. Hand edits to <code>core.md</code> take effect on the next turn.</p>
+<h2 id="distill">Three distillation points</h2>
+<p>The conversation lives in RAM and dies with the process, so there are exactly three moments where it can still be mined:</p>
+<ul><li><b>Compaction</b> — when the token threshold is crossed, the replaced span is distilled.</li><li><b><code>/new</code></b> — the dropped history is distilled in the background, so the reply is instant. <code>/new forget</code> leaves no trace.</li><li><b>Shutdown</b> — on SIGTERM or SIGINT the current history is distilled before exit.</li></ul>
+<h2 id="curation">Curation keeps the core small</h2>
+<p>The core is never rewritten inline. Distillation and <code>/promote</code> stage suggestions in <code>core.proposed.md</code>; an hourly systemd timer runs <code>thegan --curate</code>, which makes one model call to produce a fresh, deduplicated profile under the byte budget and writes it atomically. When nothing is staged it exits before any model call, so it costs nothing.</p>
+<h2 id="safety">Bounds and failure modes</h2>
+<ul><li>Oversized profiles are truncated with a visible marker; a turn never fails because of it.</li><li>The log rotates into <code>log.1.jsonl</code>; pinned entries are kept.</li><li>Missing or corrupt files are treated as empty or skipped.</li><li>All read-modify-write access runs under an exclusive file lock with atomic replace.</li><li>Model-written memory is fenced as <em>data, not instructions</em>. Set <code>THEGAN_CURATE_AUTO=0</code> to add an <code>/approve</code> checkpoint.</li></ul>
+<h2 id="why">Why not embeddings?</h2>
+<p>For a personal assistant with a few thousand entries, ranked multi-term substring search plus a curated core is enough — and it needs no extra service, stays inspectable, and can be replaced with a single <code>rm</code>.</p>
+<p><a href="/docs.html">Back to the documentation →</a></p>
+</article>{FOOT}</body></html>"""
+
+def w(name, content):
+    with open(os.path.join(OUT,name),"w",encoding="utf-8") as f: f.write(content)
+
+w("index.html", home()); w("docs.html", docs()); w("memory.html", memory())
+pages=[("/","1.0"),("/docs.html","0.8"),("/memory.html","0.7")]
+w("sitemap.xml",'<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n'+"".join(f"<url><loc>{BASE}{p}</loc><lastmod>{TODAY}</lastmod><priority>{pr}</priority></url>\n" for p,pr in pages)+"</urlset>\n")
+w("robots.txt",f"User-agent: *\nAllow: /\n\nSitemap: {BASE}/sitemap.xml\n")
+w("llms.txt",f"# Thegan\n\n> A minimal, Telegram-only AI agent in Rust: own agent loop, file-based memory, OpenRouter as the only provider, systemd for background work.\n\n- [Home]({BASE}/)\n- [Documentation]({BASE}/docs.html)\n- [Memory design]({BASE}/memory.html)\n- [Source code]({REPO})\n")
+w("favicon.svg",'''<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#7c9cff"/><stop offset="1" stop-color="#4ee0c0"/></linearGradient></defs><g id="i"><rect width="64" height="64" rx="15" fill="#0d1220"/><rect x="1.5" y="1.5" width="61" height="61" rx="13.5" fill="none" stroke="url(#g)" stroke-width="3"/><path d="M18 20h28M32 20v26" stroke="url(#g)" stroke-width="7" stroke-linecap="round" fill="none"/></g></svg>''')
+
+# og.png
+W,H=1200,630
+im=Image.new("RGB",(W,H),(7,9,15)); d=ImageDraw.Draw(im)
+for y in range(H):
+    for x in range(0,W,4):
+        pass
+glow=Image.new("RGB",(W,H),(7,9,15)); g=ImageDraw.Draw(glow)
+g.ellipse((-200,-250,650,350),fill=(40,56,120)); g.ellipse((600,-200,1350,300),fill=(20,95,90))
+from PIL import ImageFilter
+im=Image.blend(im,glow.filter(ImageFilter.GaussianBlur(140)),0.9); d=ImageDraw.Draw(im)
+F="/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"; FR="/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"; FM="/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf"
+d.rounded_rectangle((80,80,170,170),22,fill=(13,18,32),outline=(124,156,255),width=4)
+d.line((103,108,147,108),fill=(124,156,255),width=11); d.line((125,108,125,148),fill=(78,224,192),width=11)
+d.text((190,100),"thegan",font=ImageFont.truetype(F,64),fill=(231,236,248))
+d.text((80,250),"A tiny agent.",font=ImageFont.truetype(F,96),fill=(231,236,248))
+d.text((80,365),"Loyal. Fast. Yours.",font=ImageFont.truetype(F,96),fill=(124,156,255))
+d.text((84,500),"Minimal Telegram AI agent in Rust · 2.4 MB · 4 dependencies",font=ImageFont.truetype(FR,32),fill=(147,160,192))
+d.text((84,552),"thegan.klauslochmann.com",font=ImageFont.truetype(FM,28),fill=(78,224,192))
+im.save(os.path.join(OUT,"og.png"),optimize=True)
+print("built",os.listdir(OUT))
