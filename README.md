@@ -32,7 +32,9 @@ be: a small, loyal helper.
   directory, following the structure of Pi's `system-prompt.ts` but toned for a
   chat assistant that should act on the machine rather than answer abstractly.
   It also asks to be economical (fewest tool calls, stop once answered), stay
-  on task, and change nothing without saying so first.
+  on task, and — a firm guardrail — to ask before changing anything: read-only
+  inspection is free, but any state change (file writes, config/service edits,
+  git push) must be stated verbatim and confirmed first.
 
 The two things it does more than "minimal": it **compacts** the history with an
 extra model call once the context grows large, and it **distills** durable
