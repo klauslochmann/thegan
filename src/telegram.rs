@@ -1042,10 +1042,12 @@ async fn run_turn(
     // human-readable status line every `summary_interval` seconds.
     let use_summary = !cfg.utility_model.is_empty();
     let pending: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let notify = Arc::new(tokio::sync::Notify::new());
     let _summarizer = AbortOnDrop(tokio::spawn(summary_loop(
         cfg.clone(),
         request,
         pending.clone(),
+        notify.clone(),
         draft.clone(),
         tx.clone(),
         use_summary,
@@ -1054,6 +1056,7 @@ async fn run_turn(
     let _ticker = AbortOnDrop(tokio::spawn(ticker_loop(draft.clone(), tx.clone())));
     drop(tx);
     let pending_cb = pending.clone();
+    let notify_cb = notify.clone();
     let draft_text = draft.clone();
     let draft_tool = draft.clone();
 
@@ -1065,6 +1068,10 @@ async fn run_turn(
                 let snap = {
                     let mut d = draft_text.lock().unwrap_or_else(|e| e.into_inner());
                     if d.after_tool && !d.text.is_empty() {
+                        // Drop the blank tail the previous message ended with,
+                        // so the new paragraph starts with exactly one gap.
+                        let keep = d.text.trim_end().len();
+                        d.text.truncate(keep);
                         d.text.push_str("\n\n");
                     }
                     d.after_tool = false;
@@ -1080,15 +1087,28 @@ async fn run_turn(
                     if let Ok(mut p) = pending_cb.lock() {
                         p.push(label.to_string());
                     }
+                    notify_cb.notify_one();
+                    // While the summariser is on, never show raw tool syntax:
+                    // the placeholder keeps a plain line until the first
+                    // summary replaces it (and keeps replacing it).
+                    let snap = {
+                        let mut d = draft_tool.lock().unwrap_or_else(|e| e.into_inner());
+                        d.after_tool = true;
+                        if d.status.is_empty() {
+                            d.status = "⚙ Arbeite …".to_string();
+                        }
+                        d.render()
+                    };
+                    let _ = tx_tool.try_send(snap);
+                } else {
+                    let snap = {
+                        let mut d = draft_tool.lock().unwrap_or_else(|e| e.into_inner());
+                        d.status = format!("⚙ {label}");
+                        d.after_tool = true;
+                        d.render()
+                    };
+                    let _ = tx_tool.try_send(snap);
                 }
-                // Show the raw call at once; the summariser may refine it.
-                let snap = {
-                    let mut d = draft_tool.lock().unwrap_or_else(|e| e.into_inner());
-                    d.status = format!("⚙ {label}");
-                    d.after_tool = true;
-                    d.render()
-                };
-                let _ = tx_tool.try_send(snap);
             },
             &cancel,
         ) => Some(r),
@@ -1474,6 +1494,7 @@ async fn summary_loop(
     cfg: Config,
     request: String,
     pending: Arc<std::sync::Mutex<Vec<String>>>,
+    notify: Arc<tokio::sync::Notify>,
     draft: Arc<std::sync::Mutex<Draft>>,
     tx: mpsc::Sender<String>,
     enabled: bool,
@@ -1485,6 +1506,18 @@ async fn summary_loop(
     let mut previous = String::new();
     let mut first = true;
     loop {
+        // Wake as soon as a tool call arrives: a turn that makes no calls never
+        // reaches the utility model at all. The wait below is the rate limit —
+        // `summary_first` for the turn's first line, then `summary_interval` —
+        // and calls that arrive meanwhile fold into the same line.
+        notify.notified().await;
+        let mut batch: Vec<String> = match pending.lock() {
+            Ok(mut p) => std::mem::take(&mut *p),
+            Err(_) => return,
+        };
+        if batch.is_empty() {
+            continue;
+        }
         let wait = if first {
             cfg.summary_first
         } else {
@@ -1492,12 +1525,8 @@ async fn summary_loop(
         };
         first = false;
         tokio::time::sleep(Duration::from_secs(wait)).await;
-        let batch: Vec<String> = match pending.lock() {
-            Ok(mut p) => std::mem::take(&mut *p),
-            Err(_) => return,
-        };
-        if batch.is_empty() {
-            continue;
+        if let Ok(mut p) = pending.lock() {
+            batch.append(&mut p);
         }
         let calls = batch
             .iter()

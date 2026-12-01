@@ -146,7 +146,7 @@ impl Config {
             utility_model: env::var("THEGAN_UTILITY_MODEL")
                 .unwrap_or_else(|_| "google/gemma-4-26b-a4b-it".to_string()),
             summary_interval: env_usize("THEGAN_SUMMARY_INTERVAL", 15).max(5) as u64,
-            summary_first: env_usize("THEGAN_SUMMARY_FIRST", 10).max(3) as u64,
+            summary_first: env_usize("THEGAN_SUMMARY_FIRST", 5).max(3) as u64,
             upload_dir: env::var("THEGAN_UPLOAD_DIR")
                 .map(PathBuf::from)
                 .unwrap_or_else(|_| data_dir().join("thegan").join("uploads")),
