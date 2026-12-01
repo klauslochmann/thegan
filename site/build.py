@@ -322,6 +322,9 @@ w("sitemap.xml",'<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://w
 w("robots.txt",f"User-agent: *\nAllow: /\n\nSitemap: {BASE}/sitemap.xml\n")
 w("llms.txt",f"# Thegan\n\n> A minimal, Telegram-only AI agent in Rust: own agent loop, file-based memory, OpenRouter as the only provider, systemd for background work.\n\n- [Home]({BASE}/)\n- [Documentation]({BASE}/docs.html)\n- [Memory design]({BASE}/memory.html)\n- [Source code]({REPO})\n")
 import shutil; shutil.copy(os.path.join(os.path.dirname(os.path.abspath(__file__)),"..","install.sh"),os.path.join(OUT,"install.sh"))
+for _v in os.listdir(os.path.dirname(os.path.abspath(__file__))):
+    if _v.startswith("google") and _v.endswith(".html"):
+        shutil.copy(os.path.join(os.path.dirname(os.path.abspath(__file__)),_v),os.path.join(OUT,_v))
 
 def icon(size, path):
     from PIL import Image, ImageDraw, ImageFont
