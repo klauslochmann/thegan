@@ -5,19 +5,27 @@ mod provider;
 
 pub use provider::{Message, Provider};
 
+use serde_json::Value;
+
 use crate::config::Config;
+use crate::memory::Memory;
 use crate::tools::ToolRegistry;
 
 pub struct Agent {
     cfg: Config,
     provider: Provider,
     tools: ToolRegistry,
+    memory: Memory,
     history: Vec<Message>,
+    /// Index of the injected `[memory/core]` message in `history`, if present.
+    memory_index: Option<usize>,
 }
 
 impl Agent {
     pub fn new(cfg: Config, tools: ToolRegistry) -> Self {
         let provider = Provider::new(&cfg.openrouter_key, &cfg.model);
+        let memory = Memory::new(cfg.memory.clone());
+
         // Pi's prompt carries the working directory; do the same so the model
         // knows where it is on the machine.
         let system = match std::env::current_dir() {
@@ -28,19 +36,71 @@ impl Agent {
             ),
             Err(_) => cfg.system_prompt.clone(),
         };
-        let history = vec![Message::system(&system)];
+
+        let mut history = vec![Message::system(&system)];
+        let memory_index = match memory.core_message() {
+            Some(msg) => {
+                history.push(msg);
+                Some(1)
+            }
+            None => None,
+        };
+
         Self {
             cfg,
             provider,
             tools,
+            memory,
             history,
+            memory_index,
         }
+    }
+
+    /// Number of leading messages that are never compacted away (system prompt
+    /// plus the injected memory profile).
+    fn head_len(&self) -> usize {
+        1 + usize::from(self.memory_index.is_some())
+    }
+
+    /// Re-read the profile and keep the memory message in sync with disk.
+    fn refresh_memory(&mut self) {
+        self.memory.refresh();
+        match (self.memory_index, self.memory.core_message()) {
+            (Some(i), Some(msg)) => self.history[i] = msg,
+            (Some(i), None) => {
+                self.history.remove(i);
+                self.memory_index = None;
+            }
+            (None, Some(msg)) => {
+                self.history.insert(1, msg);
+                self.memory_index = Some(1);
+            }
+            (None, None) => {}
+        }
+    }
+
+    /// Tool schemas: the built-ins plus `memory` when it is enabled.
+    fn specs(&self) -> Vec<Value> {
+        let mut specs = self.tools.specs();
+        if self.memory.enabled() {
+            specs.push(crate::memory::tool_spec());
+        }
+        specs
+    }
+
+    /// Run one tool by name, routing `memory` to the memory layer.
+    fn call_tool(&self, name: &str, args: &str) -> String {
+        if name == "memory" {
+            return self.memory.call(args);
+        }
+        self.tools.call(name, args)
     }
 
     /// Run one user turn to completion: model -> tools -> model -> ... -> text.
     pub async fn run_turn(&mut self, user_input: &str) -> Result<String, String> {
+        self.refresh_memory();
         self.history.push(Message::user(user_input));
-        let specs = self.tools.specs();
+        let specs = self.specs();
 
         for turn in 1..=self.cfg.max_turns {
             let (msg, usage) = self.provider.complete(&self.history, &specs).await?;
@@ -64,8 +124,9 @@ impl Agent {
         user_input: &str,
         mut on_text: F,
     ) -> Result<String, String> {
+        self.refresh_memory();
         self.history.push(Message::user(user_input));
-        let specs = self.tools.specs();
+        let specs = self.specs();
 
         for turn in 1..=self.cfg.max_turns {
             let (msg, usage) = self
@@ -98,7 +159,7 @@ impl Agent {
                         call.function.name,
                         crate::log::snippet(&call.function.arguments, 200)
                     );
-                    let result = self.tools.call(&call.function.name, &call.function.arguments);
+                    let result = self.call_tool(&call.function.name, &call.function.arguments);
                     crate::debug!("  ↳ {} bytes returned", result.len());
                     self.history.push(Message::tool(&call.id, &result));
                 }
@@ -126,20 +187,92 @@ impl Agent {
             "compacting history ({} messages, {tokens} tok)",
             self.history.len()
         );
-        compact::compact(&self.provider, &mut self.history).await
+        let head = self.head_len();
+        let dropped = compact::compact(&self.provider, &mut self.history, head).await?;
+        // The dropped span is the last chance to salvage durable facts.
+        if !dropped.is_empty() {
+            if let Err(e) = self.memory.distill(&self.provider, &dropped).await {
+                crate::error!("memory distill after compaction failed: {e}");
+            }
+        }
+        Ok(())
     }
 
-    /// Drop the conversation, keeping only the system prompt. Backs `/new`.
-    pub fn reset(&mut self) {
-        self.history.truncate(1);
+    /// Drop the conversation, keeping the system prompt and the memory profile.
+    /// When `distill` is set, the discarded tail is mined for durable facts in
+    /// the background — the same primitive compaction uses. Backs `/new`.
+    /// Returns the number of messages dropped.
+    pub fn reset(&mut self, distill: bool) -> usize {
+        let head = self.head_len();
+        let dropped: Vec<Message> = self.history.split_off(head);
+        let n = dropped.len();
+        if distill {
+            self.spawn_distill(dropped);
+        }
+        n
+    }
+
+    /// Fire-and-forget distillation so `/new` stays instant.
+    fn spawn_distill(&self, tail: Vec<Message>) {
+        if !self.memory.enabled() || !self.cfg.memory.distill_on_new || tail.is_empty() {
+            return;
+        }
+        let memory = self.memory.clone();
+        let provider = self.provider.clone();
+        tokio::spawn(async move {
+            if let Err(e) = memory.distill(&provider, &tail).await {
+                crate::error!("memory distill on /new failed: {e}");
+            }
+        });
+    }
+
+    /// Best-effort distillation before the process exits (SIGTERM/SIGINT).
+    pub async fn distill_on_shutdown(&mut self) {
+        if !self.cfg.memory.distill_on_shutdown || !self.memory.enabled() {
+            return;
+        }
+        let head = self.head_len();
+        let tail: Vec<Message> = self.history[head.min(self.history.len())..].to_vec();
+        if let Err(e) = self.memory.distill(&self.provider, &tail).await {
+            crate::error!("memory distill on shutdown failed: {e}");
+        }
     }
 
     /// Force a compaction now, outside the token threshold. Backs `/compact`.
     /// Returns `(before, after)` message counts.
     pub async fn compact_now(&mut self) -> Result<(usize, usize), String> {
         let before = self.history.len();
-        compact::compact(&self.provider, &mut self.history).await?;
+        let head = self.head_len();
+        compact::compact(&self.provider, &mut self.history, head).await?;
         Ok((before, self.history.len()))
+    }
+
+    // --- thin accessors used by the Telegram command surface -------------
+
+    pub fn memory_status(&self) -> String {
+        self.memory.status()
+    }
+
+    pub fn memory_off(&self) -> bool {
+        !self.memory.enabled()
+    }
+
+    pub fn remember(&self, text: &str) -> Result<String, String> {
+        let entry = self.memory.add(text, Vec::new(), "user")?;
+        Ok(format!("remembered [{}]: {}", entry.id, entry.text))
+    }
+
+    pub fn forget(&self, key: &str) -> Result<String, String> {
+        let n = self.memory.forget(key)?;
+        Ok(format!(
+            "removed {n} entr{}",
+            if n == 1 { "y" } else { "ies" }
+        ))
+    }
+
+    pub fn promote(&self, id: &str) -> Result<String, String> {
+        let text = self.memory.promote(id)?;
+        Ok(format!("staged for core review: {text}"))
     }
 
     fn exhausted(&self) -> String {

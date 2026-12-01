@@ -1,0 +1,11 @@
+[Unit]
+Description=Thegan — fold the memory log into the curated core profile
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=%h/.config/thegan/env
+WorkingDirectory=%h
+ExecStart=%h/.cargo/bin/thegan --curate
+# The core profile is written atomically; a failed run just keeps the old one.

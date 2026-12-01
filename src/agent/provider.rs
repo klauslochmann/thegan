@@ -71,6 +71,9 @@ pub struct Usage {
     pub total_tokens: u64,
 }
 
+/// Cheap to clone (the HTTP client is internally reference-counted), so the
+/// agent can hand a copy to a background distillation task.
+#[derive(Clone)]
 pub struct Provider {
     client: reqwest::Client,
     api_key: String,
@@ -115,7 +118,10 @@ impl Provider {
             return Err(format!("openrouter {status}: {text}"));
         }
 
-        let parsed: ChatResponse = resp.json().await.map_err(|e| format!("bad response: {e}"))?;
+        let parsed: ChatResponse = resp
+            .json()
+            .await
+            .map_err(|e| format!("bad response: {e}"))?;
         let choice = parsed
             .choices
             .into_iter()
@@ -165,7 +171,11 @@ impl Provider {
         // character split across two network chunks cannot be corrupted.
         let mut buf: Vec<u8> = Vec::new();
 
-        while let Some(chunk) = resp.chunk().await.map_err(|e| format!("stream error: {e}"))? {
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|e| format!("stream error: {e}"))?
+        {
             buf.extend_from_slice(&chunk);
             while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
                 let line: Vec<u8> = buf.drain(..=pos).collect();

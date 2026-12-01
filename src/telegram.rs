@@ -9,6 +9,7 @@ use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use serde_json::json;
+use tokio::signal::unix::{signal, SignalKind};
 use tokio::sync::mpsc;
 
 use crate::agent::Agent;
@@ -52,6 +53,11 @@ pub async fn serve(cfg: &Config, agent: &mut Agent) -> Result<(), String> {
     let client = reqwest::Client::new();
     set_commands(&client, cfg).await;
 
+    // Exit cleanly on systemd's SIGTERM (or Ctrl-C) so the current history can
+    // be mined for durable memory first.
+    let mut sigterm = signal(SignalKind::terminate()).map_err(|e| e.to_string())?;
+    let mut sigint = signal(SignalKind::interrupt()).map_err(|e| e.to_string())?;
+
     // Resume where we left off. Without this, a restart re-fetches the update
     // that was in flight (its `offset` was never confirmed) and answers it
     // twice. On a fresh start we skip whatever is already queued instead of
@@ -74,12 +80,23 @@ pub async fn serve(cfg: &Config, agent: &mut Agent) -> Result<(), String> {
 
     loop {
         let url = format!("{}/getUpdates", base(cfg));
-        let response = client
-            .post(&url)
-            .json(&json!({ "timeout": POLL_TIMEOUT, "offset": offset }))
-            .timeout(Duration::from_secs(POLL_TIMEOUT as u64 + 20))
-            .send()
-            .await;
+        let response = tokio::select! {
+            _ = sigterm.recv() => {
+                crate::info!("SIGTERM: distilling memory, then exiting");
+                agent.distill_on_shutdown().await;
+                return Ok(());
+            }
+            _ = sigint.recv() => {
+                crate::info!("SIGINT: distilling memory, then exiting");
+                agent.distill_on_shutdown().await;
+                return Ok(());
+            }
+            r = client
+                .post(&url)
+                .json(&json!({ "timeout": POLL_TIMEOUT, "offset": offset }))
+                .timeout(Duration::from_secs(POLL_TIMEOUT as u64 + 20))
+                .send() => r,
+        };
 
         let updates: Updates = match response {
             Ok(r) => match r.json().await {
@@ -114,23 +131,25 @@ pub async fn serve(cfg: &Config, agent: &mut Agent) -> Result<(), String> {
                 }
             }
             let chat_id = message.chat.id;
-            crate::info!(
-                "← chat {chat_id}: {}",
-                crate::log::snippet(&text, 200)
-            );
+            crate::info!("← chat {chat_id}: {}", crate::log::snippet(&text, 200));
 
-            // `/new` starts a fresh session: drop the history, keep the prompt.
+            // `/new` starts a fresh session: drop the history, keep the
+            // prompt and profile. By default the dropped tail is distilled for
+            // durable memory in the background; `/new forget` skips that.
             if is_command(&text, "new") {
-                agent.reset();
-                crate::info!("/new: history cleared");
-                if let Err(e) = send_message_id(
-                    &client,
-                    cfg,
-                    chat_id,
-                    "New session started — conversation history cleared.",
-                )
-                .await
-                {
+                let forget = text
+                    .split_whitespace()
+                    .nth(1)
+                    .map(|a| a.eq_ignore_ascii_case("forget"))
+                    .unwrap_or(false);
+                let dropped = agent.reset(!forget);
+                crate::info!("/new forget={forget}: {dropped} messages dropped");
+                let reply = if forget {
+                    format!("New session. History cleared ({dropped} messages dropped, nothing remembered).")
+                } else {
+                    format!("New session. History cleared ({dropped} messages dropped; durable facts distilled in the background).")
+                };
+                if let Err(e) = send_message_id(&client, cfg, chat_id, &reply).await {
                     crate::error!("could not confirm /new: {e}");
                 }
                 continue;
@@ -153,6 +172,61 @@ pub async fn serve(cfg: &Config, agent: &mut Agent) -> Result<(), String> {
                 } else {
                     crate::info!("/compact: {reply}");
                 }
+                continue;
+            }
+
+            // `/memory` shows the curated profile and log statistics.
+            if is_command(&text, "memory") {
+                let reply = agent.memory_status();
+                if let Err(e) = send_message_id(&client, cfg, chat_id, &reply).await {
+                    crate::error!("could not confirm /memory: {e}");
+                }
+                continue;
+            }
+
+            // `/remember <text>` appends a durable fact to the log.
+            if is_command(&text, "remember") {
+                let arg = command_arg(&text);
+                let reply = if agent.memory_off() {
+                    "Memory is disabled (THEGAN_MEMORY=off).".to_string()
+                } else if arg.is_empty() {
+                    "usage: /remember <text>".to_string()
+                } else {
+                    agent
+                        .remember(&arg)
+                        .unwrap_or_else(|e| format!("error: {e}"))
+                };
+                let _ = send_message_id(&client, cfg, chat_id, &reply).await;
+                continue;
+            }
+
+            // `/forget <id|text>` removes matching log entries.
+            if is_command(&text, "forget") {
+                let arg = command_arg(&text);
+                let reply = if agent.memory_off() {
+                    "Memory is disabled (THEGAN_MEMORY=off).".to_string()
+                } else if arg.is_empty() {
+                    "usage: /forget <id|text>".to_string()
+                } else {
+                    agent.forget(&arg).unwrap_or_else(|e| format!("error: {e}"))
+                };
+                let _ = send_message_id(&client, cfg, chat_id, &reply).await;
+                continue;
+            }
+
+            // `/promote <id>` stages a log entry for the curated profile.
+            if is_command(&text, "promote") {
+                let arg = command_arg(&text);
+                let reply = if agent.memory_off() {
+                    "Memory is disabled (THEGAN_MEMORY=off).".to_string()
+                } else if arg.is_empty() {
+                    "usage: /promote <id>".to_string()
+                } else {
+                    agent
+                        .promote(&arg)
+                        .unwrap_or_else(|e| format!("error: {e}"))
+                };
+                let _ = send_message_id(&client, cfg, chat_id, &reply).await;
                 continue;
             }
 
@@ -220,12 +294,24 @@ async fn set_commands(client: &reqwest::Client, cfg: &Config) {
         .post(&url)
         .json(&json!({
             "commands": [
-                { "command": "new", "description": "Start a new session (clears history)" },
-                { "command": "compact", "description": "Compact the conversation history now" }
+                { "command": "new", "description": "New session (distills durable facts; add 'forget' to skip)" },
+                { "command": "compact", "description": "Compact the conversation history now" },
+                { "command": "memory", "description": "Show the curated memory profile" },
+                { "command": "remember", "description": "Remember a durable fact" },
+                { "command": "forget", "description": "Forget memory entries by id or text" },
+                { "command": "promote", "description": "Stage a memory entry for the profile" }
             ]
         }))
         .send()
         .await;
+}
+
+/// Everything after the slash command word, trimmed.
+fn command_arg(text: &str) -> String {
+    text.split_whitespace()
+        .skip(1)
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// True if `text` is the slash command `name` (tolerating a `@bot` suffix).
@@ -236,7 +322,10 @@ fn is_command(text: &str, name: &str) -> bool {
     let Some(rest) = token.strip_prefix('/') else {
         return false;
     };
-    rest.split('@').next().unwrap_or("").eq_ignore_ascii_case(name)
+    rest.split('@')
+        .next()
+        .unwrap_or("")
+        .eq_ignore_ascii_case(name)
 }
 
 /// Where the Telegram update cursor is remembered between restarts. This is a

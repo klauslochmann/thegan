@@ -17,13 +17,13 @@ be: a small, loyal helper.
 - **Capped tool output.** Tool results are trimmed to ~2000 lines / 50 KB and
   `bash` is killed after `THEGAN_BASH_TIMEOUT` seconds, so one huge command
   cannot blow up the context or wedge the agent.
-- **No memory.** Conversation history lives in RAM only and dies with the
-  process. No database. The only file it writes is a one-integer cursor
-  (`$XDG_STATE_HOME/thegan/offset`) so that a restart resumes the Telegram
-  feed instead of replaying the message that was in flight.
+- **Small, file-based memory.** A curated profile (`core.md`) is injected every
+  turn; each turn's conversation is distilled into an append-only, searchable
+  log (`log.jsonl`) on compaction, `/new` and shutdown. Plain files, no
+  database. See [docs/memory-design.md](docs/memory-design.md).
 - **No sub-agents.**
 - **Background work via systemd.** There is no built-in scheduler. Timers call
-  the binary in one-shot mode (`thegan --once "<prompt>"`).
+  the binary in one-shot mode (`thegan --once "<prompt>"`, `thegan --curate`).
 - **Replies stream.** The model's text is edited into the Telegram message as
   it arrives, throttled to about one edit per second; the final answer is
   written in one last edit. A "typing…" indicator is refreshed for as long as
@@ -34,8 +34,9 @@ be: a small, loyal helper.
   It also asks to be economical (fewest tool calls, stop once answered), stay
   on task, and change nothing without saying so first.
 
-The one thing it does more than "minimal": it **compacts** the history with an
-extra model call once the context grows large, so long turns keep working.
+The two things it does more than "minimal": it **compacts** the history with an
+extra model call once the context grows large, and it **distills** durable
+memory at the same moments — both cheap, both bounded.
 
 ## Provider
 
@@ -55,6 +56,13 @@ key, one model string.
 | `THEGAN_COMPACT_AT` | no | `24000` |
 | `THEGAN_BASH_TIMEOUT` | no | `60` (seconds) |
 | `THEGAN_LOG` | no | `info` (`quiet`/`info`/`debug`) |
+| `THEGAN_MEMORY` | no | `core+log` (`off`/`core`/`core+log`) |
+| `THEGAN_MEMORY_DIR` | no | `$XDG_DATA_HOME/thegan` |
+| `THEGAN_CORE_MAX` | no | `8192` (bytes) |
+| `THEGAN_INJECT_MAX` | no | `6000` (bytes/turn) |
+| `THEGAN_LOG_MAX` | no | `20000` (lines) |
+| `THEGAN_NEW_DISTILL` | no | `on` |
+| `THEGAN_SHUTDOWN_DISTILL` | no | `on` |
 
 ## Usage
 
@@ -64,7 +72,32 @@ thegan --serve
 
 # one turn, result pushed to THEGAN_CHAT (for systemd timers)
 thegan --once "summarize the last backup log"
+
+# fold the log + staged proposals into a fresh core profile (systemd timer)
+thegan --curate
 ```
+
+### Memory
+
+Two files under `$THEGAN_MEMORY_DIR` (default `~/.local/share/thegan/`):
+
+- `core.md` — a small curated profile, injected into the system prompt every
+  turn as `[memory/core] … [/memory/core]`. Edit it by hand whenever you like;
+  it is re-read at the start of each turn.
+- `log.jsonl` — one JSON object per line (`id`, `ts`, `text`, `tags`, `src`,
+  `pinned`), searchable on demand.
+
+The agent reaches the log through the `memory` tool (`search`, `add`, `list`,
+`pin`, `forget`, `promote`). The **core is never rewritten automatically**:
+distillation and `/new` stage suggestions into `core.proposed.md`, which
+`thegan --curate` folds back into `core.md` (ideally from a timer, so the
+always-injected layer stays small and reviewed). When the log exceeds
+`THEGAN_LOG_MAX` lines, the oldest non-pinned entries are rotated into
+`log.1.jsonl`.
+
+Durable facts are mined at the three points where history would otherwise be
+lost: **compaction**, **`/new`** and **shutdown** (SIGTERM/SIGINT). On `/new`
+the distillation runs in the background, so the reply is instant.
 
 ### Logs
 
@@ -75,20 +108,26 @@ journalctl --user -u thegan -f
 ```
 
 At `info` (default) it logs each message in, every tool call, replies (chars
-and duration) and compactions; `THEGAN_LOG=debug` adds per-turn token usage and
-tool result sizes. `THEGAN_LOG=quiet` keeps only errors.
+and duration), compactions and memory events; `THEGAN_LOG=debug` adds per-turn
+token usage and tool result sizes. `THEGAN_LOG=quiet` keeps only errors.
 
 ### Chat commands
 
-- `/new` — start a fresh session; the conversation history is dropped (the
-  process keeps running).
+- `/new` — start a fresh session. The history is dropped, but durable facts are
+  distilled into memory in the background first. `/new forget` skips that and
+  just clears everything.
 - `/compact` — compress the history into a summary now, instead of waiting for
   the token threshold.
+- `/memory` — show the curated profile and log statistics.
+- `/remember <text>` — append a durable fact to the log.
+- `/forget <id|text>` — remove matching log entries.
+- `/promote <id>` — stage a log entry for the curated profile.
 
 ## systemd
 
-See `contrib/thegan.service` for a user unit and
-`contrib/thegan-backup.timer` for an example scheduled job.
+See `contrib/thegan.service` for a user unit, `contrib/thegan-memory.timer`
+for the scheduled `--curate` job, and `contrib/thegan-backup.timer` for an
+example one-shot job.
 
 ## License
 

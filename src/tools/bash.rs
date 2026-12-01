@@ -79,7 +79,10 @@ fn run_with_timeout(command: &str, timeout: Duration) -> Result<String, String> 
         if !text.is_empty() {
             text.push('\n');
         }
-        text.push_str(&format!("[timed out after {}s and was killed]", timeout.as_secs()));
+        text.push_str(&format!(
+            "[timed out after {}s and was killed]",
+            timeout.as_secs()
+        ));
     }
     if text.is_empty() {
         text.push_str("(no output)");

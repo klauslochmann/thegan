@@ -31,7 +31,12 @@ fn walk(dir: &Path, pattern: &str, out: &mut String) {
         } else if let Ok(text) = std::fs::read_to_string(&path) {
             for (i, line) in text.lines().enumerate() {
                 if line.contains(pattern) {
-                    out.push_str(&format!("{}:{}: {}\n", path.display(), i + 1, line.trim_end()));
+                    out.push_str(&format!(
+                        "{}:{}: {}\n",
+                        path.display(),
+                        i + 1,
+                        line.trim_end()
+                    ));
                 }
             }
         }

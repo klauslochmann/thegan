@@ -3,11 +3,13 @@
 mod agent;
 mod config;
 mod log;
+mod memory;
 mod telegram;
 mod tools;
 
 use agent::Agent;
 use config::Config;
+use memory::Memory;
 use tools::ToolRegistry;
 
 #[tokio::main]
@@ -20,6 +22,13 @@ async fn main() {
 
 async fn run() -> Result<(), String> {
     let cfg = Config::from_env()?;
+
+    // Rotate an over-long memory log before doing anything else (cheap, best
+    // effort). Also runs on every start of the service.
+    if let Err(e) = Memory::new(cfg.memory.clone()).maintain() {
+        crate::error!("memory maintain: {e}");
+    }
+
     let mut agent = Agent::new(cfg.clone(), ToolRegistry::new());
 
     match std::env::args().nth(1).as_deref() {
@@ -30,6 +39,14 @@ async fn run() -> Result<(), String> {
             let reply = agent.run_turn(&prompt).await?;
             crate::info!("↩ {reply}");
             telegram::send_message(&cfg, &reply).await?;
+        }
+        // Fold the log + staged proposals into a fresh core profile. Meant to
+        // be run from a systemd timer; needs no Telegram connection.
+        Some("--curate") => {
+            let mem = Memory::new(cfg.memory.clone());
+            let provider = agent::Provider::new(&cfg.openrouter_key, &cfg.model);
+            let report = mem.curate(&provider).await?;
+            crate::info!("memory: {report}");
         }
         _ => telegram::serve(&cfg, &mut agent).await?,
     }
