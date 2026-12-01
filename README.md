@@ -166,7 +166,15 @@ thegan --once "summarize the last backup log"
 # fold the log + staged proposals into a fresh core profile (systemd timer);
 # exits without a model call when nothing is staged, unless --force is given
 thegan --curate
+
+# show the command line help
+thegan --help
 ```
+
+Unrecognised arguments are rejected with the usage text. A stray flag never
+starts a second listener — running two `--serve` processes against one bot
+token makes Telegram answer `409 Conflict` and both instances starve for
+updates.
 
 ### Memory
 

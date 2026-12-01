@@ -13,6 +13,26 @@ use config::Config;
 use memory::Memory;
 use tools::ToolRegistry;
 
+/// Printed for `--help` and for an unrecognised argument. Unknown flags must
+/// never fall through to the service: a stray `thegan --help` used to start a
+/// second long-poll instance that fought the running one for updates.
+const USAGE: &str = "\
+thegan — a minimal, Telegram-only agent
+
+USAGE:
+    thegan [--serve]
+    thegan --once \"<prompt>\"
+    thegan --curate [--force]
+    thegan --help
+
+OPTIONS:
+    --serve        Run the Telegram long-poll service (default).
+    --once <text>  Run one turn with <text> on the command line and exit.
+    --curate       Fold the memory log into the curated profile (systemd timer).
+    --force        With --curate: curate even when nothing is staged.
+    -h, --help     Show this help and exit.
+";
+
 #[tokio::main]
 async fn main() {
     if let Err(e) = run().await {
@@ -22,6 +42,21 @@ async fn main() {
 }
 
 async fn run() -> Result<(), String> {
+    // Parse the command line before touching the environment: `--help` and a
+    // typo must never depend on the service's configuration — and, above all,
+    // must never silently start a second service instance.
+    let arg = std::env::args().nth(1);
+    match arg.as_deref() {
+        Some("--help") | Some("-h") => {
+            print!("{USAGE}");
+            return Ok(());
+        }
+        Some("--serve") | Some("--once") | Some("--curate") | None => {}
+        Some(other) => {
+            return Err(format!("unknown argument '{other}'\n\n{USAGE}"));
+        }
+    }
+
     let cfg = Config::from_env()?;
 
     // Rotate an over-long memory log before doing anything else (cheap, best
@@ -32,7 +67,7 @@ async fn run() -> Result<(), String> {
 
     let mut agent = Agent::new(cfg.clone(), ToolRegistry::new());
 
-    match std::env::args().nth(1).as_deref() {
+    match arg.as_deref() {
         Some("--once") => {
             let prompt = std::env::args()
                 .nth(2)
@@ -73,6 +108,8 @@ async fn run() -> Result<(), String> {
             let report = mem.curate(&provider).await?;
             crate::info!("memory: {report}");
         }
+        // The service is the default; `--serve` and a bare invocation run it.
+        // Help and unknown arguments were handled above, before any config.
         _ => telegram::serve(&cfg, agent).await?,
     }
     Ok(())

@@ -125,6 +125,13 @@ const DRAFT_TICK: Duration = Duration::from_secs(5);
 
 #[derive(Deserialize)]
 struct Updates {
+    #[serde(default)]
+    ok: bool,
+    #[serde(default)]
+    error_code: Option<i64>,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
     result: Vec<Update>,
 }
 
@@ -681,6 +688,19 @@ pub async fn serve(cfg: &Config, agent: Agent) -> Result<(), String> {
                 continue;
             }
         };
+
+        // Telegram can answer with `ok: false` instead of a result list — most
+        // often a 409 Conflict when a second process polls the same bot token.
+        // Report the real cause instead of a bare deserialisation failure.
+        if !updates.ok {
+            crate::error!(
+                "telegram getUpdates rejected: {} (code {})",
+                updates.description.as_deref().unwrap_or("unknown error"),
+                updates.error_code.unwrap_or(0)
+            );
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            continue;
+        }
 
         for update in updates.result {
             // Persist before handling the update: at-most-once, so a restart
