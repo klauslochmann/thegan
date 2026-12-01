@@ -5,7 +5,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 BASE = "https://thegan.klauslochmann.com"
 REPO = "https://github.com/klauslochmann/thegan"
-VERSION = "0.3.0"
+VERSION = "0.4.0"
 TODAY = datetime.date.today().isoformat()
 OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "dist")
 os.makedirs(OUT, exist_ok=True)
@@ -111,12 +111,13 @@ import json
 def ld(obj): return '<script type="application/ld+json">'+json.dumps(obj,ensure_ascii=False)+'</script>'
 
 FAQ = [
- ("What is Thegan?","Thegan is a minimal AI agent written in Rust that you talk to exclusively through Telegram. It has its own agent loop, six built-in tools (bash, read, write, edit, grep, memory), small file-based memory and talks to OpenAI, Anthropic, Google or any model OpenRouter offers. The release binary is under 2 MB on ARM."),
+ ("What is Thegan?","Thegan is a minimal AI agent written in Rust that you talk to exclusively through Telegram. It has its own agent loop, eight built-in tools (bash, read, write, edit, grep, memory, web_search, web_fetch), small file-based memory and talks to OpenAI, Anthropic, Google or any model OpenRouter offers. The release binary is under 2 MB on ARM."),
  ("Does Thegan run on a Raspberry Pi?","Yes — that is what it is built for. Thegan ships a static 1.9 MB ARMv7 binary for 32-bit Raspberry Pi OS and an arm64 build for 64-bit systems. On a Raspberry Pi 3 Model B it uses about 2 MB of RAM at idle. Install it with: curl -fsSL https://thegan.klauslochmann.com/install.sh | sh"),
  ("Which Raspberry Pi models are supported?","Any Pi that runs Raspberry Pi OS or another Linux with systemd: Pi 2, 3, 4, 5, Zero 2 W and Pi 400. 32-bit systems use the ARMv7 build, 64-bit systems the arm64 build. The installer picks the right one automatically. The Pi Zero (ARMv6) and Pi 1 are not covered by the prebuilt binaries."),
  ("Why the name Thegan?","Thegan is the Old High German word for a retainer or sworn servant — a small, loyal helper. That is exactly the role the agent is designed for."),
  ("Which language models can Thegan use?","Thegan speaks to four vendors — OpenRouter (the default), OpenAI, Anthropic and Google. Pick one with THEGAN_PROVIDER and set that vendor's API key; the model is chosen with THEGAN_MODEL. Tool calling, streaming and the status footer work the same for all four. The default is deepseek/deepseek-v4.1-flash via OpenRouter, and a cheaper utility model produces the live status summaries."),
  ("Can I send it photos and files?","Yes. Send a photo, document, voice note, audio, video or sticker and Thegan downloads it with getFile, saves it under THEGAN_UPLOAD_DIR, and adds the saved path to the prompt so the agent can open it with its tools. Images are additionally inlined as vision content, so a vision-capable model sees them directly; set THEGAN_VISION=off to send only the path. If a model rejects image input, the turn is retried once without the image."),
+ ("Can Thegan search the web?","Yes \u2014 web_search finds pages and web_fetch reads one. Search runs the backends in the order you set with THEGAN_SEARCH_BACKENDS (default tavily,searxng,duckduckgo,wikipedia) and returns the first that has results: Tavily with TAVILY_API_KEY, a self-hosted SearxNG via THEGAN_SEARCH_URL, or the keyless DuckDuckGo Instant Answer and Wikipedia APIs. It works with no key at all, and gets a real search index once you add Tavily or a SearxNG."),
  ("Is Thegan safe to run on my server?","Only the single Telegram chat configured in THEGAN_CHAT may talk to the bot, and stale messages are dropped. Tools run without a permission layer, so you should run it on a machine you trust and never expose it. The system prompt makes the agent ask for confirmation before it changes any state."),
  ("How does Thegan remember things?","Memory is two plain files: a small curated profile (core.md) that is injected into every turn, and an append-only searchable log (log.jsonl). Facts are distilled on compaction, on /new and on shutdown. There is no database and no vector store."),
  ("Does Thegan have a scheduler or sub-agents?","No. Background work is delegated to systemd: timers call the binary in one-shot mode with thegan --once \"<prompt>\". There are no sub-agents by design."),
@@ -191,6 +192,7 @@ thegan: installed to ~/.local/bin/thegan
 <div class="grid">
 <article class="card"><div class="ico">🦀</div><h3>100% Rust</h3><p>Only tokio, reqwest, serde and serde_json. No framework, no SDK — the Telegram Bot API and every model provider are hand-rolled.</p></article>
 <article class="card"><div class="ico">🔁</div><h3>Own agent loop</h3><p>One turn loop with sequential tool calls and a hard <code>max_turns</code> cap, ported from the Pi agent. Easy to read, easy to audit.</p></article>
+<article class="card"><div class="ico">🌐</div><h3>Web search, built in</h3><p><code>web_search</code> and <code>web_fetch</code>: Tavily, your own SearxNG, DuckDuckGo or Wikipedia — tried in the order you set. No extra service, and no scraping of the big engines.</p></article>
 <article class="card"><div class="ico">🧠</div><h3>File-based memory</h3><p>A curated <code>core.md</code> injected every turn plus a searchable <code>log.jsonl</code>. No database, no embeddings — just files you can <code>grep</code>.</p></article>
 <article class="card"><div class="ico">📎</div><h3>Files in, files out</h3><p>Send a photo, PDF or voice note and Thegan fetches it, saves it and drops its path into the prompt. Images go straight to a vision model — no extra service.</p></article>
 <article class="card"><div class="ico">🛡️</div><h3>Locked to one chat</h3><p>Only the chat in <code>THEGAN_CHAT</code> may talk to the bot. Stale messages are dropped. State changes need confirmation first.</p></article>
@@ -259,6 +261,11 @@ ENV = [
 ("THEGAN_VISION","no","on","Send received images to the model as vision content; off sends only the saved path."),
 ("THEGAN_UPLOAD_DIR","no","$XDG_DATA_HOME/thegan/uploads","Where received attachments are saved."),
 ("THEGAN_MAX_UPLOAD_MB","no","20","Largest attachment to download, in MB (Telegram's bot limit)."),
+("TAVILY_API_KEY","no","—","Tavily search key; enables the first web-search backend."),
+("THEGAN_SEARCH_BACKENDS","no","tavily,searxng,duckduckgo,wikipedia","Order in which web-search backends are tried."),
+("THEGAN_SEARCH_URL","no","—","Base URL of a self-hosted SearxNG instance."),
+("THEGAN_WEB_TIMEOUT","no","20","Seconds per web request."),
+("THEGAN_WEB_MAX_CHARS","no","20000","Cap on the text web_fetch returns."),
 ("THEGAN_STATUS","no","on","Set to off to hide the status footer."),
 ("THEGAN_LOG","no","info","quiet, info or debug."),
 ("THEGAN_MEMORY","no","core+log","off, core or core+log."),
@@ -294,10 +301,14 @@ THEGAN_MODEL=claude-sonnet-4-6</pre>
 <h2 id="commands">Chat commands</h2>
 <div class="tblwrap"><table><thead><tr><th>Command</th><th>What it does</th></tr></thead><tbody>{cm}</tbody></table></div>
 <h2 id="tools">Built-in tools</h2>
-<p><code>bash</code>, <code>read</code>, <code>write</code>, <code>edit</code>, <code>grep</code> and <code>memory</code>. Tool results are capped at roughly 2000 lines / 50 KB, and <code>bash</code> is killed after <code>THEGAN_BASH_TIMEOUT</code> seconds, so one huge command cannot flood the context.</p>
+<p><code>bash</code>, <code>read</code>, <code>write</code>, <code>edit</code>, <code>grep</code>, <code>memory</code>, <code>web_search</code> and <code>web_fetch</code>. Tool results are capped at roughly 2000 lines / 50 KB, and <code>bash</code> is killed after <code>THEGAN_BASH_TIMEOUT</code> seconds, so one huge command cannot flood the context.</p>
 <h2 id="attachments">Attachments</h2>
 <p>Send a photo, document, voice note, audio, video or sticker and Thegan fetches it with <code>getFile</code>, saves it under <code>THEGAN_UPLOAD_DIR</code> and appends the saved path to the prompt, so the agent can open it with its own tools. A caption, if present, becomes the question. Attachments larger than <code>THEGAN_MAX_UPLOAD_MB</code> (default 20 MB — Telegram's own bot limit) are refused with a short notice.</p>
 <p>Images are additionally sent to the model as inline vision content. Set <code>THEGAN_VISION=off</code> to send only the path — useful for a text-only model or to avoid image tokens. If a model rejects image input, the turn is retried once automatically without the image.</p>
+<h2 id="web">Web search</h2>
+<p>Two tools reach the web. <code>web_fetch</code> downloads any http(s) URL and returns its readable text (HTML stripped of tags and scripts) — no key needed. <code>web_search</code> walks a configurable, ordered list of backends (<code>THEGAN_SEARCH_BACKENDS</code>, default <code>tavily,searxng,duckduckgo,wikipedia</code>) and returns the first that has results; a backend that is not configured is skipped.</p>
+<ul><li><b>Tavily</b> — a real web search; set <code>TAVILY_API_KEY</code>.</li><li><b>SearxNG</b> — your own instance via <code>THEGAN_SEARCH_URL</code> (e.g. <code>http://127.0.0.1:8080</code>), queried with <code>format=json</code>.</li><li><b>DuckDuckGo Instant Answer</b> and <b>Wikipedia</b> — no key, so search still works with nothing configured.</li></ul>
+<p>The public search engines now sit behind JavaScript/bot walls, so Tavily or a self-hosted SearxNG is the reliable path; the two keyless backends are the fallback. <code>web_fetch</code> output is trimmed to <code>THEGAN_WEB_MAX_CHARS</code>.</p>
 <h2 id="raspberry-pi">Raspberry Pi</h2>
 <p>Thegan is designed for small ARM boards. The installer picks the matching prebuilt binary: <code>armv7</code> for 32-bit Raspberry Pi OS, <code>aarch64</code> for 64-bit. Supported: Pi 2, 3, 4, 5, Zero 2 W and 400.</p>
 <pre>curl -fsSL https://thegan.klauslochmann.com/install.sh | sh
