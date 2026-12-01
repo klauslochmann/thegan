@@ -1291,8 +1291,8 @@ fn epoch_secs() -> u64 {
 /// seconds once the gap is hours.
 fn fmt_ago(secs: u64) -> String {
     match secs {
-        0..=90 => format!("{secs} s"),
-        s if s < 5400 => format!("{} Min.", (s + 30) / 60),
+        0..=90 => format!("{secs}s"),
+        s if s < 5400 => format!("{} min", (s + 30) / 60),
         s => format!("{} h", (s + 1800) / 3600),
     }
 }
@@ -1301,7 +1301,7 @@ fn fmt_ago(secs: u64) -> String {
 /// chat can tell a routine deploy from a crash at a glance.
 fn boot_notice(cfg: &Config, offset: i64, resumed: bool) -> String {
     let mut s = format!(
-        "\u{1f504} Thegan neu gestartet\nv{} \u{b7} {} {} \u{b7} {} \u{b7} PID {}\nTelegram-Offset {}",
+        "\u{1f504} Thegan restarted\nv{} \u{b7} {} {} \u{b7} {} \u{b7} PID {}\nTelegram offset {}",
         env!("CARGO_PKG_VERSION"),
         cfg.api.label(),
         cfg.model,
@@ -1311,13 +1311,13 @@ fn boot_notice(cfg: &Config, offset: i64, resumed: bool) -> String {
     );
     match take_shutdown_marker() {
         Some(t) => s.push_str(&format!(
-            "\nVorg\u{e4}nger: sauber beendet (vor {})",
+            "\nPrevious run: clean shutdown ({} ago)",
             fmt_ago(epoch_secs().saturating_sub(t))
         )),
         None if resumed => s.push_str(
-            "\nVorg\u{e4}nger: unerwartet beendet (kein Shutdown-Marker) \u{2014} Absturz oder Kill.",
+            "\nPrevious run: unexpected exit (no shutdown marker) \u{2014} crash or kill.",
         ),
-        None => s.push_str("\nErster Start \u{2014} noch kein Vorg\u{e4}nger-Marker."),
+        None => s.push_str("\nFirst start \u{2014} no previous marker."),
     }
     s
 }
@@ -1660,10 +1660,10 @@ mod tests {
 
     #[test]
     fn boot_notice_time_ago_is_coarse_but_readable() {
-        assert_eq!(fmt_ago(0), "0 s");
-        assert_eq!(fmt_ago(90), "90 s");
-        assert_eq!(fmt_ago(91), "2 Min.");
-        assert_eq!(fmt_ago(5399), "90 Min.");
+        assert_eq!(fmt_ago(0), "0s");
+        assert_eq!(fmt_ago(90), "90s");
+        assert_eq!(fmt_ago(91), "2 min");
+        assert_eq!(fmt_ago(5399), "90 min");
         assert_eq!(fmt_ago(5400), "2 h");
     }
 
