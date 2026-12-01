@@ -882,10 +882,12 @@ async fn summary_loop(
         );
         let msgs = vec![
             crate::agent::Message::system(
-                "You write a one-line live status for a chat user while an agent works. \
-Summarise the tool calls in plain, human-readable language, in the language of the user request. \
-Max 120 characters, present tense, no commands, no paths unless essential, no markdown, no quotes. \
-Output only the status line.",
+                "Du schreibst eine kurze Statuszeile fuer einen Chat-Nutzer, waehrend ein Agent arbeitet. \
+Fasse die Tool-Aufrufe in klarer, menschlicher Sprache zusammen. \
+Antworte IMMER auf Deutsch, auch wenn die Tool-Namen oder Befehle englisch sind. \
+Hoechstens 120 Zeichen, Gegenwart, keine Befehle, keine Pfade ausser noetig, kein Markdown, keine Anfuehrungszeichen. \
+Gib nur die Statuszeile aus. \
+Beispiel: 'Ich lese die Konfiguration und starte den Dienst neu.'",
             ),
             crate::agent::Message::user(&prompt),
         ];
