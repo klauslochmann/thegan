@@ -30,9 +30,11 @@ be: a small, loyal helper.
   the turn runs, and the placeholder shows the running tool call (`⚙ bash …`).
 - **One turn at a time, but never blocked.** A model turn runs in its own task,
   so the poll loop keeps answering: commands — above all `/stop` — take effect
-  immediately even while a turn is in flight or the model stream stalls.
-  The model client has connect/read deadlines, a per-chunk stall timeout and one
-  retry, so a hung provider can never wedge the bot.
+  immediately even while a turn is in flight or the model stream stalls. Extra
+  messages are **queued** (not rejected). A turn that stops making progress is
+  force-stopped after `THEGAN_TURN_TIMEOUT`. The model client has
+  connect/read deadlines, a per-chunk stall timeout and one retry, so a hung
+  provider can never wedge the bot.
 - **System prompt shaped like Pi's.** Identity + tools + rules + working
   directory, following the structure of Pi's `system-prompt.ts` but toned for a
   chat assistant that should act on the machine rather than answer abstractly.
@@ -66,6 +68,7 @@ key, one model string.
 | `THEGAN_STREAM_STALL` | no | `60` (seconds; abort a stalled stream) |
 | `THEGAN_RETRIES` | no | `1` (extra attempts after a transient failure) |
 | `THEGAN_TCP_KEEPALIVE` | no | `30` (seconds) |
+| `THEGAN_TURN_TIMEOUT` | no | `300` (seconds; force-stop a stuck turn) |
 | `THEGAN_LOG` | no | `info` (`quiet`/`info`/`debug`) |
 | `THEGAN_MEMORY` | no | `core+log` (`off`/`core`/`core+log`) |
 | `THEGAN_MEMORY_DIR` | no | `$XDG_DATA_HOME/thegan` |

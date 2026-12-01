@@ -8,6 +8,7 @@
 //! commands — above all `/stop` — take effect immediately even while a turn is
 //! in flight. One turn runs at a time.
 
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -56,6 +57,7 @@ struct Running {
     stop: watch::Sender<bool>,
     cancel: Arc<AtomicBool>,
     handle: JoinHandle<()>,
+    started: Instant,
 }
 
 fn base(cfg: &Config) -> String {
@@ -94,8 +96,34 @@ pub async fn serve(cfg: &Config, agent: Agent) -> Result<(), String> {
 
     let agent = Arc::new(Mutex::new(agent));
     let mut current: Option<Running> = None;
+    let mut queue: VecDeque<(i64, String)> = VecDeque::new();
 
     loop {
+        // Reap a finished turn; force-stop one that overstayed its welcome, so
+        // a wedged task can never leave the bot "busy" forever.
+        if let Some(r) = &current {
+            if r.handle.is_finished() {
+                current = None;
+            } else if r.started.elapsed() > turn_timeout() {
+                crate::error!("turn exceeded {}s — cancelling", turn_timeout().as_secs());
+                r.cancel.store(true, Ordering::Relaxed);
+                let _ = r.stop.send(true);
+                r.handle.abort();
+                if let Some(c) = cfg.allowed_chat {
+                    let _ =
+                        send_message_id(&client, cfg, c, "⏹ Turn timed out and was stopped.").await;
+                }
+                current = None;
+            }
+        }
+
+        // Start the next queued message once the agent is free.
+        if current.is_none() {
+            if let Some((qchat, qtext)) = queue.pop_front() {
+                current = Some(spawn_turn(cfg, &client, &agent, qchat, qtext));
+            }
+        }
+
         let url = format!("{}/getUpdates", base(cfg));
         let response = tokio::select! {
             _ = sigterm.recv() => return shutdown(&client, &agent, &mut current).await,
@@ -145,6 +173,7 @@ pub async fn serve(cfg: &Config, agent: Agent) -> Result<(), String> {
             // `/stop` cancels the running turn immediately — no lock, so it
             // works even while a turn is mid-flight or the model stream hangs.
             if is_command(&text, "stop") {
+                queue.clear();
                 match current.take() {
                     Some(r) => {
                         r.cancel.store(true, Ordering::Relaxed);
@@ -238,44 +267,93 @@ pub async fn serve(cfg: &Config, agent: Agent) -> Result<(), String> {
                 continue;
             }
 
-            // A model turn (or `/compact`) runs concurrently — one at a time.
+            // A model turn (or `/compact`) runs concurrently — one at a time;
+            // extra messages are queued rather than rejected.
             if current.as_ref().is_some_and(|r| !r.handle.is_finished()) {
-                let _ = send_message_id(&client, cfg, chat_id, busy()).await;
+                queue.push_back((chat_id, text.clone()));
+                let _ = send_message_id(
+                    &client,
+                    cfg,
+                    chat_id,
+                    &format!("🕓 Queued ({} waiting). Send /stop to cancel.", queue.len()),
+                )
+                .await;
                 continue;
             }
-            let (stop_tx, stop_rx) = watch::channel(false);
-            let cancel = Arc::new(AtomicBool::new(false));
-            let handle = if is_command(&text, "compact") {
-                tokio::spawn(run_compact(
-                    cfg.clone(),
-                    client.clone(),
-                    agent.clone(),
-                    chat_id,
-                    stop_rx,
-                ))
+            current = Some(if is_command(&text, "compact") {
+                spawn_compact(cfg, &client, &agent, chat_id)
             } else {
-                tokio::spawn(run_turn(
-                    cfg.clone(),
-                    client.clone(),
-                    agent.clone(),
-                    chat_id,
-                    text,
-                    stop_rx,
-                    cancel.clone(),
-                ))
-            };
-            current = Some(Running {
-                stop: stop_tx,
-                cancel,
-                handle,
+                spawn_turn(cfg, &client, &agent, chat_id, text)
             });
         }
     }
 }
 
-/// Standard reply when a turn is in flight and the request needs the agent.
+/// Reply when a command needs the agent while a turn is running.
 fn busy() -> &'static str {
     "Busy — a turn is running. Send /stop to cancel it."
+}
+
+/// Hard cap on how long a single turn may run before it is force-stopped.
+fn turn_timeout() -> Duration {
+    Duration::from_secs(
+        std::env::var("THEGAN_TURN_TIMEOUT")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|&s| s > 0)
+            .unwrap_or(300),
+    )
+}
+
+/// Spawn a streamed model turn in the background.
+fn spawn_turn(
+    cfg: &Config,
+    client: &reqwest::Client,
+    agent: &Arc<Mutex<Agent>>,
+    chat_id: i64,
+    text: String,
+) -> Running {
+    let (stop, stop_rx) = watch::channel(false);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let handle = tokio::spawn(run_turn(
+        cfg.clone(),
+        client.clone(),
+        agent.clone(),
+        chat_id,
+        text,
+        stop_rx,
+        cancel.clone(),
+    ));
+    Running {
+        stop,
+        cancel,
+        handle,
+        started: Instant::now(),
+    }
+}
+
+/// Spawn a `/compact` in the background.
+fn spawn_compact(
+    cfg: &Config,
+    client: &reqwest::Client,
+    agent: &Arc<Mutex<Agent>>,
+    chat_id: i64,
+) -> Running {
+    let (stop, stop_rx) = watch::channel(false);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let handle = tokio::spawn(run_compact(
+        cfg.clone(),
+        client.clone(),
+        agent.clone(),
+        chat_id,
+        stop_rx,
+    ));
+    Running {
+        stop,
+        cancel,
+        handle,
+        started: Instant::now(),
+    }
 }
 
 /// On SIGTERM/SIGINT: cancel any running turn (bounded), then distill memory.

@@ -1,4 +1,5 @@
 use std::io::Read;
+use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -42,8 +43,12 @@ fn run_with_timeout(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
+        // Own process group: on stop/timeout we kill the whole group, so no
+        // grandchild can survive and hold our pipes open.
+        .process_group(0)
         .spawn()
         .map_err(|e| e.to_string())?;
+    let pgid = child.id();
 
     // Drain both pipes on separate threads so a large output cannot deadlock on
     // a full pipe buffer while we are waiting for the process to exit.
@@ -62,13 +67,13 @@ fn run_with_timeout(
                 // A `/stop` must interrupt even a long-running command.
                 if cancel.load(Ordering::Relaxed) {
                     cancelled = true;
-                    let _ = child.kill();
+                    kill_group(pgid);
                     let _ = child.wait();
                     break;
                 }
                 if Instant::now() >= deadline {
                     timed_out = true;
-                    let _ = child.kill();
+                    kill_group(pgid);
                     let _ = child.wait();
                     break;
                 }
@@ -107,6 +112,16 @@ fn run_with_timeout(
         text.push_str("(no output)");
     }
     Ok(text)
+}
+
+/// Kill a whole process group (negative pid) so grandchildren cannot keep the
+/// command's pipes open past its end — which would wedge the drain threads and,
+/// with them, the entire turn.
+fn kill_group(pgid: u32) {
+    let _ = Command::new("kill")
+        .arg("-KILL")
+        .arg(format!("-{pgid}"))
+        .status();
 }
 
 /// Read to EOF, keeping only the last `MAX_RAW_BYTES` bytes.
