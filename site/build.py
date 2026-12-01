@@ -75,7 +75,7 @@ article pre{background:#05070d;border:1px solid var(--line);border-radius:12px;p
 @media(prefers-reduced-motion:no-preference){.btn{transition:transform .15s}}
 """
 
-NAV = f"""<header class="nav"><div class="wrap"><a class="brand" href="/" aria-label="Thegan home"><svg width="30" height="30" viewBox="0 0 64 64" aria-hidden="true"><use href="/favicon.svg#i"/></svg>thegan</a>
+NAV = f"""<header class="nav"><div class="wrap"><a class="brand" href="/" aria-label="Thegan home"><svg width="30" height="30" viewBox="0 0 64 64" aria-hidden="true"><defs><linearGradient id="bmg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#7c9cff"/><stop offset="1" stop-color="#4ee0c0"/></linearGradient></defs><rect width="64" height="64" rx="15" fill="#0d1220"/><rect x="1.5" y="1.5" width="61" height="61" rx="13.5" fill="none" stroke="url(#bmg)" stroke-width="3"/><path d="M18 20h28M32 20v26" stroke="url(#bmg)" stroke-width="7" stroke-linecap="round" fill="none"/></svg>thegan</a>
 <nav aria-label="Main"><a href="/#features">Features</a><a href="/#install">Install</a><a href="/docs.html">Docs</a><a href="/memory.html">Memory</a><a class="gh" href="{REPO}" rel="noopener">GitHub ↗</a></nav></div></header>"""
 
 FOOT = f"""<footer><div class="wrap"><div><b style="color:var(--fg)">thegan</b> — a minimal, Telegram-only AI agent in Rust.<br>Dual-licensed MIT OR Apache-2.0 · © Klaus Lochmann</div>
@@ -92,6 +92,8 @@ def head(title, desc, path, extra="", og_type="website"):
 <meta name="robots" content="index, follow, max-image-preview:large, max-snippet:-1">
 <link rel="canonical" href="{url}">
 <link rel="icon" href="/favicon.svg" type="image/svg+xml">
+<link rel="icon" href="/favicon-32.png" type="image/png" sizes="32x32">
+<link rel="apple-touch-icon" href="/apple-touch-icon.png" sizes="180x180">
 <meta name="theme-color" content="#07090f">
 <meta name="author" content="Klaus Lochmann">
 <meta property="og:type" content="{og_type}"><meta property="og:site_name" content="Thegan">
@@ -320,6 +322,19 @@ w("sitemap.xml",'<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://w
 w("robots.txt",f"User-agent: *\nAllow: /\n\nSitemap: {BASE}/sitemap.xml\n")
 w("llms.txt",f"# Thegan\n\n> A minimal, Telegram-only AI agent in Rust: own agent loop, file-based memory, OpenRouter as the only provider, systemd for background work.\n\n- [Home]({BASE}/)\n- [Documentation]({BASE}/docs.html)\n- [Memory design]({BASE}/memory.html)\n- [Source code]({REPO})\n")
 import shutil; shutil.copy(os.path.join(os.path.dirname(os.path.abspath(__file__)),"..","install.sh"),os.path.join(OUT,"install.sh"))
+
+def icon(size, path):
+    from PIL import Image, ImageDraw, ImageFont
+    S=size; k=S/64.0
+    im=Image.new("RGB",(S,S),(7,9,15)); d=ImageDraw.Draw(im)
+    d.rounded_rectangle((0,0,S-1,S-1),radius=int(15*k),fill=(13,18,32))
+    d.rounded_rectangle((1.5*k,1.5*k,S-1.5*k,S-1.5*k),radius=int(13.5*k),outline=(124,156,255),width=max(1,int(3*k)))
+    w=max(2,int(7*k)); x0,y0,x1,y1=int(18*k),int(20*k),int(46*k),int(46*k); cx=int(32*k)
+    d.line((x0,y0,x1,y0),fill=(124,156,255),width=w)
+    d.line((cx,y0,cx,y1),fill=(78,224,192),width=w)
+    im.save(os.path.join(OUT,path))
+icon(180,"apple-touch-icon.png"); icon(32,"favicon-32.png"); icon(512,"icon-512.png")
+
 w("favicon.svg",'''<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#7c9cff"/><stop offset="1" stop-color="#4ee0c0"/></linearGradient></defs><g id="i"><rect width="64" height="64" rx="15" fill="#0d1220"/><rect x="1.5" y="1.5" width="61" height="61" rx="13.5" fill="none" stroke="url(#g)" stroke-width="3"/><path d="M18 20h28M32 20v26" stroke="url(#g)" stroke-width="7" stroke-linecap="round" fill="none"/></g></svg>''')
 
 # og.png
