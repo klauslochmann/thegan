@@ -292,7 +292,10 @@ impl Provider {
         let mut buf: Vec<u8> = Vec::new();
 
         let stall = stream_stall();
-        loop {
+        // The stream is done at `[DONE]`; we must not wait for the connection
+        // to close, because some upstreams keep it open (or keep sending
+        // keep-alive bytes), which would hang the turn forever.
+        'stream: loop {
             let chunk = match tokio::time::timeout(stall, resp.chunk()).await {
                 Ok(Ok(Some(c))) => c,
                 Ok(Ok(None)) => break,
@@ -308,8 +311,12 @@ impl Provider {
                     continue;
                 };
                 let data = data.trim();
-                if data.is_empty() || data == "[DONE]" {
+                if data.is_empty() {
                     continue;
+                }
+                if data == "[DONE]" {
+                    crate::debug!("stream: saw [DONE], ending");
+                    break 'stream;
                 }
                 let Ok(parsed) = serde_json::from_str::<StreamChunk>(data) else {
                     continue;

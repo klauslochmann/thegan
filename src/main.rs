@@ -36,7 +36,16 @@ async fn run() -> Result<(), String> {
             let prompt = std::env::args()
                 .nth(2)
                 .ok_or("usage: thegan --once \"<prompt>\"")?;
-            let mut reply = agent.run_turn(&prompt).await?;
+            // THEGAN_STREAM=1 exercises the SSE path used by the live service,
+            // for debugging streaming stalls from the command line.
+            let mut reply = if std::env::var("THEGAN_STREAM").as_deref() == Ok("1") {
+                let cancel = std::sync::atomic::AtomicBool::new(false);
+                agent
+                    .run_turn_stream(&prompt, |_d| {}, |l| crate::info!("  · {l}"), &cancel)
+                    .await?
+            } else {
+                agent.run_turn(&prompt).await?
+            };
             if let Some(stats) = agent.last_stats() {
                 if let Some(footer) = telegram::status_footer(stats, &cfg) {
                     reply.push_str("\n\n");

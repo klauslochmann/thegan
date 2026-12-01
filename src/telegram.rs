@@ -140,12 +140,26 @@ struct Running {
 }
 
 fn base(cfg: &Config) -> String {
+    // Override for tests: point the client at a mock Bot API.
+    if let Ok(b) = std::env::var("THEGAN_API_BASE") {
+        return format!("{}/bot{}", b.trim_end_matches('/'), cfg.telegram_token);
+    }
     format!("https://api.telegram.org/bot{}", cfg.telegram_token)
+}
+
+/// Telegram API client. A request timeout is essential: a hung `editMessageText`
+/// or `sendMessage` must never wedge a turn.
+fn api_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(30))
+        .connect_timeout(Duration::from_secs(15))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new())
 }
 
 /// Run the long-poll loop forever.
 pub async fn serve(cfg: &Config, agent: Agent) -> Result<(), String> {
-    let client = reqwest::Client::new();
+    let client = api_client();
     set_commands(&client, cfg).await;
 
     // Exit cleanly on systemd's SIGTERM (or Ctrl-C) so the current history can
@@ -507,9 +521,19 @@ async fn run_turn(
     };
     let stats = a.last_stats().cloned();
     drop(a);
+    // Close the update channel *before* waiting for the editor: it exits only
+    // once every sender is gone. Dropping them at the end of the function (as
+    // the borrows would otherwise do) deadlocks here forever.
+    drop(tx_text);
+    drop(tx_tool);
 
     typing.abort();
-    let _ = editor.await;
+    if tokio::time::timeout(Duration::from_secs(10), editor)
+        .await
+        .is_err()
+    {
+        crate::error!("reply editor did not stop; abandoning it");
+    }
 
     let mut reply = match outcome {
         None => {
@@ -579,7 +603,7 @@ pub async fn send_message(cfg: &Config, text: &str) -> Result<(), String> {
     let chat = cfg
         .allowed_chat
         .ok_or("THEGAN_CHAT is required for --once")?;
-    let client = reqwest::Client::new();
+    let client = api_client();
     for part in chunk(text, MAX_LEN) {
         send_message_id(&client, cfg, chat, &part).await?;
     }

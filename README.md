@@ -28,6 +28,8 @@ be: a small, loyal helper.
   it arrives, throttled to about one edit per second; the final answer is
   written in one last edit. A "typing…" indicator is refreshed for as long as
   the turn runs, and the placeholder shows the running tool call (`⚙ bash …`).
+  The stream ends at the server's `[DONE]` marker — never by waiting for the
+  connection to close, which some upstreams keep open.
 - **Status footer.** Every finished turn ends with a plain-text status block,
   no emoji: provider and model on the first line, then host, a context-fill
   bar (`[####------]`), used/budget tokens, duration, model calls and the
@@ -76,9 +78,10 @@ key, one model string.
 | `THEGAN_RETRIES` | no | `1` (extra attempts after a transient failure) |
 | `THEGAN_TCP_KEEPALIVE` | no | `30` (seconds) |
 | `THEGAN_TURN_TIMEOUT` | no | `300` (seconds; force-stop a stuck turn) |
-| `THEGAN_STATUS` | no | on (`off` hides the status footer) |
-| `THEGAN_PRICE_IN` | no | — (USD per 1M prompt tokens; fallback only) |
+| `THEGAN_STATUS` | no | on (`off` hides the status footer) || `THEGAN_PRICE_IN` | no | — (USD per 1M prompt tokens; fallback only) |
 | `THEGAN_PRICE_OUT` | no | — (USD per 1M completion tokens; fallback only) |
+| `THEGAN_STREAM` | no | — (`1` on `--once` exercises the SSE path) |
+| `THEGAN_API_BASE` | no | — (override the Bot API base, for tests) |
 | `THEGAN_LOG` | no | `info` (`quiet`/`info`/`debug`) |
 | `THEGAN_MEMORY` | no | `core+log` (`off`/`core`/`core+log`) |
 | `THEGAN_MEMORY_DIR` | no | `$XDG_DATA_HOME/thegan` |
