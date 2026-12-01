@@ -92,6 +92,11 @@ pub struct Config {
     pub vision: bool,
     /// Largest attachment to download, in bytes (`THEGAN_MAX_UPLOAD_MB`).
     pub max_upload_bytes: u64,
+    /// Send a short "new process started" notice to the owner on boot
+    /// (`THEGAN_BOOT_NOTICE`, default on). The notice names the version, the
+    /// model, the pid and whether the previous run exited cleanly, so deploys
+    /// and crashes are visible from the chat.
+    pub boot_notice: bool,
     /// Two-tier memory settings (core profile + episodic log).
     pub memory: MemoryConfig,
 }
@@ -147,6 +152,7 @@ impl Config {
                 .unwrap_or_else(|_| data_dir().join("thegan").join("uploads")),
             vision: env_bool("THEGAN_VISION", true),
             max_upload_bytes: env_usize("THEGAN_MAX_UPLOAD_MB", 20) as u64 * 1024 * 1024,
+            boot_notice: env_bool("THEGAN_BOOT_NOTICE", true),
             memory: MemoryConfig::from_env(),
         })
     }

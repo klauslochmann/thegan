@@ -3,7 +3,7 @@
 mod compact;
 mod provider;
 
-pub use provider::{Api, Content, Message, Part, Provider};
+pub use provider::{Api, Content, Message, Part, Provider, Usage};
 
 use serde_json::Value;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -341,8 +341,14 @@ impl Agent {
             self.history.len()
         );
         let head = self.head_len();
-        let dropped = compact::compact(&self.provider, &mut self.history, head).await?;
-        crate::info!("compacted to {} messages", self.history.len());
+        let (dropped, usage) = compact::compact(&self.provider, &mut self.history, head).await?;
+        self.log_usage(0, usage);
+        crate::info!(
+            "compacted to {} messages ({} tok, ${:.6})",
+            self.history.len(),
+            usage.total_tokens,
+            usage.cost
+        );
         // The dropped span is the last chance to salvage durable facts.
         if !dropped.is_empty() {
             if let Err(e) = self.memory.distill(&self.provider, &dropped).await {
@@ -393,12 +399,13 @@ impl Agent {
     }
 
     /// Force a compaction now, outside the token threshold. Backs `/compact`.
-    /// Returns `(before, after)` message counts.
-    pub async fn compact_now(&mut self) -> Result<(usize, usize), String> {
+    /// Returns `(before, after)` message counts and the usage of the
+    /// summarization call, so the Telegram layer can show what it cost.
+    pub async fn compact_now(&mut self) -> Result<(usize, usize, provider::Usage), String> {
         let before = self.history.len();
         let head = self.head_len();
-        compact::compact(&self.provider, &mut self.history, head).await?;
-        Ok((before, self.history.len()))
+        let (_, usage) = compact::compact(&self.provider, &mut self.history, head).await?;
+        Ok((before, self.history.len(), usage))
     }
 
     // --- thin accessors used by the Telegram command surface -------------

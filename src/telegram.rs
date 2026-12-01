@@ -552,7 +552,11 @@ pub async fn serve(cfg: &Config, agent: Agent) -> Result<(), String> {
     // that was in flight (its `offset` was never confirmed) and answers it
     // twice. On a fresh start we skip whatever is already queued instead of
     // replaying old commands.
-    let mut offset: i64 = match read_offset() {
+    let saved = read_offset();
+    // Whether a cursor already existed tells the boot notice a first start
+    // apart from a restart, so `resumed` is read before any offset is created.
+    let resumed = saved.is_some();
+    let mut offset: i64 = match saved {
         Some(o) => o,
         None => {
             let next = last_update_id(&client, cfg).await.map_or(0, |id| id + 1);
@@ -567,6 +571,21 @@ pub async fn serve(cfg: &Config, agent: Agent) -> Result<(), String> {
         cfg.compact_threshold
     );
     crate::info!("telegram updates from offset {offset}");
+
+    // Tell the owner a fresh process took over: deploys, host reboots and
+    // crashes are otherwise invisible from the chat side. Best effort — a
+    // notice that cannot be delivered must never delay the first poll.
+    if cfg.boot_notice {
+        match cfg.allowed_chat {
+            Some(chat) => {
+                let note = boot_notice(cfg, offset, resumed);
+                if let Err(e) = send_message_id(&client, cfg, chat, &note).await {
+                    crate::error!("boot notice failed: {e}");
+                }
+            }
+            None => crate::info!("boot notice skipped: no THEGAN_CHAT configured"),
+        }
+    }
 
     let agent = Arc::new(Mutex::new(agent));
     let mut current: Option<Running> = None;
@@ -943,6 +962,8 @@ async fn shutdown(
     if done.is_err() {
         crate::error!("shutdown: distill skipped (still busy after 20s)");
     }
+    // Last act: leave the marker the next start reads as "exited on purpose".
+    write_shutdown_marker();
     Ok(())
 }
 
@@ -1127,14 +1148,36 @@ async fn run_compact(
 
     let reply = match outcome {
         None => "⏹ Stopped.".to_string(),
-        Some(Ok((before, after))) if after < before => {
-            format!("Compacted: {before} → {after} messages.")
+        Some(Ok((before, after, usage))) if after < before => {
+            format!(
+                "Compacted: {before} → {after} messages.\n{}",
+                compact_footer(&cfg, &usage)
+            )
         }
         Some(Ok(_)) => "Nothing to compact yet (history is already short).".to_string(),
         Some(Err(e)) => format!("compaction failed: {e}"),
     };
     crate::info!("/compact: {reply}");
     let _ = send_message_id(&client, &cfg, chat_id, &reply).await;
+}
+
+/// One-line accounting for a compaction call: provider, model, host, tokens
+/// and the amount the provider charged (sub-cent amounts with more digits).
+fn compact_footer(cfg: &Config, usage: &crate::agent::Usage) -> String {
+    let mut line = format!(
+        "{} {} {} | {} in / {} out",
+        cfg.api.label(),
+        cfg.model,
+        hostname(),
+        fmt_tokens(usage.prompt_tokens),
+        fmt_tokens(usage.completion_tokens)
+    );
+    if usage.cost >= 0.01 {
+        line.push_str(&format!(" | ${:.4}", usage.cost));
+    } else if usage.cost > 0.0 {
+        line.push_str(&format!(" | ${:.6}", usage.cost));
+    }
+    line
 }
 
 /// One-shot reply, used by `--once` jobs. No streaming.
@@ -1210,6 +1253,73 @@ fn read_offset() -> Option<i64> {
         .trim()
         .parse()
         .ok()
+}
+
+/// Path of the "clean shutdown" marker, kept next to the update cursor.
+fn shutdown_marker_file() -> PathBuf {
+    offset_file().with_file_name("shutdown")
+}
+
+/// Record that this process is exiting on purpose. The next start compares the
+/// marker against the wall clock, so a deploy reads as "clean" while a SIGKILL
+/// or a panic (which cannot run any code) reads as "unexpected".
+fn write_shutdown_marker() {
+    let path = shutdown_marker_file();
+    if let Some(dir) = path.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    let _ = std::fs::write(path, epoch_secs().to_string());
+}
+
+/// Consume the marker left by the previous run. `None` means it did not exit
+/// through `shutdown()` — crash, SIGKILL or host power loss.
+fn take_shutdown_marker() -> Option<u64> {
+    let path = shutdown_marker_file();
+    let raw = std::fs::read_to_string(&path).ok()?;
+    let _ = std::fs::remove_file(&path);
+    raw.trim().parse().ok()
+}
+
+fn epoch_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Human "how long ago" for the boot notice, coarse on purpose: nobody needs
+/// seconds once the gap is hours.
+fn fmt_ago(secs: u64) -> String {
+    match secs {
+        0..=90 => format!("{secs} s"),
+        s if s < 5400 => format!("{} Min.", (s + 30) / 60),
+        s => format!("{} h", (s + 1800) / 3600),
+    }
+}
+
+/// The startup message: one line of identity, one line of provenance, so the
+/// chat can tell a routine deploy from a crash at a glance.
+fn boot_notice(cfg: &Config, offset: i64, resumed: bool) -> String {
+    let mut s = format!(
+        "\u{1f504} Thegan neu gestartet\nv{} \u{b7} {} {} \u{b7} {} \u{b7} PID {}\nTelegram-Offset {}",
+        env!("CARGO_PKG_VERSION"),
+        cfg.api.label(),
+        cfg.model,
+        hostname(),
+        std::process::id(),
+        offset
+    );
+    match take_shutdown_marker() {
+        Some(t) => s.push_str(&format!(
+            "\nVorg\u{e4}nger: sauber beendet (vor {})",
+            fmt_ago(epoch_secs().saturating_sub(t))
+        )),
+        None if resumed => s.push_str(
+            "\nVorg\u{e4}nger: unerwartet beendet (kein Shutdown-Marker) \u{2014} Absturz oder Kill.",
+        ),
+        None => s.push_str("\nErster Start \u{2014} noch kein Vorg\u{e4}nger-Marker."),
+    }
+    s
 }
 
 fn write_offset(offset: i64) {
@@ -1549,6 +1659,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn boot_notice_time_ago_is_coarse_but_readable() {
+        assert_eq!(fmt_ago(0), "0 s");
+        assert_eq!(fmt_ago(90), "90 s");
+        assert_eq!(fmt_ago(91), "2 Min.");
+        assert_eq!(fmt_ago(5399), "90 Min.");
+        assert_eq!(fmt_ago(5400), "2 h");
+    }
+
+    #[test]
     fn base64_matches_rfc4648_vectors() {
         assert_eq!(base64_encode(b""), "");
         assert_eq!(base64_encode(b"f"), "Zg==");
@@ -1646,6 +1765,8 @@ mod tests {
             upload_dir,
             vision: true,
             max_upload_bytes: 1024 * 1024,
+            // Off: tests must not try to reach Telegram on startup.
+            boot_notice: false,
             memory: crate::config::MemoryConfig {
                 enabled: false,
                 log_enabled: false,

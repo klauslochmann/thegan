@@ -6,7 +6,7 @@
 //! that is dropped is returned so the caller can mine it for durable memory.
 //! This is the one place where "minimal" costs an extra completion.
 
-use super::provider::{Content, Message, Provider};
+use super::provider::{Content, Message, Provider, Usage};
 
 /// Number of most recent messages that are never compacted away.
 const KEEP_LAST: usize = 6;
@@ -61,16 +61,17 @@ fn split_point(history: &[Message], keep_head: usize) -> Option<usize> {
 
 /// Summarize `history[keep_head..split]` into one message.
 ///
-/// Returns the messages that were replaced by the summary (empty when there
-/// was nothing to compact, or when the model returned no usable summary — in
-/// that case the history is left untouched).
+/// Returns the messages that were replaced by the summary together with the
+/// usage of the summarization call (empty span and zero usage when there was
+/// nothing to compact, or when the model returned no usable summary — in that
+/// case the history is left untouched and no cost is charged to the caller).
 pub async fn compact(
     provider: &Provider,
     history: &mut Vec<Message>,
     keep_head: usize,
-) -> Result<Vec<Message>, String> {
+) -> Result<(Vec<Message>, Usage), String> {
     let Some(split) = split_point(history, keep_head) else {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Usage::default()));
     };
 
     let mut prompt = String::from(
@@ -96,7 +97,7 @@ pub async fn compact(
         Message::system("You compress conversation history."),
         Message::user(&prompt),
     ];
-    let (summary, _) = provider.complete(&request, &[]).await?;
+    let (summary, usage) = provider.complete(&request, &[]).await?;
     let text = summary.text_content();
     if text.trim().is_empty() {
         return Err("model returned an empty summary; history kept as is".into());
@@ -113,7 +114,7 @@ pub async fn compact(
         "[summary of earlier conversation]\n{text}"
     )));
     history.extend(tail);
-    Ok(dropped)
+    Ok((dropped, usage))
 }
 
 #[cfg(test)]
