@@ -71,7 +71,7 @@ key, one model string.
 | `THEGAN_CHAT` | yes (unless `THEGAN_ALLOW_ANY=1`) | — (a malformed value is a startup error) |
 | `THEGAN_ALLOW_ANY` | no | `0` (`1` lets any chat use the bot — dangerous) |
 | `THEGAN_MAX_AGE` | no | `600` (seconds; older Telegram messages are dropped) |
-| `THEGAN_CURATE_AUTO` | no | `0` (`1` lets `--curate` overwrite `core.md` without `/approve`) |
+| `THEGAN_CURATE_AUTO` | no | `1` (`--curate` updates `core.md` fully automatically; `0` stages `core.candidate.md` for `/approve`) |
 | `THEGAN_PROMPT` | no | built-in |
 | `THEGAN_MAX_TURNS` | no | `50` |
 | `THEGAN_COMPACT_AT` | no | `24000` |
@@ -118,7 +118,7 @@ Two files under `$THEGAN_MEMORY_DIR` (default `~/.local/share/thegan/`):
 - `log.jsonl` — one JSON object per line (`id`, `ts`, `text`, `tags`, `src`,
   `pinned`), searchable on demand.
 The agent reaches the log through the `memory` tool (`search`, `add`, `list`,
-`pin`, `forget`, `promote`). The **core is never rewritten without approval** (`--curate` writes `core.candidate.md`; `/approve` applies it):
+`pin`, `forget`, `promote`). The **core is rewritten automatically** by `--curate` (set `THEGAN_CURATE_AUTO=0` to stage `core.candidate.md` for `/approve` instead):
 distillation and `/new` stage suggestions into `core.proposed.md`, which
 `thegan --curate` folds back into `core.md` (ideally from a timer, so the
 always-injected layer stays small and reviewed). `--curate` exits before any
@@ -155,7 +155,7 @@ token usage and tool result sizes. `THEGAN_LOG=quiet` keeps only errors.
 - `/remember <text>` — append a durable fact to the log.
 - `/forget <id|text>` — remove matching log entries.
 - `/promote <id>` — stage a log entry for the curated profile.
-- `/approve` / `/reject` — apply or discard the candidate profile written by `--curate` (`core.candidate.md`).
+- `/approve` / `/reject` — apply or discard the candidate profile written by `--curate` (only used with `THEGAN_CURATE_AUTO=0`).
 
 ## systemd
 

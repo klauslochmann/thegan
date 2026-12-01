@@ -93,9 +93,9 @@ pub struct MemoryConfig {
     pub distill_on_new: bool,
     /// Distill durable facts out of the history on SIGTERM/SIGINT.
     pub distill_on_shutdown: bool,
-    /// Let `--curate` replace `core.md` directly instead of staging a
-    /// candidate for `/approve`. Off by default: the profile is injected into
-    /// every prompt, so it stays review-gated.
+    /// `--curate` replaces `core.md` directly (default). Set to off to stage a
+    /// candidate for `/approve` instead; the profile is injected into
+    /// every prompt, so some may prefer review.
     pub curate_auto: bool,
 }
 
@@ -161,7 +161,7 @@ impl MemoryConfig {
             log_max_lines: env_usize("THEGAN_LOG_MAX", 20_000),
             distill_on_new: env_bool("THEGAN_NEW_DISTILL", true),
             distill_on_shutdown: env_bool("THEGAN_SHUTDOWN_DISTILL", true),
-            curate_auto: env_bool("THEGAN_CURATE_AUTO", false),
+            curate_auto: env_bool("THEGAN_CURATE_AUTO", true),
         }
     }
 }
