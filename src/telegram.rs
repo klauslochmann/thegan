@@ -46,8 +46,16 @@ pub(crate) fn status_footer(stats: &crate::agent::TurnStats, cfg: &Config) -> Op
         stats.calls,
         if stats.calls == 1 { "" } else { "s" }
     );
-    if let Some(cost) = cost_usd(stats) {
-        line.push_str(&format!(" | ${cost:.4}"));
+    if let Some(cost) = turn_cost(stats) {
+        // 4 decimals down to a cent, finer for sub-cent turns so a cheap
+        // request does not read as "$0.0000".
+        if cost >= 0.01 {
+            line.push_str(&format!(" | ${cost:.4}"));
+        } else if cost > 0.0 {
+            line.push_str(&format!(" | ${cost:.6}"));
+        } else {
+            line.push_str(" | $0.0000");
+        }
     }
     Some(format!("openrouter {}\n{}", stats.model, line))
 }
@@ -61,9 +69,13 @@ fn fmt_tokens(n: u64) -> String {
     }
 }
 
-/// USD for this turn, from optional `THEGAN_PRICE_IN` / `THEGAN_PRICE_OUT`
-/// (USD per million tokens). None when neither is set.
-fn cost_usd(stats: &crate::agent::TurnStats) -> Option<f64> {
+/// Turn cost in USD: OpenRouter's own figure when present, otherwise derived
+/// from optional `THEGAN_PRICE_IN` / `THEGAN_PRICE_OUT` (USD per million
+/// tokens). None when neither source yields a number.
+fn turn_cost(stats: &crate::agent::TurnStats) -> Option<f64> {
+    if stats.cost > 0.0 {
+        return Some(stats.cost);
+    }
     let price = |key: &str| -> f64 {
         std::env::var(key)
             .ok()

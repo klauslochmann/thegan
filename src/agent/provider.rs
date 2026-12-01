@@ -118,6 +118,8 @@ pub struct Usage {
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
     pub total_tokens: u64,
+    /// Charged amount in USD, as reported by OpenRouter (0 when unknown).
+    pub cost: f64,
 }
 
 /// Cheap to clone (the HTTP client is internally reference-counted), so the
@@ -178,6 +180,7 @@ impl Provider {
         let mut body = serde_json::json!({
             "model": self.model,
             "messages": messages,
+            "usage": { "include": true },
         });
         if !tools.is_empty() {
             body["tools"] = serde_json::json!(tools);
@@ -255,6 +258,7 @@ impl Provider {
             "messages": messages,
             "stream": true,
             "stream_options": { "include_usage": true },
+            "usage": { "include": true },
         });
         if !tools.is_empty() {
             body["tools"] = serde_json::json!(tools);
@@ -408,6 +412,8 @@ struct RawUsage {
     #[serde(default)]
     completion_tokens: u64,
     total_tokens: u64,
+    #[serde(default)]
+    cost: f64,
 }
 
 impl From<RawUsage> for Usage {
@@ -416,6 +422,7 @@ impl From<RawUsage> for Usage {
             prompt_tokens: u.prompt_tokens,
             completion_tokens: u.completion_tokens,
             total_tokens: u.total_tokens,
+            cost: u.cost,
         }
     }
 }

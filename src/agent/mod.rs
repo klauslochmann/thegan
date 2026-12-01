@@ -27,6 +27,8 @@ pub struct TurnStats {
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
     pub total_tokens: u64,
+    /// Sum of OpenRouter-reported cost for this turn, in USD.
+    pub cost: f64,
     pub elapsed_ms: u64,
 }
 
@@ -143,6 +145,7 @@ impl Agent {
             stats.prompt_tokens += usage.prompt_tokens;
             stats.completion_tokens += usage.completion_tokens;
             stats.total_tokens += usage.total_tokens;
+            stats.cost += usage.cost;
 
             if usage.total_tokens >= self.cfg.compact_threshold {
                 self.maybe_compact(usage.total_tokens).await?;
@@ -193,6 +196,7 @@ impl Agent {
             stats.prompt_tokens += usage.prompt_tokens;
             stats.completion_tokens += usage.completion_tokens;
             stats.total_tokens += usage.total_tokens;
+            stats.cost += usage.cost;
 
             if usage.total_tokens >= self.cfg.compact_threshold {
                 self.maybe_compact(usage.total_tokens).await?;
