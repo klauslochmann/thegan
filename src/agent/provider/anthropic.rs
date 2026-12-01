@@ -242,6 +242,9 @@ impl Backend for Anthropic {
                 let idx = v.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
                 if let Some(cb) = v.get("content_block") {
                     if cb.get("type").and_then(Value::as_str) == Some("tool_use") {
+                        if idx >= super::MAX_TOOL_CALLS {
+                            return Err("anthropic stream: block index out of range".into());
+                        }
                         let a = st.tool_by_block(idx);
                         a.id = cb.get("id").and_then(Value::as_str).unwrap_or("").into();
                         a.kind = "function".into();
@@ -263,6 +266,9 @@ impl Backend for Anthropic {
                         }
                         Some("input_json_delta") => {
                             if let Some(pj) = d.get("partial_json").and_then(Value::as_str) {
+                                if idx >= super::MAX_TOOL_CALLS {
+                                    return Err("anthropic stream: block index out of range".into());
+                                }
                                 st.tool_by_block(idx).arguments.push_str(pj);
                             }
                         }

@@ -106,6 +106,12 @@ const MAX_LEN: usize = 4000;
 /// Markdown chunk size; HTML escaping/tags add overhead below Telegram's 4096.
 const MD_CHUNK: usize = 3300;
 const POLL_TIMEOUT: u32 = 30;
+/// Cap on queued messages while a turn runs; beyond this new messages are
+/// rejected instead of growing the queue without bound.
+const MAX_QUEUE: usize = 64;
+/// Grace period for a /stop-cancelled turn to exit before it is aborted, so a
+/// task that ignores the cancel flags can never hold the agent lock forever.
+const STOP_GRACE: Duration = Duration::from_secs(10);
 /// Minimum gap between two message edits while streaming.
 const EDIT_INTERVAL: Duration = Duration::from_millis(1200);
 /// Telegram clears the "typing…" indicator after ~5 s, so we refresh it.
@@ -412,16 +418,25 @@ async fn download_attachment(
     let unique = v["result"]["file_unique_id"].as_str().unwrap_or("file");
 
     let file_url = format!("{}/file/bot{}/{}", root, cfg.telegram_token, file_path);
-    let bytes = client
+    let mut resp = client
         .get(&file_url)
         .send()
         .await
         .map_err(|e| format!("download: {e}"))?
         .error_for_status()
-        .map_err(|e| format!("download: {e}"))?
-        .bytes()
-        .await
         .map_err(|e| format!("download: {e}"))?;
+    // Hard cap on the actual body: the declared file_size can be 0 (unknown)
+    // or wrong, and an unbounded .bytes() would buffer whatever arrives.
+    let mut bytes: Vec<u8> = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|e| format!("download: {e}"))? {
+        if bytes.len() + chunk.len() > cfg.max_upload_bytes as usize {
+            return Err(format!(
+                "Datei überschreitet das Limit von {} MB",
+                cfg.max_upload_bytes / 1_048_576
+            ));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
 
     std::fs::create_dir_all(&cfg.upload_dir).map_err(|e| format!("mkdir: {e}"))?;
     let name = media
@@ -444,7 +459,7 @@ async fn download_attachment(
         path.display(),
         bytes.len()
     );
-    Ok((bytes.to_vec(), path))
+    Ok((bytes, path))
 }
 
 /// Keep a filename safe: drop any path components and unusual characters.
@@ -526,7 +541,6 @@ fn base64_encode(data: &[u8]) -> String {
 /// Run the long-poll loop forever.
 pub async fn serve(cfg: &Config, agent: Agent) -> Result<(), String> {
     let client = api_client();
-    let api_root = api_root();
     set_commands(&client, cfg).await;
 
     // Exit cleanly on systemd's SIGTERM (or Ctrl-C) so the current history can
@@ -556,9 +570,24 @@ pub async fn serve(cfg: &Config, agent: Agent) -> Result<(), String> {
 
     let agent = Arc::new(Mutex::new(agent));
     let mut current: Option<Running> = None;
-    let mut queue: VecDeque<(i64, Message)> = VecDeque::new();
+    let mut stopping: Option<(Running, Instant)> = None;
+    let mut queue: VecDeque<(i64, TgMessage)> = VecDeque::new();
 
     loop {
+        // Reap a stopped turn that did not exit in time: abort it so it can
+        // never hold the agent lock while every later turn times out.
+        if let Some((r, at)) = &stopping {
+            if r.handle.is_finished() {
+                stopping = None;
+            } else if at.elapsed() > STOP_GRACE {
+                crate::error!(
+                    "stopped turn did not exit within {}s — aborting",
+                    STOP_GRACE.as_secs()
+                );
+                r.handle.abort();
+                stopping = None;
+            }
+        }
         // Reap a finished turn; force-stop one that overstayed its welcome, so
         // a wedged task can never leave the bot "busy" forever.
         if let Some(r) = &current {
@@ -579,23 +608,26 @@ pub async fn serve(cfg: &Config, agent: Agent) -> Result<(), String> {
 
         // Start the next queued message once the agent is free.
         if current.is_none() {
-            if let Some((qchat, qtext)) = queue.pop_front() {
-                current = Some(spawn_turn(cfg, &client, &agent, qchat, qtext));
+            if let Some((qchat, qmsg)) = queue.pop_front() {
+                current = Some(spawn_turn(cfg, &client, &agent, qchat, qmsg));
             }
         }
 
         let url = format!("{}/getUpdates", base(cfg));
         let response = tokio::select! {
-            _ = sigterm.recv() => return shutdown(&client, &agent, &mut current).await,
-            _ = sigint.recv() => return shutdown(&client, &agent, &mut current).await,
-            // Wake as soon as the running turn ends (so a queued message
-            // starts immediately instead of after the next 30 s poll) and
-            // once a second to enforce the turn timeout.
+            _ = sigterm.recv() => return shutdown(&client, &agent, &mut current, &mut stopping).await,
+            _ = sigint.recv() => return shutdown(&client, &agent, &mut current, &mut stopping).await,
+            // Wake as soon as the running (or stopping) turn ends and once a
+            // second to enforce the turn timeout and the stop grace period.
             _ = async {
-                match current.as_mut() {
-                    Some(r) => {
+                let handle = current
+                    .as_mut()
+                    .map(|r| &mut r.handle)
+                    .or_else(|| stopping.as_mut().map(|(r, _)| &mut r.handle));
+                match handle {
+                    Some(h) => {
                         tokio::select! {
-                            _ = &mut r.handle => {}
+                            _ = h => {}
                             _ = tokio::time::sleep(Duration::from_secs(1)) => {}
                         }
                     }
@@ -662,6 +694,14 @@ pub async fn serve(cfg: &Config, agent: Agent) -> Result<(), String> {
                             r.cancel.store(true, Ordering::Relaxed);
                             let _ = r.stop.send(true);
                             crate::info!("/stop: cancelling running turn");
+                            // Keep watching it: if it ignores the flags, the
+                            // loop aborts it after STOP_GRACE instead of
+                            // detaching a task that may hold the agent lock.
+                            stopping = Some((r, Instant::now()));
+                        }
+                        None if stopping.is_some() => {
+                            let _ =
+                                send_message_id(&client, cfg, chat_id, "Already stopping.").await;
                         }
                         None => {
                             let _ =
@@ -769,36 +809,22 @@ pub async fn serve(cfg: &Config, agent: Agent) -> Result<(), String> {
                 }
             }
 
-            // Build the user turn: text and/or a downloaded attachment.
-            let user = match user_message(&client, cfg, &api_root, &message).await {
-                Ok(Some(m)) => m,
-                Ok(None) => continue,
-                Err(e) => {
-                    crate::error!("attachment failed: {e}");
+            // A model turn (or `/compact`) runs concurrently — one at a time;
+            // extra messages are queued rather than rejected. The attachment
+            // download happens inside the turn task, not here: a slow fetch
+            // must not block the poll loop (/stop stays responsive).
+            if current.as_ref().is_some_and(|r| !r.handle.is_finished()) {
+                if queue.len() >= MAX_QUEUE {
                     let _ = send_message_id(
                         &client,
                         cfg,
                         chat_id,
-                        &format!("Anhang konnte nicht geladen werden: {e}"),
+                        &format!("🕓 Queue full ({MAX_QUEUE}). Send /stop to cancel."),
                     )
                     .await;
-                    match text.clone() {
-                        Some(t) => Message::user(&t),
-                        None => continue,
-                    }
+                    continue;
                 }
-            };
-            if text.is_none() {
-                crate::info!(
-                    "← chat {chat_id}: [Anhang] {}",
-                    crate::log::snippet(&user.text_content(), 200)
-                );
-            }
-
-            // A model turn (or `/compact`) runs concurrently — one at a time;
-            // extra messages are queued rather than rejected.
-            if current.as_ref().is_some_and(|r| !r.handle.is_finished()) {
-                queue.push_back((chat_id, user));
+                queue.push_back((chat_id, message));
                 let _ = send_message_id(
                     &client,
                     cfg,
@@ -812,7 +838,7 @@ pub async fn serve(cfg: &Config, agent: Agent) -> Result<(), String> {
             current = Some(if is_compact {
                 spawn_compact(cfg, &client, &agent, chat_id)
             } else {
-                spawn_turn(cfg, &client, &agent, chat_id, user)
+                spawn_turn(cfg, &client, &agent, chat_id, message)
             });
         }
     }
@@ -846,7 +872,7 @@ fn spawn_turn(
     client: &reqwest::Client,
     agent: &Arc<Mutex<Agent>>,
     chat_id: i64,
-    user: Message,
+    m: TgMessage,
 ) -> Running {
     let (stop, stop_rx) = watch::channel(false);
     let cancel = Arc::new(AtomicBool::new(false));
@@ -855,7 +881,7 @@ fn spawn_turn(
         client.clone(),
         agent.clone(),
         chat_id,
-        user,
+        m,
         stop_rx,
         cancel.clone(),
     ));
@@ -896,9 +922,13 @@ async fn shutdown(
     client: &reqwest::Client,
     agent: &Arc<Mutex<Agent>>,
     current: &mut Option<Running>,
+    stopping: &mut Option<(Running, Instant)>,
 ) -> Result<(), String> {
     let _ = client;
     crate::info!("signal: stopping turn and distilling memory");
+    if let Some((r, _)) = stopping.take() {
+        r.handle.abort();
+    }
     if let Some(r) = current.take() {
         r.cancel.store(true, Ordering::Relaxed);
         let _ = r.stop.send(true);
@@ -922,17 +952,45 @@ async fn run_turn(
     client: reqwest::Client,
     agent: Arc<Mutex<Agent>>,
     chat_id: i64,
-    user: Message,
+    m: TgMessage,
     mut stop: watch::Receiver<bool>,
     cancel: Arc<AtomicBool>,
 ) {
+    // Build the user turn here (not in the poll loop): the attachment download
+    // can take tens of seconds and must not block /stop or queueing.
+    let user = match user_message(&client, &cfg, &api_root(), &m).await {
+        Ok(Some(u)) => u,
+        Ok(None) => return,
+        Err(e) => {
+            crate::error!("attachment failed: {e}");
+            let _ = send_message_id(
+                &client,
+                &cfg,
+                chat_id,
+                &format!("Anhang konnte nicht geladen werden: {e}"),
+            )
+            .await;
+            match m.text.clone().filter(|t| !t.is_empty()) {
+                Some(t) => Message::user(&t),
+                None => return,
+            }
+        }
+    };
+    if m.text.as_deref().unwrap_or("").is_empty() {
+        crate::info!(
+            "← chat {chat_id}: [Anhang] {}",
+            crate::log::snippet(&user.text_content(), 200)
+        );
+    }
     // Plain text of the turn, for the status-line summariser.
     let request = user.text_content();
+    // A failed placeholder (e.g. a 429 that outlived the retry) must not drop
+    // the message: the turn runs anyway and the answer is sent fresh.
     let msg_id = match send_message_id(&client, &cfg, chat_id, "…").await {
-        Ok(id) => id,
+        Ok(id) => Some(id),
         Err(e) => {
-            crate::error!("could not open reply message: {e}");
-            return;
+            crate::error!("could not open reply message ({e}); answering without placeholder");
+            None
         }
     };
 
@@ -943,7 +1001,8 @@ async fn run_turn(
         chat_id,
     )));
     let (tx, rx) = mpsc::channel::<String>(64);
-    let mut editor = tokio::spawn(edit_loop(cfg.clone(), client.clone(), chat_id, msg_id, rx));
+    let mut editor = msg_id
+        .map(|id| tokio::spawn(edit_loop(cfg.clone(), client.clone(), chat_id, id, rx)));
 
     // Two kinds of updates share the placeholder message: the answer as it
     // streams, and a short "⚙ tool …" line while a tool runs.
@@ -1005,12 +1064,11 @@ async fn run_turn(
     drop(tx_tool);
     drop(_summarizer); // holds a sender; abort before waiting for the editor
 
-    if tokio::time::timeout(Duration::from_secs(10), &mut editor)
-        .await
-        .is_err()
-    {
-        crate::error!("reply editor did not stop; aborting it");
-        editor.abort();
+    if let Some(ed) = editor.as_mut() {
+        if tokio::time::timeout(Duration::from_secs(10), &mut *ed).await.is_err() {
+            crate::error!("reply editor did not stop; aborting it");
+            ed.abort();
+        }
     }
 
     let mut reply = match outcome {
@@ -1159,7 +1217,11 @@ fn write_offset(offset: i64) {
     if let Some(dir) = path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    if let Err(e) = std::fs::write(&path, offset.to_string()) {
+    // Atomic like the memory store: a crash mid-write must not leave a torn
+    // offset file behind.
+    let tmp = path.with_extension("tmp");
+    let res = std::fs::write(&tmp, offset.to_string()).and_then(|_| std::fs::rename(&tmp, &path));
+    if let Err(e) = res {
         crate::error!("could not persist offset: {e}");
     }
 }
@@ -1311,12 +1373,13 @@ async fn edit_loop(
 }
 
 /// Replace the streamed placeholder with the final text, spilling any
-/// overflow into follow-up messages.
+/// overflow into follow-up messages. `msg_id` is None when the placeholder
+/// could not be sent; the answer then goes out as a fresh message.
 async fn finalize(
     client: &reqwest::Client,
     cfg: &Config,
     chat_id: i64,
-    msg_id: i64,
+    msg_id: Option<i64>,
     reply: &str,
 ) -> Result<(), String> {
     let text = if reply.trim().is_empty() {
@@ -1325,18 +1388,71 @@ async fn finalize(
         reply.to_string()
     };
     let parts = crate::tgmd::chunk_md(&text, MD_CHUNK);
-    // Formatted edit; on a parse error fall back to plain text. Other failures
-    // (e.g. "message is not modified") are harmless.
-    let html = crate::tgmd::to_html(&parts[0]);
-    if let Err(e) = edit_html(client, cfg, chat_id, msg_id, &html).await {
-        if e.contains("parse entities") || e.contains("too long") {
-            let _ = edit_text(client, cfg, chat_id, msg_id, &chunk(&parts[0], MAX_LEN)[0]).await;
+    // Formatted edit; on a parse error fall back to plain text. If the edit
+    // fails for any other reason, send the answer as a fresh message — a
+    // transient API failure must never lose it. "not modified" is harmless.
+    let mut delivered = false;
+    if let Some(id) = msg_id {
+        let html = crate::tgmd::to_html(&parts[0]);
+        match edit_html(client, cfg, chat_id, id, &html).await {
+            Ok(()) => delivered = true,
+            Err(e) if e.contains("parse entities") || e.contains("too long") => {
+                delivered =
+                    edit_text(client, cfg, chat_id, id, &chunk(&parts[0], MAX_LEN)[0])
+                        .await
+                        .is_ok();
+            }
+            Err(e) if e.contains("not modified") => delivered = true,
+            Err(e) => crate::error!("final edit failed: {e}"),
         }
+    }
+    if !delivered {
+        send_rich(client, cfg, chat_id, &parts[0]).await?;
     }
     for part in &parts[1..] {
         send_rich(client, cfg, chat_id, part).await?;
     }
     Ok(())
+}
+
+/// POST a Bot API call, retrying once on 429 (honoring `retry_after`) or a
+/// transient network/5xx failure. Without this, a rate-limited placeholder
+/// send silently dropped the user message (the offset is already committed).
+async fn tg_post(
+    client: &reqwest::Client,
+    url: &str,
+    body: &serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        match client.post(url).json(body).send().await {
+            Ok(r) => {
+                let status = r.status();
+                let v: serde_json::Value = r.json().await.map_err(|e| e.to_string())?;
+                if status.is_success() {
+                    return Ok(v);
+                }
+                if attempt < 2 && (status.as_u16() == 429 || status.is_server_error()) {
+                    let wait = v["parameters"]["retry_after"].as_u64().unwrap_or(3).min(30);
+                    crate::info!("telegram {status}; retrying in {wait}s");
+                    tokio::time::sleep(Duration::from_secs(wait)).await;
+                    continue;
+                }
+                return Err(format!(
+                    "{status}: {}",
+                    v["description"].as_str().unwrap_or("unknown error")
+                ));
+            }
+            Err(e) => {
+                if attempt < 2 {
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                    continue;
+                }
+                return Err(e.to_string());
+            }
+        }
+    }
 }
 
 async fn send_message_id(
@@ -1346,13 +1462,7 @@ async fn send_message_id(
     text: &str,
 ) -> Result<i64, String> {
     let url = format!("{}/sendMessage", base(cfg));
-    let resp = client
-        .post(&url)
-        .json(&json!({ "chat_id": chat_id, "text": text }))
-        .send()
-        .await
-        .map_err(|e| e.to_string())?;
-    let value: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
+    let value = tg_post(client, &url, &json!({ "chat_id": chat_id, "text": text })).await?;
     value["result"]["message_id"]
         .as_i64()
         .ok_or_else(|| format!("unexpected reply: {value}"))
@@ -1366,21 +1476,28 @@ async fn send_rich(
     md: &str,
 ) -> Result<i64, String> {
     let url = format!("{}/sendMessage", base(cfg));
-    let resp = client
-        .post(&url)
-        .json(
-            &json!({ "chat_id": chat_id, "text": crate::tgmd::to_html(md), "parse_mode": "HTML" }),
-        )
-        .send()
-        .await
-        .map_err(|e| e.to_string())?;
-    let value: serde_json::Value = resp.json().await.map_err(|e| e.to_string())?;
-    match value["result"]["message_id"].as_i64() {
-        Some(id) => Ok(id),
-        None => {
-            crate::info!("HTML send rejected, falling back to plain: {value}");
-            send_message_id(client, cfg, chat_id, &chunk(md, MAX_LEN)[0]).await
+    let body =
+        json!({ "chat_id": chat_id, "text": crate::tgmd::to_html(md), "parse_mode": "HTML" });
+    match tg_post(client, &url, &body).await {
+        Ok(value) => value["result"]["message_id"]
+            .as_i64()
+            .ok_or_else(|| format!("unexpected reply: {value}")),
+        Err(e)
+            if e.contains("parse entities")
+                || e.contains("too long")
+                || e.contains("can't parse") =>
+        {
+            crate::info!("HTML send rejected, falling back to plain: {e}");
+            // Send every chunk — keeping only the first 4000 chars would
+            // silently drop the rest of an over-long part.
+            let mut first = None;
+            for part in chunk(md, MAX_LEN) {
+                let id = send_message_id(client, cfg, chat_id, &part).await?;
+                first.get_or_insert(id);
+            }
+            first.ok_or_else(|| "empty message".to_string())
         }
+        Err(e) => Err(e),
     }
 }
 
@@ -1392,19 +1509,8 @@ async fn edit_html(
     html: &str,
 ) -> Result<(), String> {
     let url = format!("{}/editMessageText", base(cfg));
-    let resp = client
-        .post(&url)
-        .json(&json!({ "chat_id": chat_id, "message_id": msg_id, "text": html, "parse_mode": "HTML" }))
-        .send()
-        .await
-        .map_err(|e| e.to_string())?;
-    if resp.status().is_success() {
-        Ok(())
-    } else {
-        let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
-        Err(format!("edit {status}: {body}"))
-    }
+    let body = json!({ "chat_id": chat_id, "message_id": msg_id, "text": html, "parse_mode": "HTML" });
+    tg_post(client, &url, &body).await.map(|_| ())
 }
 
 async fn edit_text(
@@ -1415,19 +1521,8 @@ async fn edit_text(
     text: &str,
 ) -> Result<(), String> {
     let url = format!("{}/editMessageText", base(cfg));
-    let resp = client
-        .post(&url)
-        .json(&json!({ "chat_id": chat_id, "message_id": msg_id, "text": text }))
-        .send()
-        .await
-        .map_err(|e| e.to_string())?;
-    if resp.status().is_success() {
-        Ok(())
-    } else {
-        let status = resp.status();
-        let body = resp.text().await.unwrap_or_default();
-        Err(format!("edit {status}: {body}"))
-    }
+    let body = json!({ "chat_id": chat_id, "message_id": msg_id, "text": text });
+    tg_post(client, &url, &body).await.map(|_| ())
 }
 
 /// Split text into chunks of at most `n` characters (Telegram caps at 4096).

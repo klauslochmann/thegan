@@ -29,6 +29,13 @@ const DEFAULT_HTTP_TIMEOUT: u64 = 120;
 /// up. A stalled stream must never wedge the whole bot. Override with
 /// `THEGAN_STREAM_STALL` (seconds).
 const DEFAULT_STREAM_STALL: u64 = 60;
+/// Hard cap on one incomplete SSE line buffered while waiting for its newline.
+/// An upstream that streams endless bytes without `\n` must not grow the buffer
+/// without bound (the stall timer never fires while bytes keep arriving).
+const MAX_SSE_LINE: usize = 1024 * 1024;
+/// Hard cap on tool calls accumulated from one stream. A malformed upstream
+/// index must not be able to grow the accumulator vector to arbitrary size.
+pub(crate) const MAX_TOOL_CALLS: usize = 64;
 
 fn http_timeout() -> Duration {
     Duration::from_secs(env_u64("THEGAN_HTTP_TIMEOUT", DEFAULT_HTTP_TIMEOUT))
@@ -598,7 +605,10 @@ impl Provider {
 
         if !resp.status().is_success() {
             let status = resp.status();
-            let text = resp.text().await.unwrap_or_default();
+            let text = match tokio::time::timeout(Duration::from_secs(10), resp.text()).await {
+                Ok(Ok(t)) => t,
+                _ => String::new(),
+            };
             return Err(format!("{} {status}: {text}", self.backend.label()));
         }
 
@@ -645,6 +655,14 @@ impl Provider {
                 if st.done {
                     break 'stream;
                 }
+            }
+            // Whatever remains is an incomplete line; a legitimate SSE line is
+            // far below this. Reject instead of buffering forever.
+            if buf.len() > MAX_SSE_LINE {
+                return Err(format!(
+                    "stream line exceeded {} bytes without a newline (malformed SSE)",
+                    MAX_SSE_LINE
+                ));
             }
         }
 
@@ -854,5 +872,26 @@ mod tests {
         assert_eq!(call.function.name, "bash");
         assert_eq!(call.function.arguments, "{\"command\":\"ls\"}");
         assert_eq!(usage.total_tokens, 10);
+    }
+
+    #[test]
+    fn rejects_absurd_tool_index() {
+        let b = OpenAi::openrouter("k", "m");
+        let mut st = StreamState::default();
+        let mut sink = |_: &str| {};
+        let data = json!({"choices":[{"delta":{"tool_calls":[{"index":999999999,"id":"x"}]}}]});
+        assert!(b.stream_event(&data.to_string(), &mut st, &mut sink).is_err());
+        assert!(st.tool_calls.is_empty(), "must not allocate the accumulator");
+    }
+
+    #[test]
+    fn rejects_absurd_anthropic_block_index() {
+        let b = Anthropic::new("k", "claude-x");
+        let mut st = StreamState::default();
+        let mut sink = |_: &str| {};
+        let data = json!({"type":"content_block_start","index":999999999,
+            "content_block":{"type":"tool_use","id":"t","name":"bash"}});
+        assert!(b.stream_event(&data.to_string(), &mut st, &mut sink).is_err());
+        assert!(st.tool_calls.is_empty());
     }
 }

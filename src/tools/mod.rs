@@ -17,6 +17,30 @@ use serde_json::{json, Value};
 const MAX_OUTPUT_LINES: usize = 2000;
 const MAX_OUTPUT_BYTES: usize = 50 * 1024;
 
+/// Hard cap on a file the read/edit tools load whole into memory. grep has
+/// its own 2 MB cap; without one here, reading a huge log/PDF/DB allocates it
+/// all before the output cap applies — an OOM kill on a small host.
+pub(crate) const MAX_FILE_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Guard for tools that read a whole file: regular files only (a FIFO would
+/// block the open forever inside `block_in_place`, losing a runtime worker),
+/// and bounded size. Symlinks are followed by `metadata`, so a link to a
+/// regular file is fine while a link to a FIFO/device is rejected.
+pub(crate) fn check_regular_file(path: &str) -> Result<(), String> {
+    let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
+    if !meta.is_file() {
+        return Err("not a regular file (use bash for special files)".into());
+    }
+    if meta.len() > MAX_FILE_BYTES {
+        return Err(format!(
+            "file is {} bytes (limit {}); use bash head/tail/grep instead",
+            meta.len(),
+            MAX_FILE_BYTES
+        ));
+    }
+    Ok(())
+}
+
 pub struct ToolRegistry;
 
 impl ToolRegistry {
@@ -203,6 +227,17 @@ fn floor_boundary(s: &str, mut i: usize) -> usize {
     i
 }
 
+/// Small helper for reading a string argument out of a tool-call object.
+pub(crate) fn arg<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
+    value.get(key).and_then(Value::as_str)
+}
+
+impl Default for ToolRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{cap, MAX_OUTPUT_BYTES};
@@ -229,19 +264,38 @@ mod tests {
         assert!(out.contains("output truncated"));
     }
 
+
     #[test]
     fn passes_small_through() {
         assert_eq!(cap("hello\nworld", true), "hello\nworld");
     }
-}
 
-impl Default for ToolRegistry {
-    fn default() -> Self {
-        Self::new()
+    #[test]
+    fn file_guard_rejects_oversize_and_non_regular() {
+        let d = std::env::temp_dir().join(format!("thegan-guard-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        // Directory: not a regular file.
+        assert!(super::check_regular_file(d.to_str().unwrap()).is_err());
+        // Oversize regular file.
+        let big = d.join("big.bin");
+        std::fs::write(&big, vec![0u8; (super::MAX_FILE_BYTES + 1) as usize]).unwrap();
+        let err = super::check_regular_file(big.to_str().unwrap()).unwrap_err();
+        assert!(err.contains("limit"), "{err}");
+        // Small regular file passes.
+        let small = d.join("small.txt");
+        std::fs::write(&small, "hi").unwrap();
+        assert!(super::check_regular_file(small.to_str().unwrap()).is_ok());
+        // FIFO: must be rejected without opening it (would block forever).
+        let fifo = d.join("pipe");
+        let ok = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if ok {
+            assert!(super::check_regular_file(fifo.to_str().unwrap()).is_err());
+        }
+        let _ = std::fs::remove_dir_all(&d);
     }
-}
-
-/// Small helper for reading a string argument out of a tool-call object.
-pub(crate) fn arg<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
-    value.get(key).and_then(Value::as_str)
 }

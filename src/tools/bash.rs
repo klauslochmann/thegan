@@ -145,7 +145,9 @@ fn kill_group(pgid: u32) {
         .status();
 }
 
-/// Read to EOF, keeping only the last `MAX_RAW_BYTES` bytes.
+/// Read to EOF, keeping only the last `MAX_RAW_BYTES` bytes. Trimming is
+/// amortized: only drop once a full extra MB accumulated, so a gushing command
+/// does not memmove the whole buffer on every 16 KB chunk.
 fn drain(reader: &mut impl Read) -> Vec<u8> {
     let mut buf: Vec<u8> = Vec::new();
     let mut chunk = [0u8; 16 * 1024];
@@ -154,13 +156,17 @@ fn drain(reader: &mut impl Read) -> Vec<u8> {
             Ok(0) => break,
             Ok(n) => {
                 buf.extend_from_slice(&chunk[..n]);
-                if buf.len() > MAX_RAW_BYTES {
+                if buf.len() > MAX_RAW_BYTES + 1024 * 1024 {
                     let drop = buf.len() - MAX_RAW_BYTES;
                     buf.drain(..drop);
                 }
             }
             Err(_) => break,
         }
+    }
+    if buf.len() > MAX_RAW_BYTES {
+        let drop = buf.len() - MAX_RAW_BYTES;
+        buf.drain(..drop);
     }
     buf
 }

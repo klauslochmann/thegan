@@ -263,6 +263,9 @@ impl Backend for Google {
                 }
                 if let Some(fc) = p.get("functionCall") {
                     let idx = st.tool_calls.len();
+                    if idx >= super::MAX_TOOL_CALLS {
+                        return Err("google stream: too many tool calls".into());
+                    }
                     let a = st.tool(idx);
                     a.id = format!("call_{idx}");
                     a.kind = "function".into();

@@ -20,6 +20,16 @@ fn slice(c: &[char], a: usize, b: usize) -> String {
 
 /// Inline spans: `code`, **bold**, __bold__, ~~strike~~, *italic*, _italic_, [t](url).
 fn inline(s: &str) -> String {
+    inline_depth(s, 0)
+}
+
+/// Recursion is bounded: adversarial nested markup (e.g. web content the model
+/// quotes) must not overflow the worker stack — past the cap the rest is escaped
+/// as plain text.
+fn inline_depth(s: &str, depth: usize) -> String {
+    if depth >= 16 {
+        return esc(s);
+    }
     let c: Vec<char> = s.chars().collect();
     let mut out = String::new();
     let mut i = 0;
@@ -38,7 +48,7 @@ fn inline(s: &str) -> String {
             let pat = [ch, ch];
             if let Some(j) = find(&c, i + 2, &pat) {
                 if j > i + 2 {
-                    out.push_str(&format!("<b>{}</b>", inline(&slice(&c, i + 2, j))));
+                    out.push_str(&format!("<b>{}</b>", inline_depth(&slice(&c, i + 2, j), depth + 1)));
                     i = j + 2;
                     continue;
                 }
@@ -46,7 +56,7 @@ fn inline(s: &str) -> String {
         } else if ch == '~' && next == Some('~') {
             if let Some(j) = find(&c, i + 2, &['~', '~']) {
                 if j > i + 2 {
-                    out.push_str(&format!("<s>{}</s>", inline(&slice(&c, i + 2, j))));
+                    out.push_str(&format!("<s>{}</s>", inline_depth(&slice(&c, i + 2, j), depth + 1)));
                     i = j + 2;
                     continue;
                 }
@@ -54,7 +64,7 @@ fn inline(s: &str) -> String {
         } else if ch == '*' && next.is_some_and(|n| !n.is_whitespace()) {
             if let Some(j) = find(&c, i + 1, &['*']) {
                 if j > i + 1 && !c[j - 1].is_whitespace() {
-                    out.push_str(&format!("<i>{}</i>", inline(&slice(&c, i + 1, j))));
+                    out.push_str(&format!("<i>{}</i>", inline_depth(&slice(&c, i + 1, j), depth + 1)));
                     i = j + 1;
                     continue;
                 }
@@ -66,7 +76,7 @@ fn inline(s: &str) -> String {
             if let Some(j) = find(&c, i + 1, &['_']) {
                 let after_ok = c.get(j + 1).is_none_or(|a| !a.is_alphanumeric());
                 if j > i + 1 && !c[j - 1].is_whitespace() && after_ok {
-                    out.push_str(&format!("<i>{}</i>", inline(&slice(&c, i + 1, j))));
+                    out.push_str(&format!("<i>{}</i>", inline_depth(&slice(&c, i + 1, j), depth + 1)));
                     i = j + 1;
                     continue;
                 }
@@ -83,7 +93,7 @@ fn inline(s: &str) -> String {
                         out.push_str(&format!(
                             "<a href=\"{}\">{}</a>",
                             url,
-                            inline(&slice(&c, i + 1, m))
+                            inline_depth(&slice(&c, i + 1, m), depth + 1)
                         ));
                         i = e + 1;
                         continue;
@@ -265,5 +275,21 @@ mod tests {
             assert!(p.chars().count() <= 120, "{}", p.len());
             assert_eq!(p.matches("```").count() % 2, 0, "{p}");
         }
+    }
+
+    #[test]
+    fn deep_nesting_does_not_overflow() {
+        // Alternating bold/italic markers nest one level per pair; far past
+        // the depth cap this must return escaped text, not crash the stack.
+        let mut s = String::new();
+        for _ in 0..500 {
+            s.push_str("*_");
+        }
+        s.push('x');
+        for _ in 0..500 {
+            s.push_str("_*");
+        }
+        let out = to_html(&s);
+        assert!(out.contains('x'));
     }
 }

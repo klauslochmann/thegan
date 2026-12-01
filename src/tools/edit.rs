@@ -9,6 +9,9 @@ pub fn run(args: &serde_json::Value) -> String {
     if old.is_empty() {
         return "error: 'old' must not be empty".into();
     }
+    if let Err(e) = super::check_regular_file(path) {
+        return format!("error: {e}");
+    }
     let content = match std::fs::read_to_string(path) {
         Ok(c) => c,
         Err(e) => return format!("error: {e}"),

@@ -6,10 +6,41 @@
 //! that is dropped is returned so the caller can mine it for durable memory.
 //! This is the one place where "minimal" costs an extra completion.
 
-use super::provider::{Message, Provider};
+use super::provider::{Content, Message, Provider};
 
 /// Number of most recent messages that are never compacted away.
 const KEEP_LAST: usize = 6;
+
+/// Tool outputs in the kept tail are re-capped to this many bytes during
+/// compaction. The full output already served its purpose, and a handful of
+/// 50 KB results would otherwise exceed the whole compaction budget by
+/// themselves — forcing another compaction on every model call (thrashing).
+const TAIL_TOOL_CAP: usize = 4 * 1024;
+
+/// Shorten oversized tool outputs in the kept tail, keeping the end (errors
+/// and final results sit at the bottom, mirroring the bash output cap).
+fn recap_tail(tail: &mut [Message]) {
+    for m in tail.iter_mut() {
+        if m.role != "tool" {
+            continue;
+        }
+        let Some(Content::Text(t)) = &m.content else {
+            continue;
+        };
+        if t.len() <= TAIL_TOOL_CAP {
+            continue;
+        }
+        let dropped = t.len() - TAIL_TOOL_CAP;
+        let mut start = t.len() - TAIL_TOOL_CAP;
+        while start < t.len() && !t.is_char_boundary(start) {
+            start += 1;
+        }
+        m.content = Some(Content::Text(format!(
+            "[output shortened during compaction; {dropped} bytes dropped]\n…\n{}",
+            &t[start..]
+        )));
+    }
+}
 
 /// Pick the index where the kept tail starts: at most `KEEP_LAST` messages
 /// from the end, moved *earlier* until it begins on a user message. That way
@@ -73,7 +104,8 @@ pub async fn compact(
 
     let head: Vec<Message> = history[..keep_head].to_vec();
     let dropped: Vec<Message> = history[keep_head..split].to_vec();
-    let tail: Vec<Message> = history[split..].to_vec();
+    let mut tail: Vec<Message> = history[split..].to_vec();
+    recap_tail(&mut tail);
 
     history.clear();
     history.extend(head);
@@ -140,5 +172,31 @@ mod tests {
     fn short_history_is_left_alone() {
         let h = vec![m("system"), m("user"), m("assistant")];
         assert!(split_point(&h, 1).is_none());
+    }
+
+    #[test]
+    fn recap_tail_shortens_only_large_tool_outputs() {
+        let big = "x".repeat(50 * 1024);
+        let mut tail = vec![
+            Message::tool("c1", &big),
+            Message::tool("c2", "small result"),
+            Message::user("keep me intact"),
+        ];
+        recap_tail(&mut tail);
+        let t0 = tail[0].text_content();
+        assert!(t0.len() <= TAIL_TOOL_CAP + 128, "{} bytes", t0.len());
+        assert!(t0.contains("shortened during compaction"));
+        assert!(t0.ends_with("xxxx"), "keeps the end");
+        assert_eq!(tail[1].text_content(), "small result");
+        assert_eq!(tail[2].text_content(), "keep me intact");
+    }
+
+    #[test]
+    fn recap_tail_cuts_on_char_boundary() {
+        // Multi-byte chars straddling the cut must not panic.
+        let big = "ä".repeat(10 * 1024);
+        let mut tail = vec![Message::tool("c1", &big)];
+        recap_tail(&mut tail);
+        assert!(tail[0].text_content().contains('ä'));
     }
 }

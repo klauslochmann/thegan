@@ -32,6 +32,8 @@ impl OpenAi {
         }
     }
 
+    // Pairs with `openrouter()`; the shared type name is deliberate.
+    #[allow(clippy::self_named_constructors)]
     pub fn openai(key: &str, model: &str) -> Self {
         Self {
             label: "openai",
@@ -125,6 +127,12 @@ impl Backend for OpenAi {
             }
             if let Some(tcs) = choice.delta.tool_calls {
                 for tc in tcs {
+                    if tc.index as usize >= super::MAX_TOOL_CALLS {
+                        return Err(format!(
+                            "{} stream: tool index {} out of range",
+                            self.label, tc.index
+                        ));
+                    }
                     let a: &mut ToolAccum = st.tool(tc.index as usize);
                     if let Some(id) = tc.id {
                         a.id = id;

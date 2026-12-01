@@ -54,6 +54,10 @@ fn timeout_secs() -> u64 {
 }
 
 fn client(ua: &str) -> reqwest::Client {
+    // A fresh client per call is deliberate: each web call runs on its own
+    // short-lived runtime (see block_on), and a cached client would keep
+    // pooled connections and timers registered with the *first* call's
+    // runtime — reusing it from a later runtime hangs forever.
     reqwest::Client::builder()
         .user_agent(ua)
         .timeout(Duration::from_secs(timeout_secs()))
@@ -956,9 +960,16 @@ mod tests {
         assert!(out.contains("Example Domain"), "{out}");
     }
 
+    /// The mock/live search tests mutate process-wide env (backend order, keys,
+    /// URLs); serialize them so parallel test threads cannot race each other's
+    /// configuration — a raced mock server never gets its connection and the
+    /// test hangs on `join`.
+    static SEARCH_ENV: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     #[ignore]
     fn live_search_wikipedia() {
+        let _guard = SEARCH_ENV.lock().unwrap_or_else(|e| e.into_inner());
         let out = search(&json!({"query": "openwrt", "count": 3}));
         assert!(out.contains("wikipedia.org"), "{out}");
     }
@@ -969,6 +980,7 @@ mod tests {
     #[test]
     #[ignore]
     fn mock_tavily_roundtrip() {
+        let _guard = SEARCH_ENV.lock().unwrap_or_else(|e| e.into_inner());
         use std::io::{Read, Write};
         use std::net::TcpListener;
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -1016,6 +1028,7 @@ mod tests {
     #[test]
     #[ignore]
     fn mock_google_roundtrip() {
+        let _guard = SEARCH_ENV.lock().unwrap_or_else(|e| e.into_inner());
         use std::io::{Read, Write};
         use std::net::TcpListener;
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();

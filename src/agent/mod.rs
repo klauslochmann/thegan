@@ -149,6 +149,11 @@ impl Agent {
             ..Default::default()
         };
 
+        // Hysteresis: one compaction per user turn, a second only if the
+        // context grows another half-budget past the threshold. Without this,
+        // a kept tail that alone exceeds the budget forces a summary call on
+        // every model call (thrashing) until the turn watchdog kills the turn.
+        let mut compacted = false;
         for turn in 1..=self.cfg.max_turns {
             let (msg, usage) = self.provider.complete(&self.history, &specs).await?;
             self.log_usage(turn, usage);
@@ -166,8 +171,10 @@ impl Agent {
             // Compact *after* the assistant message and its tool results are
             // in the history, so the split never lands inside a tool exchange,
             // and a failed compaction can never discard a received answer.
-            if usage.total_tokens >= self.cfg.compact_threshold {
-                self.try_compact(usage.total_tokens).await;
+            // Trigger on prompt tokens (the real context size), not the sum.
+            if self.should_compact(usage.prompt_tokens, compacted) {
+                compacted = true;
+                self.try_compact(usage.prompt_tokens).await;
             }
             if let Some(result) = finished {
                 return Ok(result);
@@ -214,6 +221,8 @@ impl Agent {
         };
         // A text-only model rejects inline images; allow a single fallback.
         let mut allow_vision_retry = true;
+        // See run_turn: one compaction per user turn, margin for a second.
+        let mut compacted = false;
 
         for turn in 1..=self.cfg.max_turns {
             if cancel.load(Ordering::Relaxed) {
@@ -254,8 +263,11 @@ impl Agent {
             stats.elapsed_ms = started.elapsed().as_millis() as u64;
             self.last = Some(stats.clone());
             let finished = self.absorb(msg, &mut on_tool, cancel);
-            if usage.total_tokens >= self.cfg.compact_threshold && !cancel.load(Ordering::Relaxed) {
-                self.try_compact(usage.total_tokens).await;
+            if self.should_compact(usage.prompt_tokens, compacted)
+                && !cancel.load(Ordering::Relaxed)
+            {
+                compacted = true;
+                self.try_compact(usage.prompt_tokens).await;
             }
             if let Some(result) = finished {
                 return Ok(result);
@@ -308,6 +320,14 @@ impl Agent {
         );
     }
 
+    /// Compaction trigger with hysteresis: at the threshold, but after a
+    /// compaction already ran this turn only again half a budget later.
+    fn should_compact(&self, prompt_tokens: u64, compacted: bool) -> bool {
+        let threshold = self.cfg.compact_threshold;
+        prompt_tokens >= threshold
+            && (!compacted || prompt_tokens >= threshold + threshold / 2)
+    }
+
     /// Best-effort compaction: a failure is logged and the turn goes on.
     async fn try_compact(&mut self, tokens: u64) {
         if let Err(e) = self.maybe_compact(tokens).await {
@@ -322,6 +342,7 @@ impl Agent {
         );
         let head = self.head_len();
         let dropped = compact::compact(&self.provider, &mut self.history, head).await?;
+        crate::info!("compacted to {} messages", self.history.len());
         // The dropped span is the last chance to salvage durable facts.
         if !dropped.is_empty() {
             if let Err(e) = self.memory.distill(&self.provider, &dropped).await {

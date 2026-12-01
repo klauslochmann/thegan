@@ -6,6 +6,9 @@ pub fn run(args: &serde_json::Value) -> String {
     let Some(path) = arg(args, "path") else {
         return "error: missing 'path'".into();
     };
+    if let Err(e) = super::check_regular_file(path) {
+        return format!("error: {e}");
+    }
     let content = match std::fs::read(path) {
         Ok(b) => String::from_utf8_lossy(&b).into_owned(),
         Err(e) => return format!("error: {e}"),
