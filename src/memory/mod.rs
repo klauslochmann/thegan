@@ -183,6 +183,8 @@ impl Memory {
              {{\"facts\":[{{\"text\":\"...\",\"tags\":[\"...\"]}}],\"core\":[\"...\"]}}\n\
              facts: new, durable, non-obvious items about the user, their machines, projects or preferences.\n\
              core: only very stable, high-value entries that belong in an always-visible profile.\n\
+             Write every fact and every core entry in English, regardless of the language\n\
+             of the excerpt.\n\
              Use empty arrays when there is nothing. Never repeat anything already in the known profile.\n\n\
              Known profile:\n{}\n\nExcerpt:\n{}",
             self.core.trim(),

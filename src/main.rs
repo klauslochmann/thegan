@@ -36,7 +36,13 @@ async fn run() -> Result<(), String> {
             let prompt = std::env::args()
                 .nth(2)
                 .ok_or("usage: thegan --once \"<prompt>\"")?;
-            let reply = agent.run_turn(&prompt).await?;
+            let mut reply = agent.run_turn(&prompt).await?;
+            if let Some(stats) = agent.last_stats() {
+                if let Some(footer) = telegram::status_footer(stats, &cfg) {
+                    reply.push_str("\n\n");
+                    reply.push_str(&footer);
+                }
+            }
             crate::info!("↩ {reply}");
             telegram::send_message(&cfg, &reply).await?;
         }

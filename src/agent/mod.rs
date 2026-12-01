@@ -7,10 +7,28 @@ pub use provider::{Message, Provider};
 
 use serde_json::Value;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Instant;
 
 use crate::config::Config;
 use crate::memory::Memory;
 use crate::tools::ToolRegistry;
+
+/// Numbers from the last completed turn, for the chat status footer.
+#[derive(Debug, Clone, Default)]
+pub struct TurnStats {
+    pub model: String,
+    /// Model calls in this turn (tool round-trips included).
+    pub calls: u32,
+    /// Tool calls executed in this turn.
+    pub tools: u32,
+    /// Prompt tokens of the final call — the real context size.
+    pub context_tokens: u64,
+    /// Sum over all calls in the turn.
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub total_tokens: u64,
+    pub elapsed_ms: u64,
+}
 
 pub struct Agent {
     cfg: Config,
@@ -20,6 +38,8 @@ pub struct Agent {
     history: Vec<Message>,
     /// Index of the injected `[memory/core]` message in `history`, if present.
     memory_index: Option<usize>,
+    /// Stats of the most recent turn, for the status footer.
+    last: Option<TurnStats>,
 }
 
 impl Agent {
@@ -54,7 +74,13 @@ impl Agent {
             memory,
             history,
             memory_index,
+            last: None,
         }
+    }
+
+    /// Stats of the last completed turn (None before the first one).
+    pub fn last_stats(&self) -> Option<&TurnStats> {
+        self.last.as_ref()
     }
 
     /// Number of leading messages that are never compacted away (system prompt
@@ -103,15 +129,28 @@ impl Agent {
         self.history.push(Message::user(user_input));
         let specs = self.specs();
         let cancel = AtomicBool::new(false);
+        let started = Instant::now();
+        let mut stats = TurnStats {
+            model: self.cfg.model.clone(),
+            ..Default::default()
+        };
 
         for turn in 1..=self.cfg.max_turns {
             let (msg, usage) = self.provider.complete(&self.history, &specs).await?;
             self.log_usage(turn, usage);
+            stats.calls += 1;
+            stats.context_tokens = usage.prompt_tokens;
+            stats.prompt_tokens += usage.prompt_tokens;
+            stats.completion_tokens += usage.completion_tokens;
+            stats.total_tokens += usage.total_tokens;
 
             if usage.total_tokens >= self.cfg.compact_threshold {
                 self.maybe_compact(usage.total_tokens).await?;
             }
 
+            stats.tools += msg.tool_calls.as_ref().map(|c| c.len() as u32).unwrap_or(0);
+            stats.elapsed_ms = started.elapsed().as_millis() as u64;
+            self.last = Some(stats.clone());
             if let Some(result) = self.absorb(msg, &mut |_| {}, &cancel) {
                 return Ok(result);
             }
@@ -134,6 +173,11 @@ impl Agent {
         self.refresh_memory();
         self.history.push(Message::user(user_input));
         let specs = self.specs();
+        let started = Instant::now();
+        let mut stats = TurnStats {
+            model: self.cfg.model.clone(),
+            ..Default::default()
+        };
 
         for turn in 1..=self.cfg.max_turns {
             if cancel.load(Ordering::Relaxed) {
@@ -144,11 +188,19 @@ impl Agent {
                 .stream_complete(&self.history, &specs, &mut on_text)
                 .await?;
             self.log_usage(turn, usage);
+            stats.calls += 1;
+            stats.context_tokens = usage.prompt_tokens;
+            stats.prompt_tokens += usage.prompt_tokens;
+            stats.completion_tokens += usage.completion_tokens;
+            stats.total_tokens += usage.total_tokens;
 
             if usage.total_tokens >= self.cfg.compact_threshold {
                 self.maybe_compact(usage.total_tokens).await?;
             }
 
+            stats.tools += msg.tool_calls.as_ref().map(|c| c.len() as u32).unwrap_or(0);
+            stats.elapsed_ms = started.elapsed().as_millis() as u64;
+            self.last = Some(stats.clone());
             if let Some(result) = self.absorb(msg, &mut on_tool, cancel) {
                 return Ok(result);
             }

@@ -23,6 +23,73 @@ use tokio::task::JoinHandle;
 use crate::agent::Agent;
 use crate::config::Config;
 
+/// Plain-text status footer at the end of a turn: provider, model, context
+/// fill, duration and (when prices are configured) cost. No emoji.
+pub(crate) fn status_footer(stats: &crate::agent::TurnStats, cfg: &Config) -> Option<String> {
+    if matches!(
+        std::env::var("THEGAN_STATUS").as_deref(),
+        Ok("off") | Ok("0") | Ok("false") | Ok("no")
+    ) {
+        return None;
+    }
+    let budget = cfg.compact_threshold.max(1);
+    let ratio = stats.context_tokens as f64 / budget as f64;
+    let filled = (ratio * 10.0).round().clamp(0.0, 10.0) as usize;
+    let bar = format!("{}{}", "#".repeat(filled), "-".repeat(10 - filled));
+    let mut line = format!(
+        "{} | [{}] {}/{} | {:.1}s | {} call{}",
+        hostname(),
+        bar,
+        fmt_tokens(stats.context_tokens),
+        fmt_tokens(budget),
+        stats.elapsed_ms as f64 / 1000.0,
+        stats.calls,
+        if stats.calls == 1 { "" } else { "s" }
+    );
+    if let Some(cost) = cost_usd(stats) {
+        line.push_str(&format!(" | ${cost:.4}"));
+    }
+    Some(format!("openrouter {}\n{}", stats.model, line))
+}
+
+/// Compact token counts: 812, 12.3k, 1.2m.
+fn fmt_tokens(n: u64) -> String {
+    match n {
+        0..=999 => n.to_string(),
+        1_000..=999_999 => format!("{:.1}k", n as f64 / 1_000.0),
+        _ => format!("{:.1}m", n as f64 / 1_000_000.0),
+    }
+}
+
+/// USD for this turn, from optional `THEGAN_PRICE_IN` / `THEGAN_PRICE_OUT`
+/// (USD per million tokens). None when neither is set.
+fn cost_usd(stats: &crate::agent::TurnStats) -> Option<f64> {
+    let price = |key: &str| -> f64 {
+        std::env::var(key)
+            .ok()
+            .and_then(|v| v.parse::<f64>().ok())
+            .unwrap_or(0.0)
+    };
+    let (inp, out) = (price("THEGAN_PRICE_IN"), price("THEGAN_PRICE_OUT"));
+    if inp == 0.0 && out == 0.0 {
+        return None;
+    }
+    Some(
+        stats.prompt_tokens as f64 / 1_000_000.0 * inp
+            + stats.completion_tokens as f64 / 1_000_000.0 * out,
+    )
+}
+
+/// Short host name, for the footer.
+fn hostname() -> String {
+    std::fs::read_to_string("/etc/hostname")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| std::env::var("HOSTNAME").ok())
+        .unwrap_or_else(|| "host".to_string())
+}
+
 const MAX_LEN: usize = 4000;
 const POLL_TIMEOUT: u32 = 30;
 /// Minimum gap between two message edits while streaming.
@@ -426,12 +493,13 @@ async fn run_turn(
         ) => Some(r),
         _ = stop.changed() => None,
     };
+    let stats = a.last_stats().cloned();
     drop(a);
 
     typing.abort();
     let _ = editor.await;
 
-    let reply = match outcome {
+    let mut reply = match outcome {
         None => {
             crate::info!("turn cancelled by /stop");
             "⏹ Stopped.".to_string()
@@ -454,6 +522,12 @@ async fn run_turn(
             format!("error: {e}")
         }
     };
+    if let Some(stats) = stats.as_ref() {
+        if let Some(footer) = status_footer(stats, &cfg) {
+            reply.push_str("\n\n");
+            reply.push_str(&footer);
+        }
+    }
     if let Err(e) = finalize(&client, &cfg, chat_id, msg_id, &reply).await {
         crate::error!("could not finalize reply: {e}");
     }

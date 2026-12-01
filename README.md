@@ -28,6 +28,11 @@ be: a small, loyal helper.
   it arrives, throttled to about one edit per second; the final answer is
   written in one last edit. A "typing…" indicator is refreshed for as long as
   the turn runs, and the placeholder shows the running tool call (`⚙ bash …`).
+- **Status footer.** Every finished turn ends with a plain-text status block,
+  no emoji: provider and model on the first line, then host, a context-fill
+  bar (`[####------]`), used/budget tokens, duration, model calls and — when
+  `THEGAN_PRICE_IN`/`THEGAN_PRICE_OUT` are set — the turn's cost in USD.
+  Disable with `THEGAN_STATUS=off`.
 - **One turn at a time, but never blocked.** A model turn runs in its own task,
   so the poll loop keeps answering: commands — above all `/stop` — take effect
   immediately even while a turn is in flight or the model stream stalls. Extra
@@ -69,6 +74,9 @@ key, one model string.
 | `THEGAN_RETRIES` | no | `1` (extra attempts after a transient failure) |
 | `THEGAN_TCP_KEEPALIVE` | no | `30` (seconds) |
 | `THEGAN_TURN_TIMEOUT` | no | `300` (seconds; force-stop a stuck turn) |
+| `THEGAN_STATUS` | no | on (`off` hides the status footer) |
+| `THEGAN_PRICE_IN` | no | — (USD per 1M prompt tokens) |
+| `THEGAN_PRICE_OUT` | no | — (USD per 1M completion tokens) |
 | `THEGAN_LOG` | no | `info` (`quiet`/`info`/`debug`) |
 | `THEGAN_MEMORY` | no | `core+log` (`off`/`core`/`core+log`) |
 | `THEGAN_MEMORY_DIR` | no | `$XDG_DATA_HOME/thegan` |
