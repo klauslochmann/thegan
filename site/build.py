@@ -76,10 +76,10 @@ article pre{background:#05070d;border:1px solid var(--line);border-radius:12px;p
 """
 
 NAV = f"""<header class="nav"><div class="wrap"><a class="brand" href="/" aria-label="Thegan home"><svg width="30" height="30" viewBox="0 0 64 64" aria-hidden="true"><defs><linearGradient id="bmg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#7c9cff"/><stop offset="1" stop-color="#4ee0c0"/></linearGradient></defs><rect width="64" height="64" rx="15" fill="#0d1220"/><rect x="1.5" y="1.5" width="61" height="61" rx="13.5" fill="none" stroke="url(#bmg)" stroke-width="3"/><path d="M18 20h28M32 20v26" stroke="url(#bmg)" stroke-width="7" stroke-linecap="round" fill="none"/></svg>thegan</a>
-<nav aria-label="Main"><a href="/#features">Features</a><a href="/#providers">Providers</a><a href="/#install">Install</a><a href="/docs.html">Docs</a><a href="/memory.html">Memory</a><a class="gh" href="{REPO}" rel="noopener">GitHub ↗</a></nav></div></header>"""
+<nav aria-label="Main"><a href="/#features">Features</a><a href="/#providers">Providers</a><a href="/#install">Install</a><a href="/docs.html">Docs</a><a href="/memory.html">Memory</a><a href="/case.html">Case</a><a class="gh" href="{REPO}" rel="noopener">GitHub ↗</a></nav></div></header>"""
 
 FOOT = f"""<footer><div class="wrap"><div><b style="color:var(--fg)">thegan</b> — a minimal, Telegram-only AI agent in Rust.<br>Dual-licensed MIT OR Apache-2.0 · © Klaus Lochmann</div>
-<div><a href="/">Home</a><a href="/docs.html">Docs</a><a href="/memory.html">Memory design</a><a href="{REPO}" rel="noopener">Source</a><a href="{REPO}/issues" rel="noopener">Issues</a></div></div></footer>"""
+<div><a href="/">Home</a><a href="/docs.html">Docs</a><a href="/memory.html">Memory design</a><a href="/case.html">Router case</a><a href="{REPO}" rel="noopener">Source</a><a href="{REPO}/issues" rel="noopener">Issues</a></div></div></footer>"""
 
 JS = r'''<script>document.querySelectorAll("pre.cp,article pre").forEach(function(p){var w=document.createElement("div");w.className="cpw";p.parentNode.insertBefore(w,p);w.appendChild(p);var b=document.createElement("button");b.type="button";b.className="cpb";b.textContent="Copy";b.setAttribute("aria-label","Copy to clipboard");b.onclick=function(){var t=p.innerText.replace(/\s+$/,"");var d=function(){b.textContent="Copied ✓";b.classList.add("ok");setTimeout(function(){b.textContent="Copy";b.classList.remove("ok")},1800)};if(navigator.clipboard&&window.isSecureContext){navigator.clipboard.writeText(t).then(d)}else{var a=document.createElement("textarea");a.value=t;document.body.appendChild(a);a.select();document.execCommand("copy");a.remove();d()}};w.appendChild(b)});</script>'''
 
@@ -174,7 +174,7 @@ snapshots older than 30 days — shall I?
 <section id="raspberry-pi" aria-labelledby="pi"><div class="wrap two">
 <div><h2 id="pi">Made for the Pi in your drawer</h2>
 <p class="sub" style="margin-bottom:0">Most AI agents want Node, Python, Docker and a gigabyte of RAM. Thegan runs on a Raspberry Pi 3 Model B with 1&nbsp;GB — and barely notices.</p>
-<ul class="chk"><li><b>One static binary.</b> No runtime, no libc surprises — prebuilt for 32-bit Raspberry Pi OS (ARMv7), 64-bit (arm64) and x86_64.</li><li><b>~2 MB RAM idle.</b> Measured on a Pi 3 Model B running Raspberry Pi OS (Debian 13): about 2&nbsp;MB resident, 5 threads, near-zero CPU while waiting.</li><li><b>No inbound ports.</b> Telegram long-polling goes outbound only — no port forwarding, no dynamic DNS, no TLS certificates.</li><li><b>Runs forever.</b> A systemd user unit with linger starts it at boot and restarts it on failure.</li><li><b>SD-card friendly.</b> Memory is two small text files; no database writes hammering your card.</li><li><b>The model runs in the cloud.</b> Your Pi is the hands, the model provider is the brain — a reply costs a fraction of a cent.</li></ul></div>
+<ul class="chk"><li><b>One static binary.</b> No runtime, no libc surprises — prebuilt for 32-bit Raspberry Pi OS (ARMv7), 64-bit (arm64) and x86_64.</li><li><b>~2 MB RAM idle.</b> Measured on a Pi 3 Model B running Raspberry Pi OS (Debian 13): about 2&nbsp;MB resident, 5 threads, near-zero CPU while waiting.</li><li><b>No inbound ports.</b> Telegram long-polling goes outbound only — no port forwarding, no dynamic DNS, no TLS certificates.</li><li><b>Runs forever.</b> A systemd user unit with linger starts it at boot and restarts it on failure.</li><li><b>SD-card friendly.</b> Memory is two small text files; no database writes hammering your card.</li><li><b>The model runs in the cloud.</b> Your Pi is the hands, the model provider is the brain — a reply costs a fraction of a cent.</li></ul><p style="margin-top:18px;color:var(--mut)">The same static binary also runs on an OpenWrt router — <a href="/case.html">read the router case</a>.</p></div>
 <div class="term" role="img" aria-label="Installing Thegan on a Raspberry Pi"><div class="bar"><i></i><i></i><i></i></div><pre><span class="c">pi@raspberrypi:~$</span> curl -fsSL https://thegan.klauslochmann.com/install.sh | sh
 thegan: downloading thegan-armv7-unknown-linux-musleabihf ...
 thegan: installed to ~/.local/bin/thegan
@@ -334,14 +334,87 @@ def memory():
 <p><a href="/docs.html">Back to the documentation →</a></p>
 </article>{FOOT}{JS}</body></html>"""
 
+def case():
+    bc = {"@context":"https://schema.org","@type":"BreadcrumbList","itemListElement":[
+      {"@type":"ListItem","position":1,"name":"Thegan","item":BASE+"/"},
+      {"@type":"ListItem","position":2,"name":"Case: a home router","item":BASE+"/case.html"}]}
+    art = {"@context":"https://schema.org","@type":"TechArticle","headline":"Case: running Thegan on an OpenWrt router","url":BASE+"/case.html","inLanguage":"en","dateModified":TODAY,"author":{"@type":"Person","name":"Klaus Lochmann"}}
+    return head("Case: Thegan on a home router — OpenWrt, procd, ~2 MB RAM",
+      "Moving a 2 MB static Rust agent from a server onto an always-on OpenWrt router: the aarch64-musl build, a procd init script and cron — no systemd, no container, no inbound ports.",
+      "/case.html", ld(bc)+ld(art), "article")+f"""
+<main id="main"><article><div class="crumbs"><a href="/">Thegan</a> › Case: a home router</div>
+<h1>Thegan on a home router</h1>
+<p>A Raspberry Pi is a fine home for Thegan — but you may already own something even leaner that never sleeps: your router. This case moves the whole agent from a Linux server onto an <b>OpenWrt</b> box, and keeps it running there.</p>
+<h2 id="why">Why a router?</h2>
+<p>A router is always on, draws a few watts, and sits behind the same NAT as everything else. Because Thegan only talks outbound — Telegram long-polling, no inbound ports — it needs nothing from the network side. If a 2 MB binary can live in the router's flash, the agent gets a permanent, free home.</p>
+<h2 id="hardware">The hardware</h2>
+<div class="tblwrap"><table><thead><tr><th>What</th><th>Value</th></tr></thead><tbody>
+<tr><td>Device</td><td>Cudy / MediaTek Filogic router</td></tr>
+<tr><td>OS</td><td>OpenWrt 25.12.6</td></tr>
+<tr><td>CPU</td><td>ARM Cortex-A53 (aarch64), 2 cores</td></tr>
+<tr><td>RAM</td><td>256 MB</td></tr>
+<tr><td>Service manager</td><td>procd (not systemd)</td></tr>
+<tr><td>Shell</td><td>BusyBox <code>sh</code> (no bash)</td></tr>
+</tbody></table></div>
+<h2 id="constraints">What changes when there is no systemd</h2>
+<ul><li><b>procd instead of systemd.</b> No unit files — services are <code>/etc/init.d</code> scripts with <code>USE_PROCD=1</code>.</li><li><b>BusyBox.</b> The shell is <code>ash</code>; <code>curl</code> and <code>bash</code> are absent. Thegan's <code>bash</code> tool runs <code>sh</code>, so it works unchanged.</li><li><b>Tiny flash.</b> The persistent overlay had about 12 MB free — enough for a 2.2 MB binary and a few kilobytes of state.</li></ul>
+<h2 id="binary">1 · Pick the right binary</h2>
+<p>The router is <code>aarch64</code>, so the prebuilt <code>aarch64-unknown-linux-musl</code> release is a drop-in: a static binary with no libc to match.</p>
+<pre>uname -m                       # aarch64
+# thegan-aarch64-unknown-linux-musl.tar.gz  (2.2 MB, static)</pre>
+<h2 id="install">2 · Install the binary and config</h2>
+<p>Copy the binary into <code>/usr/sbin</code> and the secrets into a root-only file, mirroring the systemd layout you already know:</p>
+<pre>install -m 755 thegan /usr/sbin/thegan
+install -m 600 env    /etc/thegan/env   # TELEGRAM_TOKEN, OPENROUTER_API_KEY, THEGAN_CHAT</pre>
+<p>Durable state (<code>core.md</code>, <code>log.jsonl</code>, the Telegram offset) lives under <code>~/.local</code> exactly as on any other host, so it can simply be copied across and the agent continues where it left off.</p>
+<h2 id="procd">3 · A procd service</h2>
+<p>The systemd unit becomes a short procd script. <code>set -a</code> exports every variable in the env file, so anything you add there later is picked up without touching the script:</p>
+<pre>#!/bin/sh /etc/rc.common
+# Thegan — minimal Telegram agent, supervised by procd.
+USE_PROCD=1
+START=95
+STOP=10
+
+ENVFILE=/etc/thegan/env
+PROG=/usr/sbin/thegan
+
+start_service() {{
+  [ -r "$ENVFILE" ] || {{ logger -t thegan "missing $ENVFILE"; return 1; }}
+  procd_open_instance thegan
+  procd_set_param command /bin/sh -c "set -a; . $ENVFILE; exec $PROG --serve"
+  procd_set_param env HOME=/root
+  procd_set_param respawn 3600 5 5
+  procd_set_param stdout 1
+  procd_set_param stderr 1
+  procd_close_instance
+}}</pre>
+<p>Then <code>/etc/init.d/thegan enable</code> starts it at boot and <code>respawn</code> restarts it on failure — the same behaviour as the systemd unit.</p>
+<h2 id="cron">4 · Scheduling with cron</h2>
+<p>Background work, which on systemd was a timer, is a plain crontab line here: an hourly memory curation that does nothing — and costs nothing — when there is nothing to fold.</p>
+<pre>7 * * * * set -a; . /etc/thegan/env; export HOME=/root; \
+    /usr/sbin/thegan --curate &gt;/dev/null 2&gt;&amp;1</pre>
+<h2 id="result">The result</h2>
+<div class="tblwrap"><table><thead><tr><th>Metric</th><th>On the router</th></tr></thead><tbody>
+<tr><td>Binary</td><td>2.2 MB, static aarch64</td></tr>
+<tr><td>RAM at idle</td><td>~2.1 MB, 3 threads</td></tr>
+<tr><td>Persistent state</td><td>~44 KB</td></tr>
+<tr><td>First reply (one tool call)</td><td>1.8 s</td></tr>
+<tr><td>Cost of that turn</td><td>$0.0026</td></tr>
+</tbody></table></div>
+<p>An end-to-end turn from the router ran a shell tool (<code>uname -n</code>) and answered in under two seconds. To the chat nothing changed — only the host name in the status footer did.</p>
+<h2 id="takeaway">Takeaway</h2>
+<p>Thegan's whole design — one static binary, outbound-only networking, files instead of a database — is what makes this possible. There is nothing to containerise and no runtime to install: if a device runs Linux and can reach the internet, the agent can live there.</p>
+<p><a href="/docs.html">Back to the documentation →</a></p>
+</article>{FOOT}{JS}</body></html>"""
+
 def w(name, content):
     with open(os.path.join(OUT,name),"w",encoding="utf-8") as f: f.write(content)
 
-w("index.html", home()); w("docs.html", docs()); w("memory.html", memory())
-pages=[("/","1.0"),("/docs.html","0.8"),("/memory.html","0.7")]
+w("index.html", home()); w("docs.html", docs()); w("memory.html", memory()); w("case.html", case())
+pages=[("/","1.0"),("/docs.html","0.8"),("/memory.html","0.7"),("/case.html","0.7")]
 w("sitemap.xml",'<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n'+"".join(f"<url><loc>{BASE}{p}</loc><lastmod>{TODAY}</lastmod><priority>{pr}</priority></url>\n" for p,pr in pages)+"</urlset>\n")
 w("robots.txt",f"User-agent: *\nAllow: /\n\nSitemap: {BASE}/sitemap.xml\n")
-w("llms.txt",f"# Thegan\n\n> A minimal, Telegram-only AI agent in Rust: own agent loop, file-based memory, OpenAI/Anthropic/Google/OpenRouter as providers, systemd for background work.\n\n- [Home]({BASE}/)\n- [Documentation]({BASE}/docs.html)\n- [Memory design]({BASE}/memory.html)\n- [Source code]({REPO})\n")
+w("llms.txt",f"# Thegan\n\n> A minimal, Telegram-only AI agent in Rust: own agent loop, file-based memory, OpenAI/Anthropic/Google/OpenRouter as providers, systemd for background work.\n\n- [Home]({BASE}/)\n- [Documentation]({BASE}/docs.html)\n- [Memory design]({BASE}/memory.html)\n- [Case: a home router]({BASE}/case.html)\n- [Source code]({REPO})\n")
 import shutil; shutil.copy(os.path.join(os.path.dirname(os.path.abspath(__file__)),"..","install.sh"),os.path.join(OUT,"install.sh"))
 _sd = os.path.dirname(os.path.abspath(__file__))
 for _v in os.listdir(_sd):
