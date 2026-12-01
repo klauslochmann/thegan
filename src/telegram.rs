@@ -599,6 +599,7 @@ async fn run_turn(
         use_summary,
     )));
     drop(tx);
+    let mut placeholder_shown = false;
     let answering_cb = answering.clone();
     let pending_cb = pending.clone();
 
@@ -614,9 +615,11 @@ async fn run_turn(
             |label| {
                 if use_summary {
                     if let Ok(mut p) = pending_cb.lock() {
-                        let first = p.is_empty();
                         p.push(label.to_string());
-                        if first && p.len() == 1 {
+                        // Placeholder only once per turn; later status lines
+                        // are replaced directly by the next summary.
+                        if !placeholder_shown {
+                            placeholder_shown = true;
                             let _ = tx_tool.try_send("⚙ Arbeite …".to_string());
                         }
                     }
