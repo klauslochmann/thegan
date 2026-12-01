@@ -30,7 +30,7 @@ be: a small, loyal helper.
 - **Replies stream.** The model's text is edited into the Telegram message as
   it arrives, throttled to about one edit per second; the final answer is
   written in one last edit, converted from Markdown to Telegram HTML (bold, italic, code, links, lists, quotes; tables become monospace blocks; plain text if Telegram rejects it). A "typing…" indicator is refreshed for as long as
-  the turn runs, and the placeholder shows a live status: every `THEGAN_SUMMARY_INTERVAL` seconds (default 30) a cheap utility model (`THEGAN_UTILITY_MODEL`, default `google/gemma-4-26b-a4b-it`; empty = raw `⚙ bash …` labels) summarises the tool calls since the last tick in plain language.
+  the turn runs, and the placeholder shows a live status: after `THEGAN_SUMMARY_FIRST` seconds (default 10), then every `THEGAN_SUMMARY_INTERVAL` seconds (default 15) a cheap utility model (`THEGAN_UTILITY_MODEL`, default `google/gemma-4-26b-a4b-it`; empty = raw `⚙ bash …` labels) summarises the tool calls since the last tick in plain language.
   The stream ends at the server's `[DONE]` marker — never by waiting for the
   connection to close, which some upstreams keep open.
 - **Status footer.** Every finished turn ends with a plain-text status block,

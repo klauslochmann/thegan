@@ -851,8 +851,11 @@ async fn summary_loop(
     }
     let provider = crate::agent::Provider::new(&cfg.openrouter_key, &cfg.utility_model);
     let mut previous = String::new();
+    let mut first = true;
     loop {
-        tokio::time::sleep(Duration::from_secs(cfg.summary_interval)).await;
+        let wait = if first { cfg.summary_first } else { cfg.summary_interval };
+        first = false;
+        tokio::time::sleep(Duration::from_secs(wait)).await;
         if answering.load(Ordering::Relaxed) {
             return;
         }
