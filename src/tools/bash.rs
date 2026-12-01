@@ -1,5 +1,6 @@
 use std::io::Read;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use super::arg;
@@ -12,7 +13,7 @@ const MAX_RAW_BYTES: usize = 8 * 1024 * 1024;
 /// agent. Override with `THEGAN_BASH_TIMEOUT` (seconds).
 const DEFAULT_TIMEOUT_SECS: u64 = 60;
 
-pub fn run(args: &serde_json::Value) -> String {
+pub fn run(args: &serde_json::Value, cancel: &AtomicBool) -> String {
     let Some(command) = arg(args, "command") else {
         return "error: missing 'command'".into();
     };
@@ -24,13 +25,17 @@ pub fn run(args: &serde_json::Value) -> String {
         .map(Duration::from_secs)
         .unwrap_or_else(|| Duration::from_secs(DEFAULT_TIMEOUT_SECS));
 
-    match run_with_timeout(command, timeout) {
+    match run_with_timeout(command, timeout, cancel) {
         Ok(text) => text,
         Err(e) => format!("error: {e}"),
     }
 }
 
-fn run_with_timeout(command: &str, timeout: Duration) -> Result<String, String> {
+fn run_with_timeout(
+    command: &str,
+    timeout: Duration,
+    cancel: &AtomicBool,
+) -> Result<String, String> {
     let mut child = Command::new("sh")
         .arg("-c")
         .arg(command)
@@ -49,10 +54,18 @@ fn run_with_timeout(command: &str, timeout: Duration) -> Result<String, String> 
 
     let deadline = Instant::now() + timeout;
     let mut timed_out = false;
+    let mut cancelled = false;
     loop {
         match child.try_wait() {
             Ok(Some(_)) => break,
             Ok(None) => {
+                // A `/stop` must interrupt even a long-running command.
+                if cancel.load(Ordering::Relaxed) {
+                    cancelled = true;
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break;
+                }
                 if Instant::now() >= deadline {
                     timed_out = true;
                     let _ = child.kill();
@@ -74,6 +87,12 @@ fn run_with_timeout(command: &str, timeout: Duration) -> Result<String, String> 
             text.push('\n');
         }
         text.push_str(&err);
+    }
+    if cancelled {
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str("[cancelled]");
     }
     if timed_out {
         if !text.is_empty() {

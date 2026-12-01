@@ -9,6 +9,7 @@
 //! in flight. One turn runs at a time.
 
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -53,6 +54,7 @@ struct Chat {
 /// A turn (or compaction) running in the background, cancellable via `/stop`.
 struct Running {
     stop: watch::Sender<bool>,
+    cancel: Arc<AtomicBool>,
     handle: JoinHandle<()>,
 }
 
@@ -145,6 +147,7 @@ pub async fn serve(cfg: &Config, agent: Agent) -> Result<(), String> {
             if is_command(&text, "stop") {
                 match current.take() {
                     Some(r) => {
+                        r.cancel.store(true, Ordering::Relaxed);
                         let _ = r.stop.send(true);
                         crate::info!("/stop: cancelling running turn");
                     }
@@ -241,6 +244,7 @@ pub async fn serve(cfg: &Config, agent: Agent) -> Result<(), String> {
                 continue;
             }
             let (stop_tx, stop_rx) = watch::channel(false);
+            let cancel = Arc::new(AtomicBool::new(false));
             let handle = if is_command(&text, "compact") {
                 tokio::spawn(run_compact(
                     cfg.clone(),
@@ -257,10 +261,12 @@ pub async fn serve(cfg: &Config, agent: Agent) -> Result<(), String> {
                     chat_id,
                     text,
                     stop_rx,
+                    cancel.clone(),
                 ))
             };
             current = Some(Running {
                 stop: stop_tx,
+                cancel,
                 handle,
             });
         }
@@ -281,11 +287,19 @@ async fn shutdown(
     let _ = client;
     crate::info!("signal: stopping turn and distilling memory");
     if let Some(r) = current.take() {
+        r.cancel.store(true, Ordering::Relaxed);
         let _ = r.stop.send(true);
         let _ = tokio::time::timeout(Duration::from_secs(5), r.handle).await;
     }
-    let mut a = agent.lock().await;
-    a.distill_on_shutdown().await;
+    // Best effort: never let shutdown hang on a busy turn or a slow provider.
+    let done = tokio::time::timeout(Duration::from_secs(20), async {
+        let mut a = agent.lock().await;
+        a.distill_on_shutdown().await;
+    })
+    .await;
+    if done.is_err() {
+        crate::error!("shutdown: distill skipped (still busy after 20s)");
+    }
     Ok(())
 }
 
@@ -297,6 +311,7 @@ async fn run_turn(
     chat_id: i64,
     text: String,
     mut stop: watch::Receiver<bool>,
+    cancel: Arc<AtomicBool>,
 ) {
     let msg_id = match send_message_id(&client, &cfg, chat_id, "…").await {
         Ok(id) => id,
@@ -329,6 +344,7 @@ async fn run_turn(
             |label| {
                 let _ = tx_tool.try_send(format!("⚙ {label}"));
             },
+            &cancel,
         ) => Some(r),
         _ = stop.changed() => None,
     };
@@ -350,6 +366,10 @@ async fn run_turn(
             );
             crate::info!("↩ {reply}");
             reply
+        }
+        Some(Err(e)) if e.contains("stopped") => {
+            crate::info!("turn cancelled by /stop");
+            "⏹ Stopped.".to_string()
         }
         Some(Err(e)) => {
             crate::error!("turn failed: {e}");

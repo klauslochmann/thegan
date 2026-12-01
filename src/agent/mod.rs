@@ -6,6 +6,7 @@ mod provider;
 pub use provider::{Message, Provider};
 
 use serde_json::Value;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::config::Config;
 use crate::memory::Memory;
@@ -89,11 +90,11 @@ impl Agent {
     }
 
     /// Run one tool by name, routing `memory` to the memory layer.
-    fn call_tool(&self, name: &str, args: &str) -> String {
+    fn call_tool(&self, name: &str, args: &str, cancel: &AtomicBool) -> String {
         if name == "memory" {
             return self.memory.call(args);
         }
-        self.tools.call(name, args)
+        self.tools.call(name, args, cancel)
     }
 
     /// Run one user turn to completion: model -> tools -> model -> ... -> text.
@@ -101,6 +102,7 @@ impl Agent {
         self.refresh_memory();
         self.history.push(Message::user(user_input));
         let specs = self.specs();
+        let cancel = AtomicBool::new(false);
 
         for turn in 1..=self.cfg.max_turns {
             let (msg, usage) = self.provider.complete(&self.history, &specs).await?;
@@ -110,7 +112,7 @@ impl Agent {
                 self.maybe_compact(usage.total_tokens).await?;
             }
 
-            if let Some(result) = self.absorb(msg, &mut |_| {}) {
+            if let Some(result) = self.absorb(msg, &mut |_| {}, &cancel) {
                 return Ok(result);
             }
         }
@@ -120,18 +122,23 @@ impl Agent {
 
     /// Like [`run_turn`], but forwards text deltas to `on_text` and a short
     /// label for every tool call ("bash …", "read …") to `on_tool`, as they
-    /// happen — the Telegram layer uses it to show what is running.
+    /// happen — the Telegram layer uses it to show what is running. `cancel`
+    /// lets a `/stop` interrupt the turn at the next await point.
     pub async fn run_turn_stream<F: FnMut(&str) + Send, G: FnMut(&str) + Send>(
         &mut self,
         user_input: &str,
         mut on_text: F,
         mut on_tool: G,
+        cancel: &AtomicBool,
     ) -> Result<String, String> {
         self.refresh_memory();
         self.history.push(Message::user(user_input));
         let specs = self.specs();
 
         for turn in 1..=self.cfg.max_turns {
+            if cancel.load(Ordering::Relaxed) {
+                return Err("stopped by /stop".into());
+            }
             let (msg, usage) = self
                 .provider
                 .stream_complete(&self.history, &specs, &mut on_text)
@@ -142,7 +149,7 @@ impl Agent {
                 self.maybe_compact(usage.total_tokens).await?;
             }
 
-            if let Some(result) = self.absorb(msg, &mut on_tool) {
+            if let Some(result) = self.absorb(msg, &mut on_tool, cancel) {
                 return Ok(result);
             }
         }
@@ -152,7 +159,12 @@ impl Agent {
 
     /// Handle one assistant message: either run its tool calls (returning
     /// `None`, so the loop continues) or finish with its text.
-    fn absorb(&mut self, msg: Message, on_tool: &mut (dyn FnMut(&str) + Send)) -> Option<String> {
+    fn absorb(
+        &mut self,
+        msg: Message,
+        on_tool: &mut (dyn FnMut(&str) + Send),
+        cancel: &AtomicBool,
+    ) -> Option<String> {
         match msg.tool_calls.clone() {
             Some(calls) if !calls.is_empty() => {
                 self.history.push(msg);
@@ -164,7 +176,8 @@ impl Agent {
                     );
                     crate::info!("→ {label}");
                     on_tool(&label);
-                    let result = self.call_tool(&call.function.name, &call.function.arguments);
+                    let result =
+                        self.call_tool(&call.function.name, &call.function.arguments, cancel);
                     crate::debug!("  ↳ {} bytes returned", result.len());
                     self.history.push(Message::tool(&call.id, &result));
                 }

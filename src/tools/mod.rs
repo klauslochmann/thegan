@@ -6,6 +6,8 @@ mod grep;
 mod read;
 mod write;
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use serde_json::{json, Value};
 
 /// Model-facing output caps. Without these a single log dump or `tail -c`
@@ -98,13 +100,18 @@ impl ToolRegistry {
     }
 
     /// Execute a tool by name with raw JSON arguments; never fails, returns text.
-    pub fn call(&self, name: &str, args: &str) -> String {
+    /// `cancel` lets a running `/stop` interrupt blocking tools (bash kills its
+    /// child process; the rest return immediately).
+    pub fn call(&self, name: &str, args: &str, cancel: &AtomicBool) -> String {
+        if cancel.load(Ordering::Relaxed) {
+            return "[cancelled]".into();
+        }
         let value: Value = match serde_json::from_str(args) {
             Ok(v) => v,
             Err(e) => return format!("error: invalid JSON arguments: {e}"),
         };
         let raw = match name {
-            "bash" => bash::run(&value),
+            "bash" => bash::run(&value, cancel),
             "read" => read::run(&value),
             "write" => write::run(&value),
             "edit" => edit::run(&value),
