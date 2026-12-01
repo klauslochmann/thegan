@@ -13,6 +13,7 @@ esac
 case "$arch" in
   x86_64|amd64)  arch_t="x86_64" ;;
   aarch64|arm64) arch_t="aarch64" ;;
+  armv7l|armv7|armv6l) arch_t="armv7"; [ "$os" = Linux ] && os_t="unknown-linux-musleabihf" ;;
   *) echo "thegan: unsupported architecture: $arch" >&2; exit 1 ;;
 esac
 target="${arch_t}-${os_t}"
