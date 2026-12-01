@@ -1,6 +1,6 @@
 # thegan
 
-A minimal, Telegram-only agent in Rust. Its name is Old High German for a
+A minimal, Telegram-only agent in Rust, built for the Raspberry Pi (static 1.9 MB ARMv7 binary, ~2 MB RAM idle). Its name is Old High German for a
 *thegan* — a retainer or sworn servant, which is exactly what it is meant to
 be: a small, loyal helper.
 

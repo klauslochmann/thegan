@@ -103,7 +103,9 @@ import json
 def ld(obj): return '<script type="application/ld+json">'+json.dumps(obj,ensure_ascii=False)+'</script>'
 
 FAQ = [
- ("What is Thegan?","Thegan is a minimal AI agent written in Rust that you talk to exclusively through Telegram. It has its own agent loop, six built-in tools (bash, read, write, edit, grep, memory), small file-based memory and talks to models through OpenRouter. The release binary is about 2.4 MB."),
+ ("What is Thegan?","Thegan is a minimal AI agent written in Rust that you talk to exclusively through Telegram. It has its own agent loop, six built-in tools (bash, read, write, edit, grep, memory), small file-based memory and talks to models through OpenRouter. The release binary is under 2 MB on ARM."),
+ ("Does Thegan run on a Raspberry Pi?","Yes — that is what it is built for. Thegan ships a static 1.9 MB ARMv7 binary for 32-bit Raspberry Pi OS and an arm64 build for 64-bit systems. On a Raspberry Pi 3 Model B it uses about 2 MB of RAM at idle. Install it with: curl -fsSL https://thegan.klauslochmann.com/install.sh | sh"),
+ ("Which Raspberry Pi models are supported?","Any Pi that runs Raspberry Pi OS or another Linux with systemd: Pi 2, 3, 4, 5, Zero 2 W and Pi 400. 32-bit systems use the ARMv7 build, 64-bit systems the arm64 build. The installer picks the right one automatically. The Pi Zero (ARMv6) and Pi 1 are not covered by the prebuilt binaries."),
  ("Why the name Thegan?","Thegan is the Old High German word for a retainer or sworn servant — a small, loyal helper. That is exactly the role the agent is designed for."),
  ("Which language models can Thegan use?","Thegan talks to OpenRouter only, so any model OpenRouter offers works. You choose one with the THEGAN_MODEL environment variable. The default is deepseek/deepseek-v4.1-flash, and a cheaper utility model produces the live status summaries."),
  ("Is Thegan safe to run on my server?","Only the single Telegram chat configured in THEGAN_CHAT may talk to the bot, and stale messages are dropped. Tools run without a permission layer, so you should run it on a machine you trust and never expose it. The system prompt makes the agent ask for confirmation before it changes any state."),
@@ -115,8 +117,8 @@ FAQ = [
 
 def home():
     sw = {"@context":"https://schema.org","@type":"SoftwareApplication","name":"Thegan",
-      "alternateName":"thegan","applicationCategory":"DeveloperApplication","operatingSystem":"Linux, macOS",
-      "description":"A minimal, Telegram-only AI agent written in Rust with its own agent loop, file-based memory and OpenRouter as the only provider.",
+      "alternateName":"thegan","applicationCategory":"DeveloperApplication","operatingSystem":"Linux (Raspberry Pi OS, ARMv7, arm64, x86_64), macOS",
+      "description":"An AI agent built for the Raspberry Pi: one static binary, about 2 MB RAM at idle, Telegram as the interface, file-based memory, OpenRouter models.",
       "url":BASE+"/","downloadUrl":REPO,"codeRepository":REPO,"programmingLanguage":"Rust",
       "license":"https://opensource.org/licenses/MIT","isAccessibleForFree":True,
       "offers":{"@type":"Offer","price":"0","priceCurrency":"USD"},
@@ -125,21 +127,22 @@ def home():
     site = {"@context":"https://schema.org","@type":"WebSite","name":"Thegan","url":BASE+"/","inLanguage":"en"}
     faq = {"@context":"https://schema.org","@type":"FAQPage","mainEntity":[{"@type":"Question","name":q,"acceptedAnswer":{"@type":"Answer","text":a}} for q,a in FAQ]}
     faq_html = "".join(f"<details><summary>{html.escape(q)}</summary><p>{html.escape(a)}</p></details>" for q,a in FAQ)
-    h = head("Thegan — a minimal Telegram AI agent in Rust (2.4 MB, 4 dependencies)",
-      "Thegan is an open-source, Telegram-only AI agent in Rust: own agent loop, file-based memory, streaming replies, systemd for background work. One 2.4 MB binary, OpenRouter models.",
+    h = head("Thegan — the AI agent built for Raspberry Pi (Telegram, Rust, 2 MB RAM)",
+      "Thegan is an open-source AI agent built for the Raspberry Pi: one static 1.9 MB binary, about 2 MB RAM at idle, Telegram as the interface. Install with one command, even on a Pi 3.",
       "/", ld(sw)+ld(site)+ld(faq))
     return h + f"""
 <main id="main">
 <div class="hero"><div class="wrap">
-<span class="pill"><b>Open source</b> · Rust · MIT OR Apache-2.0</span>
+<span class="pill"><b>Built for Raspberry Pi</b> · Rust · MIT OR Apache-2.0</span>
 <h1>A tiny agent.<br><em>Loyal. Fast. Yours.</em></h1>
-<p class="lead">Thegan is a minimal AI agent that lives in Telegram. Its own agent loop, six tools, plain-file memory — in a single 2.4&nbsp;MB Rust binary with almost no dependencies.</p>
-<div class="cta"><a class="btn p" href="#install">Get started</a><a class="btn" href="{REPO}" rel="noopener">View on GitHub ↗</a></div>
+<p class="lead">Thegan is an AI agent that lives in Telegram and feels at home on a Raspberry Pi: a single static binary, about 2&nbsp;MB of RAM at idle, no runtime, no database, no Docker.</p>
+<div class="term" style="max-width:640px;margin:0 auto 26px"><pre>curl -fsSL https://thegan.klauslochmann.com/install.sh | sh</pre></div>
+<div class="cta"><a class="btn p" href="#raspberry-pi">Why Raspberry Pi</a><a class="btn" href="{REPO}" rel="noopener">View on GitHub ↗</a></div>
 <div class="stats">
-<div class="stat"><b>2.4 MB</b><span>release binary</span></div>
-<div class="stat"><b>4</b><span>direct dependencies</span></div>
-<div class="stat"><b>6</b><span>built-in tools</span></div>
-<div class="stat"><b>0</b><span>databases</span></div></div>
+<div class="stat"><b>1.9 MB</b><span>static ARMv7 binary</span></div>
+<div class="stat"><b>~2 MB</b><span>RAM at idle (Pi 3)</span></div>
+<div class="stat"><b>0</b><span>runtimes or databases</span></div>
+<div class="stat"><b>5</b><span>platforms prebuilt</span></div></div>
 </div></div>
 
 <section class="alt" aria-labelledby="demo"><div class="wrap two">
@@ -161,7 +164,20 @@ snapshots older than 30 days — shall I?
 <span class="c">anthropic/… · t580 · [##------] 5.1k/24k
  11 s · 3 calls · $0.0042</span></pre></div></div></section>
 
-<section id="features" aria-labelledby="f"><div class="wrap"><h2 id="f">Small on purpose</h2>
+<section id="raspberry-pi" aria-labelledby="pi"><div class="wrap two">
+<div><h2 id="pi">Made for the Pi in your drawer</h2>
+<p class="sub" style="margin-bottom:0">Most AI agents want Node, Python, Docker and a gigabyte of RAM. Thegan runs on a Raspberry Pi 3 Model B with 1&nbsp;GB — and barely notices.</p>
+<ul class="chk"><li><b>One static binary.</b> No runtime, no libc surprises — prebuilt for 32-bit Raspberry Pi OS (ARMv7), 64-bit (arm64) and x86_64.</li><li><b>~2 MB RAM idle.</b> Measured on a Pi 3 Model B running Raspberry Pi OS (Debian 13): about 2&nbsp;MB resident, 5 threads, near-zero CPU while waiting.</li><li><b>No inbound ports.</b> Telegram long-polling goes outbound only — no port forwarding, no dynamic DNS, no TLS certificates.</li><li><b>Runs forever.</b> A systemd user unit with linger starts it at boot and restarts it on failure.</li><li><b>SD-card friendly.</b> Memory is two small text files; no database writes hammering your card.</li><li><b>The model runs in the cloud.</b> Your Pi is the hands, OpenRouter is the brain — a reply costs a fraction of a cent.</li></ul></div>
+<div class="term" role="img" aria-label="Installing Thegan on a Raspberry Pi"><div class="bar"><i></i><i></i><i></i></div><pre><span class="c">pi@raspberrypi:~$</span> curl -fsSL thegan.klauslochmann.com/install.sh | sh
+thegan: downloading thegan-armv7-unknown-linux-musleabihf ...
+thegan: installed to ~/.local/bin/thegan
+
+<span class="c">pi@raspberrypi:~$</span> systemctl --user enable --now thegan
+<span class="c">pi@raspberrypi:~$</span> ps -o rss,cmd -C thegan
+<span class="g">  RSS CMD</span>
+<span class="g"> 2088 thegan --serve</span></pre></div></div></section>
+
+<section class="alt" id="features" aria-labelledby="f"><div class="wrap"><h2 id="f">Small on purpose — perfect for small hardware</h2>
 <p class="sub">Every feature earns its place. Everything else is left to the tools you already trust — Linux, systemd and plain files.</p>
 <div class="grid">
 <article class="card"><div class="ico">🦀</div><h3>100% Rust</h3><p>Only tokio, reqwest, serde and serde_json. No framework, no SDK — the Telegram Bot API and OpenRouter are hand-rolled.</p></article>
@@ -173,7 +189,7 @@ snapshots older than 30 days — shall I?
 </div></div></section>
 
 <section class="alt" id="install" aria-labelledby="i"><div class="wrap"><h2 id="i">Running in five minutes</h2>
-<p class="sub">You need a Telegram bot token and an OpenRouter API key. No Rust toolchain required.</p>
+<p class="sub">On a Raspberry Pi or any Linux box. You need a Telegram bot token and an OpenRouter API key. No Rust toolchain required.</p>
 <div class="steps">
 <div class="card"><h3>Install</h3><p>One line, prebuilt static binary for Linux and macOS (x86_64 and arm64), checksum-verified:</p><div class="term" style="margin-top:14px"><pre>curl -fsSL https://thegan.klauslochmann.com/install.sh | sh</pre></div><p style="margin-top:14px">Prefer to build it yourself? <code>cargo install --git {REPO}</code> works too. Binaries are also on the <a href="{REPO}/releases/latest" rel="noopener">releases page</a>.</p></div>
 <div class="card"><h3>Configure</h3><p>Create a bot with <a href="https://t.me/BotFather" rel="noopener nofollow">@BotFather</a>, then put the two secrets and your chat ID into <code>~/.config/thegan/env</code>.</p><div class="term" style="margin-top:14px"><pre>TELEGRAM_TOKEN=123456:ABC…
@@ -192,6 +208,7 @@ thegan --once "summarize the last backup log"</pre></div></div>
 <tr><td>Memory</td><td>Two plain files</td><td>Database / vector store</td></tr>
 <tr><td>Scheduling</td><td>systemd timers</td><td>Built-in scheduler</td></tr>
 <tr><td>Sub-agents</td><td>None, by design</td><td>Common</td></tr>
+<tr><td>RAM at idle</td><td>~2 MB (measured on a Pi 3)</td><td>Hundreds of MB (Node/Python runtime)</td></tr>
 <tr><td>Provider</td><td>OpenRouter</td><td>Many SDKs</td></tr>
 </tbody></table></div></div></section>
 
@@ -244,6 +261,13 @@ thegan --curate                      # fold staged memory into core.md</pre>
 <div class="tblwrap"><table><thead><tr><th>Command</th><th>What it does</th></tr></thead><tbody>{cm}</tbody></table></div>
 <h2 id="tools">Built-in tools</h2>
 <p><code>bash</code>, <code>read</code>, <code>write</code>, <code>edit</code>, <code>grep</code> and <code>memory</code>. Tool results are capped at roughly 2000 lines / 50 KB, and <code>bash</code> is killed after <code>THEGAN_BASH_TIMEOUT</code> seconds, so one huge command cannot flood the context.</p>
+<h2 id="raspberry-pi">Raspberry Pi</h2>
+<p>Thegan is designed for small ARM boards. The installer picks the matching prebuilt binary: <code>armv7</code> for 32-bit Raspberry Pi OS, <code>aarch64</code> for 64-bit. Supported: Pi 2, 3, 4, 5, Zero 2 W and 400.</p>
+<pre>curl -fsSL https://thegan.klauslochmann.com/install.sh | sh
+mkdir -p ~/.config/thegan &amp;&amp; $EDITOR ~/.config/thegan/env
+loginctl enable-linger $USER      # start at boot without a login
+systemctl --user enable --now thegan</pre>
+<p>No inbound port or public IP is needed: Thegan polls Telegram outbound. Measured on a Raspberry Pi 3 Model B (Debian 13): ~2 MB resident memory, 1.9 MB binary.</p>
 <h2 id="systemd">systemd</h2>
 <p>Run Thegan as a user service with the unit in <code>contrib/thegan.service</code>:</p>
 <pre>[Service]
@@ -309,7 +333,7 @@ d.line((103,108,147,108),fill=(124,156,255),width=11); d.line((125,108,125,148),
 d.text((190,100),"thegan",font=ImageFont.truetype(F,64),fill=(231,236,248))
 d.text((80,250),"A tiny agent.",font=ImageFont.truetype(F,96),fill=(231,236,248))
 d.text((80,365),"Loyal. Fast. Yours.",font=ImageFont.truetype(F,96),fill=(124,156,255))
-d.text((84,500),"Minimal Telegram AI agent in Rust · 2.4 MB · 4 dependencies",font=ImageFont.truetype(FR,32),fill=(147,160,192))
+d.text((84,500),"Built for Raspberry Pi · Rust · 1.9 MB binary · ~2 MB RAM",font=ImageFont.truetype(FR,32),fill=(147,160,192))
 d.text((84,552),"thegan.klauslochmann.com",font=ImageFont.truetype(FM,28),fill=(78,224,192))
 im.save(os.path.join(OUT,"og.png"),optimize=True)
 print("built",os.listdir(OUT))
