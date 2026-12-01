@@ -34,6 +34,29 @@ fn env_secs(key: &str, default: u64) -> u64 {
         .unwrap_or(default)
 }
 
+/// Extra attempts after a transient failure. Override with `THEGAN_RETRIES`.
+fn retries() -> u32 {
+    env::var("THEGAN_RETRIES")
+        .ok()
+        .and_then(|v| v.parse::<u32>().ok())
+        .unwrap_or(1)
+}
+
+fn keepalive_secs() -> u64 {
+    env_secs("THEGAN_TCP_KEEPALIVE", 30)
+}
+
+/// A 4xx (other than 408/429) is the caller's fault — do not retry it.
+fn is_retryable(err: &str) -> bool {
+    if let Some(rest) = err.strip_prefix("openrouter ") {
+        let code: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if let Ok(code) = code.parse::<u16>() {
+            return code == 408 || code == 429 || code >= 500;
+        }
+    }
+    true
+}
+
 /// One chat message. The `Option` fields map onto the OpenAI-compatible wire
 /// format; absent fields are omitted rather than sent as `null`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -113,6 +136,7 @@ impl Provider {
         // `stream_complete`.
         let client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(15))
+            .tcp_keepalive(Duration::from_secs(keepalive_secs()))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
         Self {
@@ -122,8 +146,31 @@ impl Provider {
         }
     }
 
-    /// Perform one blocking completion. Returns the assistant message and usage.
+    /// Perform one completion, retrying a transient failure (up to
+    /// `THEGAN_RETRIES` times).
     pub async fn complete(
+        &self,
+        messages: &[Message],
+        tools: &[Value],
+    ) -> Result<(Message, Usage), String> {
+        let attempts = retries() + 1;
+        let mut last = String::new();
+        for i in 1..=attempts {
+            match self.complete_once(messages, tools).await {
+                Ok(v) => return Ok(v),
+                Err(e) => {
+                    last = e;
+                    if i == attempts || !is_retryable(&last) {
+                        return Err(last);
+                    }
+                    crate::info!("completion failed ({last}); retrying {i}");
+                }
+            }
+        }
+        Err(last)
+    }
+
+    async fn complete_once(
         &self,
         messages: &[Message],
         tools: &[Value],
@@ -166,12 +213,42 @@ impl Provider {
         Ok((choice.message, usage))
     }
 
-    /// Streaming completion. `on_text` is called for every content delta.
-    pub async fn stream_complete(
+    /// Streaming completion, retrying once when nothing was emitted yet (so a
+    /// transient stall never duplicates already-shown text). `on_text` is
+    /// called for every content delta.
+    pub async fn stream_complete<F: FnMut(&str) + Send>(
         &self,
         messages: &[Message],
         tools: &[Value],
-        mut on_text: impl FnMut(&str),
+        mut on_text: F,
+    ) -> Result<(Message, Usage), String> {
+        let attempts = retries() + 1;
+        let mut last = String::new();
+        for i in 1..=attempts {
+            let mut emitted = false;
+            let mut sink = |s: &str| {
+                emitted = true;
+                on_text(s);
+            };
+            match self.stream_once(messages, tools, &mut sink).await {
+                Ok(v) => return Ok(v),
+                Err(e) => {
+                    last = e;
+                    if emitted || i == attempts || !is_retryable(&last) {
+                        return Err(last);
+                    }
+                    crate::info!("stream failed ({last}); retrying {i}");
+                }
+            }
+        }
+        Err(last)
+    }
+
+    async fn stream_once(
+        &self,
+        messages: &[Message],
+        tools: &[Value],
+        on_text: &mut (dyn FnMut(&str) + Send),
     ) -> Result<(Message, Usage), String> {
         let mut body = serde_json::json!({
             "model": self.model,

@@ -27,7 +27,12 @@ be: a small, loyal helper.
 - **Replies stream.** The model's text is edited into the Telegram message as
   it arrives, throttled to about one edit per second; the final answer is
   written in one last edit. A "typing…" indicator is refreshed for as long as
-  the turn runs.
+  the turn runs, and the placeholder shows the running tool call (`⚙ bash …`).
+- **One turn at a time, but never blocked.** A model turn runs in its own task,
+  so the poll loop keeps answering: commands — above all `/stop` — take effect
+  immediately even while a turn is in flight or the model stream stalls.
+  The model client has connect/read deadlines, a per-chunk stall timeout and one
+  retry, so a hung provider can never wedge the bot.
 - **System prompt shaped like Pi's.** Identity + tools + rules + working
   directory, following the structure of Pi's `system-prompt.ts` but toned for a
   chat assistant that should act on the machine rather than answer abstractly.
@@ -59,6 +64,8 @@ key, one model string.
 | `THEGAN_BASH_TIMEOUT` | no | `60` (seconds) |
 | `THEGAN_HTTP_TIMEOUT` | no | `120` (seconds; non-streaming request deadline) |
 | `THEGAN_STREAM_STALL` | no | `60` (seconds; abort a stalled stream) |
+| `THEGAN_RETRIES` | no | `1` (extra attempts after a transient failure) |
+| `THEGAN_TCP_KEEPALIVE` | no | `30` (seconds) |
 | `THEGAN_LOG` | no | `info` (`quiet`/`info`/`debug`) |
 | `THEGAN_MEMORY` | no | `core+log` (`off`/`core`/`core+log`) |
 | `THEGAN_MEMORY_DIR` | no | `$XDG_DATA_HOME/thegan` |
@@ -119,6 +126,7 @@ token usage and tool result sizes. `THEGAN_LOG=quiet` keeps only errors.
 
 ### Chat commands
 
+- `/stop` — cancel the running turn immediately (works mid-turn).
 - `/new` — start a fresh session. The history is dropped, but durable facts are
   distilled into memory in the background first. `/new forget` skips that and
   just clears everything.

@@ -3,14 +3,20 @@
 //! Long-poll `getUpdates`, reply with `sendMessage`. Replies stream: a
 //! placeholder message is edited as model tokens arrive, then finalized.
 //! Hand-rolled against the Bot API — no SDK.
+//!
+//! A model turn runs in its own task, so the poll loop stays responsive:
+//! commands — above all `/stop` — take effect immediately even while a turn is
+//! in flight. One turn runs at a time.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use serde_json::json;
 use tokio::signal::unix::{signal, SignalKind};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch, Mutex};
+use tokio::task::JoinHandle;
 
 use crate::agent::Agent;
 use crate::config::Config;
@@ -44,12 +50,18 @@ struct Chat {
     id: i64,
 }
 
+/// A turn (or compaction) running in the background, cancellable via `/stop`.
+struct Running {
+    stop: watch::Sender<bool>,
+    handle: JoinHandle<()>,
+}
+
 fn base(cfg: &Config) -> String {
     format!("https://api.telegram.org/bot{}", cfg.telegram_token)
 }
 
 /// Run the long-poll loop forever.
-pub async fn serve(cfg: &Config, agent: &mut Agent) -> Result<(), String> {
+pub async fn serve(cfg: &Config, agent: Agent) -> Result<(), String> {
     let client = reqwest::Client::new();
     set_commands(&client, cfg).await;
 
@@ -78,19 +90,14 @@ pub async fn serve(cfg: &Config, agent: &mut Agent) -> Result<(), String> {
     );
     crate::info!("telegram updates from offset {offset}");
 
+    let agent = Arc::new(Mutex::new(agent));
+    let mut current: Option<Running> = None;
+
     loop {
         let url = format!("{}/getUpdates", base(cfg));
         let response = tokio::select! {
-            _ = sigterm.recv() => {
-                crate::info!("SIGTERM: distilling memory, then exiting");
-                agent.distill_on_shutdown().await;
-                return Ok(());
-            }
-            _ = sigint.recv() => {
-                crate::info!("SIGINT: distilling memory, then exiting");
-                agent.distill_on_shutdown().await;
-                return Ok(());
-            }
+            _ = sigterm.recv() => return shutdown(&client, &agent, &mut current).await,
+            _ = sigint.recv() => return shutdown(&client, &agent, &mut current).await,
             r = client
                 .post(&url)
                 .json(&json!({ "timeout": POLL_TIMEOUT, "offset": offset }))
@@ -133,6 +140,21 @@ pub async fn serve(cfg: &Config, agent: &mut Agent) -> Result<(), String> {
             let chat_id = message.chat.id;
             crate::info!("← chat {chat_id}: {}", crate::log::snippet(&text, 200));
 
+            // `/stop` cancels the running turn immediately — no lock, so it
+            // works even while a turn is mid-flight or the model stream hangs.
+            if is_command(&text, "stop") {
+                match current.take() {
+                    Some(r) => {
+                        let _ = r.stop.send(true);
+                        crate::info!("/stop: cancelling running turn");
+                    }
+                    None => {
+                        let _ = send_message_id(&client, cfg, chat_id, "Nothing is running.").await;
+                    }
+                }
+                continue;
+            }
+
             // `/new` starts a fresh session: drop the history, keep the
             // prompt and profile. By default the dropped tail is distilled for
             // durable memory in the background; `/new forget` skips that.
@@ -142,59 +164,42 @@ pub async fn serve(cfg: &Config, agent: &mut Agent) -> Result<(), String> {
                     .nth(1)
                     .map(|a| a.eq_ignore_ascii_case("forget"))
                     .unwrap_or(false);
-                let dropped = agent.reset(!forget);
-                crate::info!("/new forget={forget}: {dropped} messages dropped");
-                let reply = if forget {
-                    format!("New session. History cleared ({dropped} messages dropped, nothing remembered).")
-                } else {
-                    format!("New session. History cleared ({dropped} messages dropped; durable facts distilled in the background).")
-                };
-                if let Err(e) = send_message_id(&client, cfg, chat_id, &reply).await {
-                    crate::error!("could not confirm /new: {e}");
-                }
-                continue;
-            }
-
-            // `/compact` compresses the history on demand.
-            if is_command(&text, "compact") {
-                let typing = tokio::spawn(typing_loop(cfg.clone(), client.clone(), chat_id));
-                let outcome = agent.compact_now().await;
-                typing.abort();
-                let reply = match outcome {
-                    Ok((before, after)) if after < before => {
-                        format!("Compacted: {before} → {after} messages.")
+                let reply = match agent.try_lock() {
+                    Ok(mut a) => {
+                        let dropped = a.reset(!forget);
+                        crate::info!("/new forget={forget}: {dropped} messages dropped");
+                        if forget {
+                            format!("New session. History cleared ({dropped} messages dropped, nothing remembered).")
+                        } else {
+                            format!("New session. History cleared ({dropped} messages dropped; durable facts distilled in the background).")
+                        }
                     }
-                    Ok(_) => "Nothing to compact yet (history is already short).".to_string(),
-                    Err(e) => format!("compaction failed: {e}"),
+                    Err(_) => busy().to_string(),
                 };
-                if let Err(e) = send_message_id(&client, cfg, chat_id, &reply).await {
-                    crate::error!("could not confirm /compact: {e}");
-                } else {
-                    crate::info!("/compact: {reply}");
-                }
+                let _ = send_message_id(&client, cfg, chat_id, &reply).await;
                 continue;
             }
 
             // `/memory` shows the curated profile and log statistics.
             if is_command(&text, "memory") {
-                let reply = agent.memory_status();
-                if let Err(e) = send_message_id(&client, cfg, chat_id, &reply).await {
-                    crate::error!("could not confirm /memory: {e}");
-                }
+                let reply = match agent.try_lock() {
+                    Ok(a) => a.memory_status(),
+                    Err(_) => busy().to_string(),
+                };
+                let _ = send_message_id(&client, cfg, chat_id, &reply).await;
                 continue;
             }
 
             // `/remember <text>` appends a durable fact to the log.
             if is_command(&text, "remember") {
                 let arg = command_arg(&text);
-                let reply = if agent.memory_off() {
-                    "Memory is disabled (THEGAN_MEMORY=off).".to_string()
-                } else if arg.is_empty() {
-                    "usage: /remember <text>".to_string()
-                } else {
-                    agent
-                        .remember(&arg)
-                        .unwrap_or_else(|e| format!("error: {e}"))
+                let reply = match agent.try_lock() {
+                    Ok(a) if a.memory_off() => {
+                        "Memory is disabled (THEGAN_MEMORY=off).".to_string()
+                    }
+                    Ok(_) if arg.is_empty() => "usage: /remember <text>".to_string(),
+                    Ok(a) => a.remember(&arg).unwrap_or_else(|e| format!("error: {e}")),
+                    Err(_) => busy().to_string(),
                 };
                 let _ = send_message_id(&client, cfg, chat_id, &reply).await;
                 continue;
@@ -203,12 +208,13 @@ pub async fn serve(cfg: &Config, agent: &mut Agent) -> Result<(), String> {
             // `/forget <id|text>` removes matching log entries.
             if is_command(&text, "forget") {
                 let arg = command_arg(&text);
-                let reply = if agent.memory_off() {
-                    "Memory is disabled (THEGAN_MEMORY=off).".to_string()
-                } else if arg.is_empty() {
-                    "usage: /forget <id|text>".to_string()
-                } else {
-                    agent.forget(&arg).unwrap_or_else(|e| format!("error: {e}"))
+                let reply = match agent.try_lock() {
+                    Ok(a) if a.memory_off() => {
+                        "Memory is disabled (THEGAN_MEMORY=off).".to_string()
+                    }
+                    Ok(_) if arg.is_empty() => "usage: /forget <id|text>".to_string(),
+                    Ok(a) => a.forget(&arg).unwrap_or_else(|e| format!("error: {e}")),
+                    Err(_) => busy().to_string(),
                 };
                 let _ = send_message_id(&client, cfg, chat_id, &reply).await;
                 continue;
@@ -217,72 +223,171 @@ pub async fn serve(cfg: &Config, agent: &mut Agent) -> Result<(), String> {
             // `/promote <id>` stages a log entry for the curated profile.
             if is_command(&text, "promote") {
                 let arg = command_arg(&text);
-                let reply = if agent.memory_off() {
-                    "Memory is disabled (THEGAN_MEMORY=off).".to_string()
-                } else if arg.is_empty() {
-                    "usage: /promote <id>".to_string()
-                } else {
-                    agent
-                        .promote(&arg)
-                        .unwrap_or_else(|e| format!("error: {e}"))
+                let reply = match agent.try_lock() {
+                    Ok(a) if a.memory_off() => {
+                        "Memory is disabled (THEGAN_MEMORY=off).".to_string()
+                    }
+                    Ok(_) if arg.is_empty() => "usage: /promote <id>".to_string(),
+                    Ok(a) => a.promote(&arg).unwrap_or_else(|e| format!("error: {e}")),
+                    Err(_) => busy().to_string(),
                 };
                 let _ = send_message_id(&client, cfg, chat_id, &reply).await;
                 continue;
             }
 
-            let msg_id = match send_message_id(&client, cfg, chat_id, "…").await {
-                Ok(id) => id,
-                Err(e) => {
-                    crate::error!("could not open reply message: {e}");
-                    continue;
-                }
+            // A model turn (or `/compact`) runs concurrently — one at a time.
+            if current.as_ref().is_some_and(|r| !r.handle.is_finished()) {
+                let _ = send_message_id(&client, cfg, chat_id, busy()).await;
+                continue;
+            }
+            let (stop_tx, stop_rx) = watch::channel(false);
+            let handle = if is_command(&text, "compact") {
+                tokio::spawn(run_compact(
+                    cfg.clone(),
+                    client.clone(),
+                    agent.clone(),
+                    chat_id,
+                    stop_rx,
+                ))
+            } else {
+                tokio::spawn(run_turn(
+                    cfg.clone(),
+                    client.clone(),
+                    agent.clone(),
+                    chat_id,
+                    text,
+                    stop_rx,
+                ))
             };
-
-            let started = Instant::now();
-
-            // Show "typing…" for as long as the turn runs; abort it once done.
-            let typing = tokio::spawn(typing_loop(cfg.clone(), client.clone(), chat_id));
-
-            let (tx, rx) = mpsc::channel::<String>(64);
-            let editor = tokio::spawn(edit_loop(cfg.clone(), client.clone(), chat_id, msg_id, rx));
-
-            // Two kinds of updates share the placeholder message: the answer as
-            // it streams, and a short "⚙ tool …" line while a tool runs.
-            let mut snapshot = String::new();
-            let tx_text = tx.clone();
-            let tx_tool = tx.clone();
-            drop(tx);
-            let result = agent
-                .run_turn_stream(
-                    &text,
-                    |delta| {
-                        snapshot.push_str(delta);
-                        let _ = tx_text.try_send(snapshot.clone());
-                    },
-                    |label| {
-                        let _ = tx_tool.try_send(format!("⚙ {label}"));
-                    },
-                )
-                .await;
-
-            typing.abort();
-            let _ = editor.await;
-
-            let reply = result.unwrap_or_else(|e| {
-                crate::error!("turn failed: {e}");
-                format!("error: {e}")
+            current = Some(Running {
+                stop: stop_tx,
+                handle,
             });
+        }
+    }
+}
+
+/// Standard reply when a turn is in flight and the request needs the agent.
+fn busy() -> &'static str {
+    "Busy — a turn is running. Send /stop to cancel it."
+}
+
+/// On SIGTERM/SIGINT: cancel any running turn (bounded), then distill memory.
+async fn shutdown(
+    client: &reqwest::Client,
+    agent: &Arc<Mutex<Agent>>,
+    current: &mut Option<Running>,
+) -> Result<(), String> {
+    let _ = client;
+    crate::info!("signal: stopping turn and distilling memory");
+    if let Some(r) = current.take() {
+        let _ = r.stop.send(true);
+        let _ = tokio::time::timeout(Duration::from_secs(5), r.handle).await;
+    }
+    let mut a = agent.lock().await;
+    a.distill_on_shutdown().await;
+    Ok(())
+}
+
+/// One streamed model turn, in the background. Cancellable via `stop`.
+async fn run_turn(
+    cfg: Config,
+    client: reqwest::Client,
+    agent: Arc<Mutex<Agent>>,
+    chat_id: i64,
+    text: String,
+    mut stop: watch::Receiver<bool>,
+) {
+    let msg_id = match send_message_id(&client, &cfg, chat_id, "…").await {
+        Ok(id) => id,
+        Err(e) => {
+            crate::error!("could not open reply message: {e}");
+            return;
+        }
+    };
+
+    let started = Instant::now();
+    let typing = tokio::spawn(typing_loop(cfg.clone(), client.clone(), chat_id));
+    let (tx, rx) = mpsc::channel::<String>(64);
+    let editor = tokio::spawn(edit_loop(cfg.clone(), client.clone(), chat_id, msg_id, rx));
+
+    // Two kinds of updates share the placeholder message: the answer as it
+    // streams, and a short "⚙ tool …" line while a tool runs.
+    let mut snapshot = String::new();
+    let tx_text = tx.clone();
+    let tx_tool = tx.clone();
+    drop(tx);
+
+    let mut a = agent.lock().await;
+    let outcome = tokio::select! {
+        r = a.run_turn_stream(
+            &text,
+            |delta| {
+                snapshot.push_str(delta);
+                let _ = tx_text.try_send(snapshot.clone());
+            },
+            |label| {
+                let _ = tx_tool.try_send(format!("⚙ {label}"));
+            },
+        ) => Some(r),
+        _ = stop.changed() => None,
+    };
+    drop(a);
+
+    typing.abort();
+    let _ = editor.await;
+
+    let reply = match outcome {
+        None => {
+            crate::info!("turn cancelled by /stop");
+            "⏹ Stopped.".to_string()
+        }
+        Some(Ok(reply)) => {
             crate::info!(
                 "✓ replied {} chars in {:.1}s",
                 reply.chars().count(),
                 started.elapsed().as_secs_f64()
             );
             crate::info!("↩ {reply}");
-            if let Err(e) = finalize(&client, cfg, chat_id, msg_id, &reply).await {
-                crate::error!("could not finalize reply: {e}");
-            }
+            reply
         }
+        Some(Err(e)) => {
+            crate::error!("turn failed: {e}");
+            format!("error: {e}")
+        }
+    };
+    if let Err(e) = finalize(&client, &cfg, chat_id, msg_id, &reply).await {
+        crate::error!("could not finalize reply: {e}");
     }
+}
+
+/// `/compact` in the background (it makes a model call), cancellable via `stop`.
+async fn run_compact(
+    cfg: Config,
+    client: reqwest::Client,
+    agent: Arc<Mutex<Agent>>,
+    chat_id: i64,
+    mut stop: watch::Receiver<bool>,
+) {
+    let typing = tokio::spawn(typing_loop(cfg.clone(), client.clone(), chat_id));
+    let mut a = agent.lock().await;
+    let outcome = tokio::select! {
+        r = a.compact_now() => Some(r),
+        _ = stop.changed() => None,
+    };
+    drop(a);
+    typing.abort();
+
+    let reply = match outcome {
+        None => "⏹ Stopped.".to_string(),
+        Some(Ok((before, after))) if after < before => {
+            format!("Compacted: {before} → {after} messages.")
+        }
+        Some(Ok(_)) => "Nothing to compact yet (history is already short).".to_string(),
+        Some(Err(e)) => format!("compaction failed: {e}"),
+    };
+    crate::info!("/compact: {reply}");
+    let _ = send_message_id(&client, &cfg, chat_id, &reply).await;
 }
 
 /// One-shot reply, used by `--once` jobs. No streaming.
@@ -304,6 +409,7 @@ async fn set_commands(client: &reqwest::Client, cfg: &Config) {
         .post(&url)
         .json(&json!({
             "commands": [
+                { "command": "stop", "description": "Cancel the running turn immediately" },
                 { "command": "new", "description": "New session (distills durable facts; add 'forget' to skip)" },
                 { "command": "compact", "description": "Compact the conversation history now" },
                 { "command": "memory", "description": "Show the curated memory profile" },

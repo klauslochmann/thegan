@@ -55,7 +55,7 @@ async fn run() -> Result<(), String> {
             let report = mem.curate(&provider).await?;
             crate::info!("memory: {report}");
         }
-        _ => telegram::serve(&cfg, &mut agent).await?,
+        _ => telegram::serve(&cfg, agent).await?,
     }
     Ok(())
 }

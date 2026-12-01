@@ -121,7 +121,7 @@ impl Agent {
     /// Like [`run_turn`], but forwards text deltas to `on_text` and a short
     /// label for every tool call ("bash …", "read …") to `on_tool`, as they
     /// happen — the Telegram layer uses it to show what is running.
-    pub async fn run_turn_stream<F: FnMut(&str), G: FnMut(&str)>(
+    pub async fn run_turn_stream<F: FnMut(&str) + Send, G: FnMut(&str) + Send>(
         &mut self,
         user_input: &str,
         mut on_text: F,
@@ -152,7 +152,7 @@ impl Agent {
 
     /// Handle one assistant message: either run its tool calls (returning
     /// `None`, so the loop continues) or finish with its text.
-    fn absorb(&mut self, msg: Message, on_tool: &mut dyn FnMut(&str)) -> Option<String> {
+    fn absorb(&mut self, msg: Message, on_tool: &mut (dyn FnMut(&str) + Send)) -> Option<String> {
         match msg.tool_calls.clone() {
             Some(calls) if !calls.is_empty() => {
                 self.history.push(msg);
