@@ -67,7 +67,7 @@ async fn run() -> Result<(), String> {
                 crate::info!("memory: no staged proposals; skipping curation");
                 return Ok(());
             }
-            let provider = agent::Provider::new(&cfg.openrouter_key, &cfg.model);
+            let provider = agent::Provider::new(cfg.api, &cfg.api_key, &cfg.model);
             let report = mem.curate(&provider).await?;
             crate::info!("memory: {report}");
         }

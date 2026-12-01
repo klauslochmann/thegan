@@ -1,0 +1,278 @@
+//! Google Gemini backend (`generativelanguage.googleapis.com`).
+//!
+//! Differences from the OpenAI shape that this adapter absorbs:
+//! - contents use roles `user` / `model` and `parts`;
+//! - the system prompt is a separate `systemInstruction`;
+//! - tools are `{functionDeclarations: [{name, description, parameters}]}`;
+//! - tool calls are `functionCall` parts and their results `functionResponse`
+//!   parts inside a *user* turn; Gemini has no call ids, so we synthesise them
+//!   (`call_0`, …) and resolve the function name back from the history.
+
+use std::collections::HashMap;
+
+use serde_json::{json, Value};
+
+use super::{env_str, Backend, FunctionCall, Message, StreamState, ToolCall, Usage};
+
+const GOOGLE_BASE: &str = "https://generativelanguage.googleapis.com/v1beta/models";
+
+pub(crate) struct Google {
+    key: String,
+    model: String,
+    base: String,
+    max_tokens: Option<u64>,
+}
+
+impl Google {
+    pub fn new(key: &str, model: &str) -> Self {
+        // Only send `maxOutputTokens` when explicitly configured.
+        let max_tokens = std::env::var("THEGAN_MAX_TOKENS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .filter(|&v| v > 0);
+        Self {
+            key: key.into(),
+            model: model.into(),
+            base: env_str("THEGAN_GOOGLE_URL", GOOGLE_BASE),
+            max_tokens,
+        }
+    }
+}
+
+/// Canonical tools (OpenAI shape) to Gemini's function declarations.
+fn convert_tools(tools: &[Value]) -> Vec<Value> {
+    tools
+        .iter()
+        .filter_map(|t| {
+            let f = t.get("function")?;
+            Some(json!({
+                "name": f.get("name")?,
+                "description": f.get("description").cloned().unwrap_or(json!("")),
+                "parameters": f
+                    .get("parameters")
+                    .cloned()
+                    .unwrap_or(json!({"type": "object", "properties": {}})),
+            }))
+        })
+        .collect()
+}
+
+impl Backend for Google {
+    fn label(&self) -> &'static str {
+        "google"
+    }
+
+    fn url(&self, stream: bool) -> String {
+        if stream {
+            format!("{}/{}:streamGenerateContent?alt=sse", self.base, self.model)
+        } else {
+            format!("{}/{}:generateContent", self.base, self.model)
+        }
+    }
+
+    fn auth(&self, rb: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        rb.header("x-goog-api-key", &self.key)
+    }
+
+    fn body(&self, messages: &[Message], tools: &[Value], _stream: bool) -> Value {
+        let mut system = String::new();
+        let mut contents: Vec<Value> = Vec::new();
+        // id -> function name, so a tool result can be reported back by name.
+        let mut names: HashMap<String, String> = HashMap::new();
+        // Consecutive tool results must share one user turn.
+        let mut merging_tool_results = false;
+
+        for m in messages {
+            match m.role.as_str() {
+                "system" => {
+                    if let Some(c) = &m.content {
+                        if !system.is_empty() {
+                            system.push_str("\n\n");
+                        }
+                        system.push_str(c);
+                    }
+                }
+                "assistant" => {
+                    merging_tool_results = false;
+                    let mut parts: Vec<Value> = Vec::new();
+                    if let Some(c) = &m.content {
+                        if !c.is_empty() {
+                            parts.push(json!({"text": c}));
+                        }
+                    }
+                    if let Some(calls) = &m.tool_calls {
+                        for tc in calls {
+                            names.insert(tc.id.clone(), tc.function.name.clone());
+                            let args: Value = serde_json::from_str(&tc.function.arguments)
+                                .unwrap_or_else(|_| json!({}));
+                            parts.push(json!({
+                                "functionCall": { "name": tc.function.name, "args": args }
+                            }));
+                        }
+                    }
+                    contents.push(json!({"role": "model", "parts": parts}));
+                }
+                "tool" => {
+                    let name = m
+                        .tool_call_id
+                        .as_ref()
+                        .and_then(|id| names.get(id))
+                        .cloned()
+                        .unwrap_or_else(|| "unknown".into());
+                    let part = json!({
+                        "functionResponse": {
+                            "name": name,
+                            "response": { "result": m.content.clone().unwrap_or_default() }
+                        }
+                    });
+                    if merging_tool_results {
+                        if let Some(last) = contents.last_mut() {
+                            if let Some(arr) = last["parts"].as_array_mut() {
+                                arr.push(part);
+                                continue;
+                            }
+                        }
+                    }
+                    contents.push(json!({"role": "user", "parts": [part]}));
+                    merging_tool_results = true;
+                }
+                _ => {
+                    merging_tool_results = false;
+                    contents.push(json!({
+                        "role": "user",
+                        "parts": [{"text": m.content.clone().unwrap_or_default()}]
+                    }));
+                }
+            }
+        }
+
+        let mut body = json!({ "contents": contents });
+        if !system.is_empty() {
+            body["systemInstruction"] = json!({ "parts": [{ "text": system }] });
+        }
+        if !tools.is_empty() {
+            body["tools"] = json!([{ "functionDeclarations": convert_tools(tools) }]);
+        }
+        if let Some(mt) = self.max_tokens {
+            body["generationConfig"] = json!({ "maxOutputTokens": mt });
+        }
+        body
+    }
+
+    fn parse(&self, v: Value) -> Result<(Message, Usage), String> {
+        let cand = v
+            .pointer("/candidates/0")
+            .cloned()
+            .ok_or_else(|| "empty candidates array".to_string())?;
+        let parts = cand
+            .pointer("/content/parts")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        let mut content = String::new();
+        let mut tool_calls = Vec::new();
+        for p in parts {
+            if let Some(t) = p.get("text").and_then(Value::as_str) {
+                content.push_str(t);
+            }
+            if let Some(fc) = p.get("functionCall") {
+                let name = fc.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+                let args = fc.get("args").cloned().unwrap_or_else(|| json!({}));
+                tool_calls.push(ToolCall {
+                    id: format!("call_{}", tool_calls.len()),
+                    kind: "function".into(),
+                    function: FunctionCall {
+                        name,
+                        arguments: args.to_string(),
+                    },
+                });
+            }
+        }
+        let message = Message {
+            role: "assistant".into(),
+            content: if content.is_empty() {
+                None
+            } else {
+                Some(content)
+            },
+            tool_calls: if tool_calls.is_empty() {
+                None
+            } else {
+                Some(tool_calls)
+            },
+            tool_call_id: None,
+        };
+        Ok((message, usage_from(&v)))
+    }
+
+    fn stream_event(
+        &self,
+        data: &str,
+        st: &mut StreamState,
+        on_text: &mut (dyn FnMut(&str) + Send),
+    ) -> Result<(), String> {
+        let v: Value =
+            serde_json::from_str(data).map_err(|e| format!("bad stream chunk: {e}"))?;
+        if let Some(err) = v.get("error") {
+            let msg = err
+                .get("message")
+                .and_then(Value::as_str)
+                .map(String::from)
+                .unwrap_or_else(|| err.to_string());
+            return Err(format!("google stream error: {msg}"));
+        }
+        if v.get("usageMetadata").is_some() {
+            st.usage = usage_from(&v);
+        }
+        let Some(cand) = v.pointer("/candidates/0") else {
+            return Ok(());
+        };
+        if let Some(fr) = cand.get("finishReason").and_then(Value::as_str) {
+            st.finish = Some(fr.into());
+        }
+        if let Some(parts) = cand.pointer("/content/parts").and_then(Value::as_array) {
+            for p in parts {
+                if let Some(t) = p.get("text").and_then(Value::as_str) {
+                    if !t.is_empty() {
+                        st.content.push_str(t);
+                        on_text(t);
+                    }
+                }
+                if let Some(fc) = p.get("functionCall") {
+                    let idx = st.tool_calls.len();
+                    let a = st.tool(idx);
+                    a.id = format!("call_{idx}");
+                    a.kind = "function".into();
+                    a.name = fc.get("name").and_then(Value::as_str).unwrap_or("").into();
+                    a.arguments = fc
+                        .get("args")
+                        .cloned()
+                        .unwrap_or_else(|| json!({}))
+                        .to_string();
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn usage_from(v: &Value) -> Usage {
+    let p = v
+        .pointer("/usageMetadata/promptTokenCount")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let c = v
+        .pointer("/usageMetadata/candidatesTokenCount")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let t = v
+        .pointer("/usageMetadata/totalTokenCount")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    Usage {
+        prompt_tokens: p,
+        completion_tokens: c,
+        total_tokens: if t > 0 { t } else { p + c },
+        cost: 0.0,
+    }
+}

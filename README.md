@@ -36,9 +36,9 @@ be: a small, loyal helper.
 - **Status footer.** Every finished turn ends with a plain-text status block,
   no emoji: provider and model on the first line, then host, a context-fill
   bar (`[####------]`), used/budget tokens, duration, model calls and the
-  turn's cost in USD — taken straight from OpenRouter's usage report
-  (`usage.include`), not guessed. `THEGAN_PRICE_IN`/`THEGAN_PRICE_OUT` remain
-  only as an offline fallback if the API omits a cost. Disable with
+  turn's cost in USD — from the provider's usage report (OpenRouter returns a
+  cost directly; the others need `THEGAN_PRICE_IN`/`THEGAN_PRICE_OUT`), not
+  guessed. Disable with
   `THEGAN_STATUS=off`.
 - **One turn at a time, but never blocked.** A model turn runs in its own task,
   so the poll loop keeps answering: commands — above all `/stop` — take effect
@@ -59,18 +59,38 @@ The two things it does more than "minimal": it **compacts** the history with an
 extra model call once the context grows large, and it **distills** durable
 memory at the same moments — both cheap, both bounded.
 
-## Provider
+## Providers
 
-`thegan` talks to **OpenRouter only** (`https://openrouter.ai/api/v1`). One API
-key, one model string.
+`thegan` speaks to four vendors. Pick one with `THEGAN_PROVIDER` (default
+`openrouter`) and set that vendor's key:
+
+| `THEGAN_PROVIDER` | Key env var | Endpoint | Example model |
+| --- | --- | --- | --- |
+| `openrouter` (default) | `OPENROUTER_API_KEY` | `openrouter.ai/api/v1/chat/completions` | `deepseek/deepseek-v4.1-flash` |
+| `openai` | `OPENAI_API_KEY` | `api.openai.com/v1/chat/completions` | `gpt-4o-mini` |
+| `anthropic` | `ANTHROPIC_API_KEY` | `api.anthropic.com/v1/messages` | `claude-sonnet-4-5` |
+| `google` | `GOOGLE_API_KEY` or `GEMINI_API_KEY` | `generativelanguage.googleapis.com/v1beta` | `gemini-2.5-flash` |
+
+The agent speaks one internal shape (OpenAI-style messages plus function
+tools); each vendor's request, response and streaming format is translated in
+`src/agent/provider/`. Tool calling, streaming and the status footer behave the
+same for all four. Endpoints can be pointed at a proxy or a mock with
+`THEGAN_OPENROUTER_URL`, `THEGAN_OPENAI_URL`, `THEGAN_ANTHROPIC_URL` or
+`THEGAN_GOOGLE_URL`; Anthropic's required `max_tokens` is `THEGAN_MAX_TOKENS`
+(default 4096).
 
 ## Configuration (environment)
 
 | Variable | Required | Default |
 | --- | --- | --- |
 | `TELEGRAM_TOKEN` | yes | — |
-| `OPENROUTER_API_KEY` | yes | — |
+| `THEGAN_PROVIDER` | no | `openrouter` (`openrouter`/`openai`/`anthropic`/`google`) |
+| `OPENROUTER_API_KEY` | yes for `openrouter` | — |
+| `OPENAI_API_KEY` | yes for `openai` | — |
+| `ANTHROPIC_API_KEY` | yes for `anthropic` | — |
+| `GOOGLE_API_KEY` / `GEMINI_API_KEY` | yes for `google` | — |
 | `THEGAN_MODEL` | no | `deepseek/deepseek-v4.1-flash` |
+| `THEGAN_MAX_TOKENS` | no | `4096` (Anthropic requires it; Gemini uses it when set) |
 | `THEGAN_CHAT` | yes (unless `THEGAN_ALLOW_ANY=1`) | — (a malformed value is a startup error) |
 | `THEGAN_ALLOW_ANY` | no | `0` (`1` lets any chat use the bot — dangerous) |
 | `THEGAN_MAX_AGE` | no | `600` (seconds; older Telegram messages are dropped) |

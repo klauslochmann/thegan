@@ -63,7 +63,10 @@ Rules:
 #[derive(Debug, Clone)]
 pub struct Config {
     pub telegram_token: String,
-    pub openrouter_key: String,
+    /// Which vendor API to talk to (`THEGAN_PROVIDER`).
+    pub api: crate::agent::Api,
+    /// API key for `api` (vendor-specific env var).
+    pub api_key: String,
     pub model: String,
     pub allowed_chat: Option<i64>,
     pub system_prompt: String,
@@ -110,12 +113,13 @@ impl Config {
     pub fn from_env() -> Result<Self, String> {
         let telegram_token =
             env::var("TELEGRAM_TOKEN").map_err(|_| "TELEGRAM_TOKEN is not set".to_string())?;
-        let openrouter_key = env::var("OPENROUTER_API_KEY")
-            .map_err(|_| "OPENROUTER_API_KEY is not set".to_string())?;
+        let api = crate::agent::Api::from_env()?;
+        let api_key = api.api_key()?;
 
         Ok(Self {
             telegram_token,
-            openrouter_key,
+            api,
+            api_key,
             model: env::var("THEGAN_MODEL").unwrap_or_else(|_| DEFAULT_MODEL.to_string()),
             allowed_chat: allowed_chat()?,
             system_prompt: env::var("THEGAN_PROMPT")

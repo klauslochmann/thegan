@@ -57,7 +57,7 @@ pub(crate) fn status_footer(stats: &crate::agent::TurnStats, cfg: &Config) -> Op
             line.push_str(" | $0.0000");
         }
     }
-    Some(format!("openrouter {}\n{}", stats.model, line))
+    Some(format!("{} {}\n{}", cfg.api.label(), stats.model, line))
 }
 
 /// Compact token counts: 812, 12.3k, 1.2m.
@@ -69,7 +69,7 @@ fn fmt_tokens(n: u64) -> String {
     }
 }
 
-/// Turn cost in USD: OpenRouter's own figure when present, otherwise derived
+/// Turn cost in USD: the provider's own figure when present, otherwise derived
 /// from optional `THEGAN_PRICE_IN` / `THEGAN_PRICE_OUT` (USD per million
 /// tokens). None when neither source yields a number.
 fn turn_cost(stats: &crate::agent::TurnStats) -> Option<f64> {
@@ -852,7 +852,7 @@ async fn summary_loop(
     if !enabled {
         return;
     }
-    let provider = crate::agent::Provider::new(&cfg.openrouter_key, &cfg.utility_model);
+    let provider = crate::agent::Provider::new(cfg.api, &cfg.api_key, &cfg.utility_model);
     let mut previous = String::new();
     let mut first = true;
     loop {

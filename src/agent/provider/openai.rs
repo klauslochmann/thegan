@@ -1,0 +1,224 @@
+//! OpenAI-compatible chat-completions backend.
+//!
+//! Serves both OpenRouter and OpenAI itself: the wire format is the same, they
+//! differ only in URL, authentication and a couple of optional fields.
+
+use serde::Deserialize;
+use serde_json::Value;
+
+use super::{env_str, Backend, Message, StreamState, ToolAccum, Usage};
+
+const OPENROUTER_URL: &str = "https://openrouter.ai/api/v1/chat/completions";
+const OPENAI_URL: &str = "https://api.openai.com/v1/chat/completions";
+
+pub(crate) struct OpenAi {
+    label: &'static str,
+    key: String,
+    model: String,
+    url: String,
+    /// OpenRouter accepts `usage: {"include": true}`; OpenAI rejects unknown
+    /// fields, so it is only sent for OpenRouter.
+    openrouter: bool,
+}
+
+impl OpenAi {
+    pub fn openrouter(key: &str, model: &str) -> Self {
+        Self {
+            label: "openrouter",
+            key: key.into(),
+            model: model.into(),
+            url: env_str("THEGAN_OPENROUTER_URL", OPENROUTER_URL),
+            openrouter: true,
+        }
+    }
+
+    pub fn openai(key: &str, model: &str) -> Self {
+        Self {
+            label: "openai",
+            key: key.into(),
+            model: model.into(),
+            url: env_str("THEGAN_OPENAI_URL", OPENAI_URL),
+            openrouter: false,
+        }
+    }
+}
+
+impl Backend for OpenAi {
+    fn label(&self) -> &'static str {
+        self.label
+    }
+
+    fn url(&self, _stream: bool) -> String {
+        self.url.clone()
+    }
+
+    fn auth(&self, rb: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+        rb.bearer_auth(&self.key)
+    }
+
+    fn body(&self, messages: &[Message], tools: &[Value], stream: bool) -> Value {
+        let mut body = serde_json::json!({
+            "model": self.model,
+            "messages": messages,
+        });
+        if stream {
+            body["stream"] = serde_json::json!(true);
+            body["stream_options"] = serde_json::json!({ "include_usage": true });
+        }
+        if self.openrouter {
+            body["usage"] = serde_json::json!({ "include": true });
+        }
+        if !tools.is_empty() {
+            body["tools"] = serde_json::json!(tools);
+        }
+        body
+    }
+
+    fn parse(&self, v: Value) -> Result<(Message, Usage), String> {
+        let parsed: ChatResponse = serde_json::from_value(v)
+            .map_err(|e| format!("bad response: {e}"))?;
+        let choice = parsed
+            .choices
+            .into_iter()
+            .next()
+            .ok_or("empty choices array")?;
+        let usage = parsed.usage.map(Usage::from).unwrap_or_default();
+        Ok((choice.message, usage))
+    }
+
+    fn stream_event(
+        &self,
+        data: &str,
+        st: &mut StreamState,
+        on_text: &mut (dyn FnMut(&str) + Send),
+    ) -> Result<(), String> {
+        let parsed: StreamChunk = match serde_json::from_str(data) {
+            Ok(p) => p,
+            Err(_) => {
+                // Mid-stream errors arrive as `{"error": {...}}` — surface them
+                // instead of silently producing an empty turn.
+                if let Ok(v) = serde_json::from_str::<Value>(data) {
+                    if let Some(err) = v.get("error") {
+                        let msg = err
+                            .get("message")
+                            .and_then(Value::as_str)
+                            .map(String::from)
+                            .unwrap_or_else(|| err.to_string());
+                        return Err(format!("{} stream error: {msg}", self.label));
+                    }
+                }
+                return Ok(());
+            }
+        };
+        if let Some(u) = parsed.usage {
+            st.usage = Usage::from(u);
+        }
+        for choice in parsed.choices {
+            if let Some(fr) = choice.finish_reason {
+                st.finish = Some(fr);
+            }
+            if let Some(text) = choice.delta.content {
+                if !text.is_empty() {
+                    st.content.push_str(&text);
+                    on_text(&text);
+                }
+            }
+            if let Some(tcs) = choice.delta.tool_calls {
+                for tc in tcs {
+                    let a: &mut ToolAccum = st.tool(tc.index as usize);
+                    if let Some(id) = tc.id {
+                        a.id = id;
+                    }
+                    if let Some(kind) = tc.kind {
+                        a.kind = kind;
+                    }
+                    if let Some(f) = tc.function {
+                        if let Some(name) = f.name {
+                            a.name.push_str(&name);
+                        }
+                        if let Some(args) = f.arguments {
+                            a.arguments.push_str(&args);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Deserialize)]
+struct ChatResponse {
+    choices: Vec<Choice>,
+    usage: Option<RawUsage>,
+}
+
+#[derive(Deserialize)]
+struct Choice {
+    message: Message,
+}
+
+#[derive(Deserialize)]
+struct RawUsage {
+    #[serde(default)]
+    prompt_tokens: u64,
+    #[serde(default)]
+    completion_tokens: u64,
+    #[serde(default)]
+    total_tokens: u64,
+    #[serde(default)]
+    cost: f64,
+}
+
+impl From<RawUsage> for Usage {
+    fn from(u: RawUsage) -> Self {
+        Self {
+            prompt_tokens: u.prompt_tokens,
+            completion_tokens: u.completion_tokens,
+            // Some upstreams omit the total; derive it so compaction still triggers.
+            total_tokens: if u.total_tokens > 0 {
+                u.total_tokens
+            } else {
+                u.prompt_tokens + u.completion_tokens
+            },
+            cost: u.cost,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct StreamChunk {
+    #[serde(default)]
+    choices: Vec<StreamChoice>,
+    usage: Option<RawUsage>,
+}
+
+#[derive(Deserialize)]
+struct StreamChoice {
+    #[serde(default)]
+    delta: Delta,
+    #[serde(default)]
+    finish_reason: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+struct Delta {
+    content: Option<String>,
+    tool_calls: Option<Vec<ToolCallDelta>>,
+}
+
+#[derive(Deserialize)]
+struct ToolCallDelta {
+    #[serde(default)]
+    index: u64,
+    id: Option<String>,
+    #[serde(rename = "type")]
+    kind: Option<String>,
+    function: Option<FunctionDelta>,
+}
+
+#[derive(Deserialize)]
+struct FunctionDelta {
+    name: Option<String>,
+    arguments: Option<String>,
+}

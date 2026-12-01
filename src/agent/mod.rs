@@ -3,7 +3,7 @@
 mod compact;
 mod provider;
 
-pub use provider::{Message, Provider};
+pub use provider::{Api, Message, Provider};
 
 use serde_json::Value;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -27,7 +27,7 @@ pub struct TurnStats {
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
     pub total_tokens: u64,
-    /// Sum of OpenRouter-reported cost for this turn, in USD.
+    /// Sum of provider-reported cost for this turn, in USD.
     pub cost: f64,
     pub elapsed_ms: u64,
 }
@@ -46,7 +46,8 @@ pub struct Agent {
 
 impl Agent {
     pub fn new(cfg: Config, tools: ToolRegistry) -> Self {
-        let provider = Provider::new(&cfg.openrouter_key, &cfg.model);
+        let provider = Provider::new(cfg.api, &cfg.api_key, &cfg.model);
+        crate::debug!("provider: {} / {}", provider.label(), cfg.model);
         let memory = Memory::new(cfg.memory.clone());
 
         // Pi's prompt carries the working directory; do the same so the model
