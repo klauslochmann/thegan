@@ -3,7 +3,7 @@
 mod compact;
 mod provider;
 
-pub use provider::{Api, Message, Provider};
+pub use provider::{Api, Content, Message, Part, Provider};
 
 use serde_json::Value;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -184,28 +184,64 @@ impl Agent {
     pub async fn run_turn_stream<F: FnMut(&str) + Send, G: FnMut(&str) + Send>(
         &mut self,
         user_input: &str,
+        on_text: F,
+        on_tool: G,
+        cancel: &AtomicBool,
+    ) -> Result<String, String> {
+        self.run_turn_stream_msg(Message::user(user_input), on_text, on_tool, cancel)
+            .await
+    }
+
+    /// As [`run_turn_stream`], taking a fully built user [`Message`] so the
+    /// Telegram layer can attach inline images and notes about saved files.
+    /// If the provider rejects image input (a text-only model), the images are
+    /// dropped once and the turn is retried on the text alone.
+    pub async fn run_turn_stream_msg<F: FnMut(&str) + Send, G: FnMut(&str) + Send>(
+        &mut self,
+        user: Message,
         mut on_text: F,
         mut on_tool: G,
         cancel: &AtomicBool,
     ) -> Result<String, String> {
         self.refresh_memory();
         self.last = None;
-        self.history.push(Message::user(user_input));
+        self.history.push(user);
         let specs = self.specs();
         let started = Instant::now();
         let mut stats = TurnStats {
             model: self.cfg.model.clone(),
             ..Default::default()
         };
+        // A text-only model rejects inline images; allow a single fallback.
+        let mut allow_vision_retry = true;
 
         for turn in 1..=self.cfg.max_turns {
             if cancel.load(Ordering::Relaxed) {
                 return Err(crate::telegram::STOPPED.into());
             }
-            let (msg, usage) = self
-                .provider
-                .stream_complete(&self.history, &specs, &mut on_text)
-                .await?;
+            let (msg, usage) = loop {
+                match self
+                    .provider
+                    .stream_complete(&self.history, &specs, &mut on_text)
+                    .await
+                {
+                    Ok(v) => break v,
+                    Err(e) => {
+                        if allow_vision_retry
+                            && looks_like_vision_error(&e)
+                            && last_user_has_images(&self.history)
+                        {
+                            crate::info!(
+                                "model rejected image input ({e}); retrying without images"
+                            );
+                            strip_user_images(&mut self.history);
+                            allow_vision_retry = false;
+                            continue;
+                        }
+                        return Err(e);
+                    }
+                }
+            };
             self.log_usage(turn, usage);
             stats.calls += 1;
             stats.context_tokens = usage.prompt_tokens;
@@ -256,7 +292,7 @@ impl Agent {
                 None
             }
             _ => {
-                let text = msg.content.clone().unwrap_or_default();
+                let text = msg.text_content();
                 self.history.push(msg);
                 Some(text)
             }
@@ -388,4 +424,29 @@ impl Agent {
             self.cfg.max_turns
         )
     }
+}
+
+/// True when the most recent user message carries inline images.
+fn last_user_has_images(history: &[Message]) -> bool {
+    history
+        .iter()
+        .rev()
+        .find(|m| m.role == "user")
+        .and_then(|m| m.content.as_ref())
+        .is_some_and(Content::has_images)
+}
+
+/// Drop the image parts from the most recent user message, keeping its text.
+fn strip_user_images(history: &mut [Message]) {
+    if let Some(m) = history.iter_mut().rev().find(|m| m.role == "user") {
+        if let Some(Content::Parts(parts)) = &mut m.content {
+            parts.retain(|p| matches!(p, Part::Text(_)));
+        }
+    }
+}
+
+/// Heuristic: does this provider error mean it cannot accept image input?
+fn looks_like_vision_error(err: &str) -> bool {
+    let e = err.to_ascii_lowercase();
+    e.contains("image") || e.contains("vision") || e.contains("modality")
 }

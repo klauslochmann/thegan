@@ -80,6 +80,14 @@ pub struct Config {
     pub summary_interval: u64,
     /// Delay before the first summary (`THEGAN_SUMMARY_FIRST`).
     pub summary_first: u64,
+    /// Directory where received attachments are saved (`THEGAN_UPLOAD_DIR`).
+    pub upload_dir: PathBuf,
+    /// Send image attachments to the model as inline vision content
+    /// (`THEGAN_VISION`, default on). When off, only the saved file path is
+    /// mentioned in the prompt.
+    pub vision: bool,
+    /// Largest attachment to download, in bytes (`THEGAN_MAX_UPLOAD_MB`).
+    pub max_upload_bytes: u64,
     /// Two-tier memory settings (core profile + episodic log).
     pub memory: MemoryConfig,
 }
@@ -130,6 +138,11 @@ impl Config {
                 .unwrap_or_else(|_| "google/gemma-4-26b-a4b-it".to_string()),
             summary_interval: env_usize("THEGAN_SUMMARY_INTERVAL", 15).max(5) as u64,
             summary_first: env_usize("THEGAN_SUMMARY_FIRST", 10).max(3) as u64,
+            upload_dir: env::var("THEGAN_UPLOAD_DIR")
+                .map(PathBuf::from)
+                .unwrap_or_else(|_| data_dir().join("thegan").join("uploads")),
+            vision: env_bool("THEGAN_VISION", true),
+            max_upload_bytes: env_usize("THEGAN_MAX_UPLOAD_MB", 20) as u64 * 1024 * 1024,
             memory: MemoryConfig::from_env(),
         })
     }

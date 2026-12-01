@@ -9,7 +9,7 @@
 
 use serde_json::{json, Value};
 
-use super::{env_str, env_u64, Backend, Message, StreamState, Usage};
+use super::{env_str, env_u64, Backend, Content, Message, Part, StreamState, Usage};
 
 const ANTHROPIC_URL: &str = "https://api.anthropic.com/v1/messages";
 const ANTHROPIC_VERSION: &str = "2023-06-01";
@@ -53,6 +53,26 @@ fn convert_tools(tools: &[Value]) -> Vec<Value> {
         .collect()
 }
 
+/// A user turn as Anthropic content blocks: text plus base64 images.
+fn user_blocks(content: Option<&Content>) -> Vec<Value> {
+    match content {
+        Some(Content::Parts(parts)) => parts
+            .iter()
+            .map(|p| match p {
+                Part::Text(t) => json!({"type": "text", "text": t}),
+                Part::Image { mime, data } => json!({
+                    "type": "image",
+                    "source": { "type": "base64", "media_type": mime, "data": data }
+                }),
+            })
+            .collect(),
+        other => vec![json!({
+            "type": "text",
+            "text": other.map(Content::text).unwrap_or_default()
+        })],
+    }
+}
+
 impl Backend for Anthropic {
     fn label(&self) -> &'static str {
         "anthropic"
@@ -77,17 +97,20 @@ impl Backend for Anthropic {
             match m.role.as_str() {
                 "system" => {
                     if let Some(c) = &m.content {
-                        if !system.is_empty() {
-                            system.push_str("\n\n");
+                        let text = c.text();
+                        if !text.is_empty() {
+                            if !system.is_empty() {
+                                system.push_str("\n\n");
+                            }
+                            system.push_str(&text);
                         }
-                        system.push_str(c);
                     }
                 }
                 "tool" => {
                     let block = json!({
                         "type": "tool_result",
                         "tool_use_id": m.tool_call_id.clone().unwrap_or_default(),
-                        "content": m.content.clone().unwrap_or_default(),
+                        "content": m.text_content(),
                     });
                     if merging_tool_results {
                         if let Some(last) = out.last_mut() {
@@ -104,8 +127,9 @@ impl Backend for Anthropic {
                     merging_tool_results = false;
                     let mut blocks: Vec<Value> = Vec::new();
                     if let Some(c) = &m.content {
-                        if !c.is_empty() {
-                            blocks.push(json!({"type": "text", "text": c}));
+                        let text = c.text();
+                        if !text.is_empty() {
+                            blocks.push(json!({"type": "text", "text": text}));
                         }
                     }
                     if let Some(calls) = &m.tool_calls {
@@ -126,7 +150,7 @@ impl Backend for Anthropic {
                     merging_tool_results = false;
                     out.push(json!({
                         "role": "user",
-                        "content": m.content.clone().unwrap_or_default(),
+                        "content": user_blocks(m.content.as_ref()),
                     }));
                 }
             }
@@ -186,7 +210,7 @@ impl Backend for Anthropic {
             content: if content.is_empty() {
                 None
             } else {
-                Some(content)
+                Some(Content::Text(content))
             },
             tool_calls: if tool_calls.is_empty() {
                 None
@@ -204,8 +228,7 @@ impl Backend for Anthropic {
         st: &mut StreamState,
         on_text: &mut (dyn FnMut(&str) + Send),
     ) -> Result<(), String> {
-        let v: Value =
-            serde_json::from_str(data).map_err(|e| format!("bad stream chunk: {e}"))?;
+        let v: Value = serde_json::from_str(data).map_err(|e| format!("bad stream chunk: {e}"))?;
         match v.get("type").and_then(Value::as_str).unwrap_or("") {
             "message_start" => {
                 if let Some(p) = v

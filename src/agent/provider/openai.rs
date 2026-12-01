@@ -75,8 +75,8 @@ impl Backend for OpenAi {
     }
 
     fn parse(&self, v: Value) -> Result<(Message, Usage), String> {
-        let parsed: ChatResponse = serde_json::from_value(v)
-            .map_err(|e| format!("bad response: {e}"))?;
+        let parsed: ChatResponse =
+            serde_json::from_value(v).map_err(|e| format!("bad response: {e}"))?;
         let choice = parsed
             .choices
             .into_iter()

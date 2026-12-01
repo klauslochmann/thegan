@@ -239,7 +239,7 @@ impl Memory {
             Message::user(&prompt),
         ];
         let (msg, _) = provider.complete(&request, &[]).await?;
-        let raw = msg.content.unwrap_or_default();
+        let raw = msg.text_content();
         let cleaned = extract_json(&raw).to_string();
         let parsed: DistillOut =
             serde_json::from_str(&cleaned).map_err(|e| format!("distill parse: {e}"))?;
@@ -343,7 +343,7 @@ impl Memory {
             Message::user(&prompt),
         ];
         let (msg, _) = provider.complete(&request, &[]).await?;
-        let raw = msg.content.unwrap_or_default();
+        let raw = msg.text_content();
         let mut new_core = strip_fences(&raw);
         if new_core.is_empty() {
             return Err("curation produced an empty profile; keeping the old one".into());
@@ -549,8 +549,8 @@ fn render_convo(msgs: &[Message]) -> String {
             continue;
         }
         if let Some(c) = &m.content {
-            if !c.trim().is_empty() {
-                out.push_str(&format!("{}: {}\n", m.role, c));
+            if !c.text().trim().is_empty() {
+                out.push_str(&format!("{}: {}\n", m.role, c.text()));
             }
         }
     }
@@ -721,7 +721,7 @@ mod tests {
         store::write_core(&dir, "## Identity\n- name is Klaus").unwrap();
         let m = Memory::new(cfg(dir.clone()));
         let msg = m.core_message().unwrap();
-        assert!(msg.content.unwrap().contains("name is Klaus"));
+        assert!(msg.text_content().contains("name is Klaus"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

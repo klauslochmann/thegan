@@ -20,7 +20,7 @@ use tokio::signal::unix::{signal, SignalKind};
 use tokio::sync::{mpsc, watch, Mutex};
 use tokio::task::JoinHandle;
 
-use crate::agent::Agent;
+use crate::agent::{Agent, Message, Part};
 use crate::config::Config;
 
 /// Plain-text status footer at the end of a turn: provider, model, context
@@ -125,14 +125,143 @@ struct Update {
 #[derive(Deserialize)]
 struct TgMessage {
     chat: Chat,
+    #[serde(default)]
     text: Option<String>,
     #[serde(default)]
+    caption: Option<String>,
+    #[serde(default)]
     date: i64,
+    #[serde(default)]
+    photo: Option<Vec<PhotoSize>>,
+    #[serde(default)]
+    document: Option<FileMeta>,
+    #[serde(default)]
+    audio: Option<FileMeta>,
+    #[serde(default)]
+    voice: Option<FileMeta>,
+    #[serde(default)]
+    video: Option<FileMeta>,
+    #[serde(default)]
+    video_note: Option<FileMeta>,
+    #[serde(default)]
+    sticker: Option<FileMeta>,
+}
+
+/// One rendition of a photo. Telegram sends several sizes, ascending.
+#[derive(Deserialize)]
+struct PhotoSize {
+    file_id: String,
+    #[serde(default)]
+    file_size: i64,
+}
+
+/// A generic Telegram file (document, audio, voice, video, …). Only the fields
+/// we care about are declared; the rest are ignored.
+#[derive(Deserialize)]
+struct FileMeta {
+    file_id: String,
+    #[serde(default)]
+    file_name: Option<String>,
+    #[serde(default)]
+    mime_type: Option<String>,
+    #[serde(default)]
+    file_size: i64,
 }
 
 #[derive(Deserialize)]
 struct Chat {
     id: i64,
+}
+
+/// How an attachment should be handled once fetched.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MediaKind {
+    /// Inline it as vision content (when `THEGAN_VISION` is on).
+    Image,
+    /// Save it and mention the path; the model reads it with its tools.
+    File,
+}
+
+/// A pending attachment: what to fetch and how to treat it.
+#[derive(Clone)]
+struct MediaRef {
+    file_id: String,
+    name: Option<String>,
+    mime: Option<String>,
+    size: i64,
+    kind: MediaKind,
+}
+
+impl TgMessage {
+    /// The one attachment to fetch: a photo, document, audio, voice, video or
+    /// sticker. Photos never carry a MIME type, so JPEG is assumed (Telegram's
+    /// format); image documents keep their declared type.
+    fn media(&self) -> Option<MediaRef> {
+        if let Some(photos) = &self.photo {
+            if let Some(p) = photos.iter().max_by_key(|p| p.file_size) {
+                return Some(MediaRef {
+                    file_id: p.file_id.clone(),
+                    name: None,
+                    mime: Some("image/jpeg".into()),
+                    size: p.file_size,
+                    kind: MediaKind::Image,
+                });
+            }
+        }
+        if let Some(d) = &self.document {
+            return Some(media_of(d, MediaKind::File));
+        }
+        if let Some(v) = &self.video {
+            return Some(media_of(v, MediaKind::File));
+        }
+        if let Some(v) = &self.audio {
+            return Some(media_of(v, MediaKind::File));
+        }
+        if let Some(v) = &self.voice {
+            return Some(MediaRef {
+                file_id: v.file_id.clone(),
+                name: v.file_name.clone(),
+                mime: v.mime_type.clone().or_else(|| Some("audio/ogg".into())),
+                size: v.file_size,
+                kind: MediaKind::File,
+            });
+        }
+        if let Some(v) = &self.video_note {
+            return Some(MediaRef {
+                file_id: v.file_id.clone(),
+                name: v.file_name.clone(),
+                mime: v.mime_type.clone().or_else(|| Some("video/mp4".into())),
+                size: v.file_size,
+                kind: MediaKind::File,
+            });
+        }
+        if let Some(s) = &self.sticker {
+            return Some(MediaRef {
+                file_id: s.file_id.clone(),
+                name: None,
+                mime: Some("image/webp".into()),
+                size: s.file_size,
+                kind: MediaKind::File,
+            });
+        }
+        None
+    }
+}
+
+/// Build a `MediaRef` from a file field, treating a declared image type as an
+/// inline-able image.
+fn media_of(f: &FileMeta, fallback: MediaKind) -> MediaRef {
+    let kind = match f.mime_type.as_deref() {
+        Some(m) if m.starts_with("image/") => MediaKind::Image,
+        _ => fallback,
+    };
+    MediaRef {
+        file_id: f.file_id.clone(),
+        name: f.file_name.clone(),
+        mime: f.mime_type.clone(),
+        size: f.file_size,
+        kind,
+    }
 }
 
 /// Aborts the wrapped task when dropped, so helper tasks (typing indicator,
@@ -175,11 +304,15 @@ struct Running {
 }
 
 fn base(cfg: &Config) -> String {
-    // Override for tests: point the client at a mock Bot API.
-    if let Ok(b) = std::env::var("THEGAN_API_BASE") {
-        return format!("{}/bot{}", b.trim_end_matches('/'), cfg.telegram_token);
-    }
-    format!("https://api.telegram.org/bot{}", cfg.telegram_token)
+    format!("{}/bot{}", api_root(), cfg.telegram_token)
+}
+
+/// Telegram API root (no token, no trailing slash). `THEGAN_API_BASE`
+/// overrides it, mostly to point tests at a mock.
+fn api_root() -> String {
+    std::env::var("THEGAN_API_BASE")
+        .map(|b| b.trim_end_matches('/').to_string())
+        .unwrap_or_else(|_| "https://api.telegram.org".to_string())
 }
 
 /// Telegram API client. A request timeout is essential: a hung `editMessageText`
@@ -192,9 +325,208 @@ fn api_client() -> reqwest::Client {
         .unwrap_or_else(|_| reqwest::Client::new())
 }
 
+/// Base URL for downloading a file by its `file_path` (Bot API `getFile`).
+/// Fetch one attachment and build the user turn for it. Images become
+/// multimodal content (when `THEGAN_VISION` is on); everything else — and any
+/// attachment when vision is off — yields a plain-text turn naming the saved
+/// file, which the model opens with its own tools. `Ok(None)` means the
+/// message carried nothing to act on. `root` is the Telegram API root.
+async fn user_message(
+    client: &reqwest::Client,
+    cfg: &Config,
+    root: &str,
+    m: &TgMessage,
+) -> Result<Option<Message>, String> {
+    let text = m.text.clone().filter(|t| !t.is_empty());
+    let caption = m.caption.clone().filter(|t| !t.is_empty());
+    let Some(media) = m.media() else {
+        return Ok(text.map(|t| Message::user(&t)));
+    };
+
+    let base_text = caption.or(text).unwrap_or_else(|| match media.kind {
+        MediaKind::Image => "(Bild empfangen)".to_string(),
+        MediaKind::File => "(Datei empfangen)".to_string(),
+    });
+
+    if media.size > 0 && media.size as u64 > cfg.max_upload_bytes {
+        return Err(format!(
+            "Datei ist zu groß ({} MB; Limit {} MB)",
+            media.size / 1_048_576,
+            cfg.max_upload_bytes / 1_048_576
+        ));
+    }
+
+    let (data, path) = download_attachment(client, cfg, root, &media).await?;
+    let mime = media
+        .mime
+        .clone()
+        .unwrap_or_else(|| "application/octet-stream".to_string());
+    let note = format!(
+        "\n\n[Anhang gespeichert: {} ({}, {} Bytes)]",
+        path.display(),
+        mime,
+        data.len()
+    );
+
+    if media.kind == MediaKind::Image && cfg.vision {
+        let parts = vec![
+            Part::Text(format!("{base_text}{note}")),
+            Part::Image {
+                mime,
+                data: base64_encode(&data),
+            },
+        ];
+        return Ok(Some(Message::user_parts(parts)));
+    }
+    Ok(Some(Message::user(&format!("{base_text}{note}"))))
+}
+
+/// Download an attachment via `getFile` and save it under the upload dir.
+/// Returns the raw bytes and the saved path.
+async fn download_attachment(
+    client: &reqwest::Client,
+    cfg: &Config,
+    root: &str,
+    media: &MediaRef,
+) -> Result<(Vec<u8>, PathBuf), String> {
+    let url = format!("{}/bot{}/getFile", root, cfg.telegram_token);
+    let resp = client
+        .post(&url)
+        .json(&json!({ "file_id": media.file_id }))
+        .send()
+        .await
+        .map_err(|e| format!("getFile: {e}"))?;
+    let v: serde_json::Value = resp
+        .json()
+        .await
+        .map_err(|e| format!("getFile: bad reply: {e}"))?;
+    if v["ok"].as_bool() != Some(true) {
+        return Err(format!(
+            "getFile: {}",
+            v["description"].as_str().unwrap_or("unbekannter Fehler")
+        ));
+    }
+    let file_path = v["result"]["file_path"]
+        .as_str()
+        .ok_or("getFile: keine file_path")?;
+    let unique = v["result"]["file_unique_id"].as_str().unwrap_or("file");
+
+    let file_url = format!("{}/file/bot{}/{}", root, cfg.telegram_token, file_path);
+    let bytes = client
+        .get(&file_url)
+        .send()
+        .await
+        .map_err(|e| format!("download: {e}"))?
+        .error_for_status()
+        .map_err(|e| format!("download: {e}"))?
+        .bytes()
+        .await
+        .map_err(|e| format!("download: {e}"))?;
+
+    std::fs::create_dir_all(&cfg.upload_dir).map_err(|e| format!("mkdir: {e}"))?;
+    let name = media
+        .name
+        .as_deref()
+        .filter(|n| !n.trim().is_empty())
+        .map(|n| format!("{}-{}", now_secs(), sanitize(n)))
+        .unwrap_or_else(|| {
+            format!(
+                "{}-{}.{}",
+                now_secs(),
+                sanitize(unique),
+                extension_for(file_path, &media.mime)
+            )
+        });
+    let path = cfg.upload_dir.join(name);
+    std::fs::write(&path, &bytes).map_err(|e| format!("write: {e}"))?;
+    crate::info!(
+        "saved attachment {} ({} bytes)",
+        path.display(),
+        bytes.len()
+    );
+    Ok((bytes.to_vec(), path))
+}
+
+/// Keep a filename safe: drop any path components and unusual characters.
+fn sanitize(name: &str) -> String {
+    let base = std::path::Path::new(name)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file");
+    let cleaned: String = base
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || "._-".contains(c) {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let cleaned = cleaned.trim_matches('.').to_string();
+    if cleaned.is_empty() {
+        "file".to_string()
+    } else {
+        cleaned
+    }
+}
+
+/// Best extension for a saved file: prefer the one Telegram reported, fall
+/// back to the MIME type.
+fn extension_for(file_path: &str, mime: &Option<String>) -> String {
+    if let Some(ext) = std::path::Path::new(file_path)
+        .extension()
+        .and_then(|e| e.to_str())
+    {
+        let e = ext.to_ascii_lowercase();
+        if e.len() <= 5 && e.chars().all(|c| c.is_ascii_alphanumeric()) {
+            return e;
+        }
+    }
+    match mime.as_deref() {
+        Some("image/jpeg") => "jpg",
+        Some("image/png") => "png",
+        Some("image/webp") => "webp",
+        Some("image/gif") => "gif",
+        Some("application/pdf") => "pdf",
+        Some("audio/ogg") => "ogg",
+        Some("audio/mpeg") => "mp3",
+        Some("video/mp4") => "mp4",
+        _ => "bin",
+    }
+    .to_string()
+}
+
+/// Standard base64 (RFC 4648, with padding). Hand-rolled to keep the
+/// dependency list at four crates.
+fn base64_encode(data: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let b0 = chunk[0];
+        let b1 = *chunk.get(1).unwrap_or(&0);
+        let b2 = *chunk.get(2).unwrap_or(&0);
+        let n = ((b0 as u32) << 16) | ((b1 as u32) << 8) | (b2 as u32);
+        out.push(TABLE[((n >> 18) & 63) as usize] as char);
+        out.push(TABLE[((n >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((n >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[(n & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
 /// Run the long-poll loop forever.
 pub async fn serve(cfg: &Config, agent: Agent) -> Result<(), String> {
     let client = api_client();
+    let api_root = api_root();
     set_commands(&client, cfg).await;
 
     // Exit cleanly on systemd's SIGTERM (or Ctrl-C) so the current history can
@@ -224,7 +556,7 @@ pub async fn serve(cfg: &Config, agent: Agent) -> Result<(), String> {
 
     let agent = Arc::new(Mutex::new(agent));
     let mut current: Option<Running> = None;
-    let mut queue: VecDeque<(i64, String)> = VecDeque::new();
+    let mut queue: VecDeque<(i64, Message)> = VecDeque::new();
 
     loop {
         // Reap a finished turn; force-stop one that overstayed its welcome, so
@@ -301,9 +633,6 @@ pub async fn serve(cfg: &Config, agent: Agent) -> Result<(), String> {
             let Some(message) = update.message else {
                 continue;
             };
-            let Some(text) = message.text else {
-                continue;
-            };
             if let Some(allowed) = cfg.allowed_chat {
                 if message.chat.id != allowed {
                     continue;
@@ -317,126 +646,159 @@ pub async fn serve(cfg: &Config, agent: Agent) -> Result<(), String> {
                 );
                 continue;
             }
-            crate::info!("← chat {chat_id}: {}", crate::log::snippet(&text, 200));
 
-            // `/stop` cancels the running turn immediately — no lock, so it
-            // works even while a turn is mid-flight or the model stream hangs.
-            if is_command(&text, "stop") {
-                queue.clear();
-                match current.take() {
-                    Some(r) => {
-                        r.cancel.store(true, Ordering::Relaxed);
-                        let _ = r.stop.send(true);
-                        crate::info!("/stop: cancelling running turn");
-                    }
-                    None => {
-                        let _ = send_message_id(&client, cfg, chat_id, "Nothing is running.").await;
-                    }
-                }
-                continue;
-            }
+            // The slash-command surface is text-only; an attachment-only or
+            // captioned message falls straight through to a turn below.
+            let text = message.text.clone().filter(|t| !t.is_empty());
+            if let Some(text) = text.as_deref() {
+                crate::info!("← chat {chat_id}: {}", crate::log::snippet(text, 200));
 
-            // `/new` starts a fresh session: drop the history, keep the
-            // prompt and profile. By default the dropped tail is distilled for
-            // durable memory in the background; `/new forget` skips that.
-            if is_command(&text, "new") {
-                let forget = text
-                    .split_whitespace()
-                    .nth(1)
-                    .map(|a| a.eq_ignore_ascii_case("forget"))
-                    .unwrap_or(false);
-                let reply = match agent.try_lock().ok().filter(|_| !is_busy(&current)) {
-                    Some(mut a) => {
-                        let dropped = a.reset(!forget);
-                        crate::info!("/new forget={forget}: {dropped} messages dropped");
-                        if forget {
-                            format!("New session. History cleared ({dropped} messages dropped, nothing remembered).")
-                        } else {
-                            format!("New session. History cleared ({dropped} messages dropped; durable facts distilled in the background).")
+                // `/stop` cancels the running turn immediately — no lock, so it
+                // works even while a turn is mid-flight or the model stream hangs.
+                if is_command(text, "stop") {
+                    queue.clear();
+                    match current.take() {
+                        Some(r) => {
+                            r.cancel.store(true, Ordering::Relaxed);
+                            let _ = r.stop.send(true);
+                            crate::info!("/stop: cancelling running turn");
+                        }
+                        None => {
+                            let _ =
+                                send_message_id(&client, cfg, chat_id, "Nothing is running.").await;
                         }
                     }
-                    None => busy().to_string(),
-                };
-                let _ = send_message_id(&client, cfg, chat_id, &reply).await;
-                continue;
+                    continue;
+                }
+
+                // `/new` starts a fresh session: drop the history, keep the
+                // prompt and profile. By default the dropped tail is distilled for
+                // durable memory in the background; `/new forget` skips that.
+                if is_command(text, "new") {
+                    let forget = text
+                        .split_whitespace()
+                        .nth(1)
+                        .map(|a| a.eq_ignore_ascii_case("forget"))
+                        .unwrap_or(false);
+                    let reply = match agent.try_lock().ok().filter(|_| !is_busy(&current)) {
+                        Some(mut a) => {
+                            let dropped = a.reset(!forget);
+                            crate::info!("/new forget={forget}: {dropped} messages dropped");
+                            if forget {
+                                format!("New session. History cleared ({dropped} messages dropped, nothing remembered).")
+                            } else {
+                                format!("New session. History cleared ({dropped} messages dropped; durable facts distilled in the background).")
+                            }
+                        }
+                        None => busy().to_string(),
+                    };
+                    let _ = send_message_id(&client, cfg, chat_id, &reply).await;
+                    continue;
+                }
+
+                // `/approve` promotes the curated candidate profile to core.md;
+                // `/reject` discards it.
+                if is_command(text, "approve") || is_command(text, "reject") {
+                    let approve = is_command(text, "approve");
+                    let reply = match agent.try_lock().ok().filter(|_| !is_busy(&current)) {
+                        Some(mut a) if a.memory_off() => {
+                            let _ = &mut a;
+                            "Memory is disabled (THEGAN_MEMORY=off).".to_string()
+                        }
+                        Some(mut a) => if approve { a.approve() } else { a.reject() }
+                            .unwrap_or_else(|e| format!("error: {e}")),
+                        None => busy().to_string(),
+                    };
+                    let _ = send_message_id(&client, cfg, chat_id, &reply).await;
+                    continue;
+                }
+
+                // `/memory` shows the curated profile and log statistics.
+                if is_command(text, "memory") {
+                    let reply = match agent.try_lock().ok().filter(|_| !is_busy(&current)) {
+                        Some(a) => a.memory_status(),
+                        None => busy().to_string(),
+                    };
+                    let _ = send_message_id(&client, cfg, chat_id, &reply).await;
+                    continue;
+                }
+
+                // `/remember <text>` appends a durable fact to the log.
+                if is_command(text, "remember") {
+                    let arg = command_arg(text);
+                    let reply = match agent.try_lock().ok().filter(|_| !is_busy(&current)) {
+                        Some(a) if a.memory_off() => {
+                            "Memory is disabled (THEGAN_MEMORY=off).".to_string()
+                        }
+                        Some(_) if arg.is_empty() => "usage: /remember <text>".to_string(),
+                        Some(a) => a.remember(&arg).unwrap_or_else(|e| format!("error: {e}")),
+                        None => busy().to_string(),
+                    };
+                    let _ = send_message_id(&client, cfg, chat_id, &reply).await;
+                    continue;
+                }
+
+                // `/forget <id|text>` removes matching log entries.
+                if is_command(text, "forget") {
+                    let arg = command_arg(text);
+                    let reply = match agent.try_lock().ok().filter(|_| !is_busy(&current)) {
+                        Some(a) if a.memory_off() => {
+                            "Memory is disabled (THEGAN_MEMORY=off).".to_string()
+                        }
+                        Some(_) if arg.is_empty() => "usage: /forget <id|text>".to_string(),
+                        Some(a) => a.forget(&arg).unwrap_or_else(|e| format!("error: {e}")),
+                        None => busy().to_string(),
+                    };
+                    let _ = send_message_id(&client, cfg, chat_id, &reply).await;
+                    continue;
+                }
+
+                // `/promote <id>` stages a log entry for the curated profile.
+                if is_command(text, "promote") {
+                    let arg = command_arg(text);
+                    let reply = match agent.try_lock().ok().filter(|_| !is_busy(&current)) {
+                        Some(a) if a.memory_off() => {
+                            "Memory is disabled (THEGAN_MEMORY=off).".to_string()
+                        }
+                        Some(_) if arg.is_empty() => "usage: /promote <id>".to_string(),
+                        Some(a) => a.promote(&arg).unwrap_or_else(|e| format!("error: {e}")),
+                        None => busy().to_string(),
+                    };
+                    let _ = send_message_id(&client, cfg, chat_id, &reply).await;
+                    continue;
+                }
             }
 
-            // `/approve` promotes the curated candidate profile to core.md;
-            // `/reject` discards it.
-            if is_command(&text, "approve") || is_command(&text, "reject") {
-                let approve = is_command(&text, "approve");
-                let reply = match agent.try_lock().ok().filter(|_| !is_busy(&current)) {
-                    Some(mut a) if a.memory_off() => {
-                        let _ = &mut a;
-                        "Memory is disabled (THEGAN_MEMORY=off).".to_string()
+            // Build the user turn: text and/or a downloaded attachment.
+            let user = match user_message(&client, cfg, &api_root, &message).await {
+                Ok(Some(m)) => m,
+                Ok(None) => continue,
+                Err(e) => {
+                    crate::error!("attachment failed: {e}");
+                    let _ = send_message_id(
+                        &client,
+                        cfg,
+                        chat_id,
+                        &format!("Anhang konnte nicht geladen werden: {e}"),
+                    )
+                    .await;
+                    match text.clone() {
+                        Some(t) => Message::user(&t),
+                        None => continue,
                     }
-                    Some(mut a) => if approve { a.approve() } else { a.reject() }
-                        .unwrap_or_else(|e| format!("error: {e}")),
-                    None => busy().to_string(),
-                };
-                let _ = send_message_id(&client, cfg, chat_id, &reply).await;
-                continue;
-            }
-
-            // `/memory` shows the curated profile and log statistics.
-            if is_command(&text, "memory") {
-                let reply = match agent.try_lock().ok().filter(|_| !is_busy(&current)) {
-                    Some(a) => a.memory_status(),
-                    None => busy().to_string(),
-                };
-                let _ = send_message_id(&client, cfg, chat_id, &reply).await;
-                continue;
-            }
-
-            // `/remember <text>` appends a durable fact to the log.
-            if is_command(&text, "remember") {
-                let arg = command_arg(&text);
-                let reply = match agent.try_lock().ok().filter(|_| !is_busy(&current)) {
-                    Some(a) if a.memory_off() => {
-                        "Memory is disabled (THEGAN_MEMORY=off).".to_string()
-                    }
-                    Some(_) if arg.is_empty() => "usage: /remember <text>".to_string(),
-                    Some(a) => a.remember(&arg).unwrap_or_else(|e| format!("error: {e}")),
-                    None => busy().to_string(),
-                };
-                let _ = send_message_id(&client, cfg, chat_id, &reply).await;
-                continue;
-            }
-
-            // `/forget <id|text>` removes matching log entries.
-            if is_command(&text, "forget") {
-                let arg = command_arg(&text);
-                let reply = match agent.try_lock().ok().filter(|_| !is_busy(&current)) {
-                    Some(a) if a.memory_off() => {
-                        "Memory is disabled (THEGAN_MEMORY=off).".to_string()
-                    }
-                    Some(_) if arg.is_empty() => "usage: /forget <id|text>".to_string(),
-                    Some(a) => a.forget(&arg).unwrap_or_else(|e| format!("error: {e}")),
-                    None => busy().to_string(),
-                };
-                let _ = send_message_id(&client, cfg, chat_id, &reply).await;
-                continue;
-            }
-
-            // `/promote <id>` stages a log entry for the curated profile.
-            if is_command(&text, "promote") {
-                let arg = command_arg(&text);
-                let reply = match agent.try_lock().ok().filter(|_| !is_busy(&current)) {
-                    Some(a) if a.memory_off() => {
-                        "Memory is disabled (THEGAN_MEMORY=off).".to_string()
-                    }
-                    Some(_) if arg.is_empty() => "usage: /promote <id>".to_string(),
-                    Some(a) => a.promote(&arg).unwrap_or_else(|e| format!("error: {e}")),
-                    None => busy().to_string(),
-                };
-                let _ = send_message_id(&client, cfg, chat_id, &reply).await;
-                continue;
+                }
+            };
+            if text.is_none() {
+                crate::info!(
+                    "← chat {chat_id}: [Anhang] {}",
+                    crate::log::snippet(&user.text_content(), 200)
+                );
             }
 
             // A model turn (or `/compact`) runs concurrently — one at a time;
             // extra messages are queued rather than rejected.
             if current.as_ref().is_some_and(|r| !r.handle.is_finished()) {
-                queue.push_back((chat_id, text.clone()));
+                queue.push_back((chat_id, user));
                 let _ = send_message_id(
                     &client,
                     cfg,
@@ -446,10 +808,11 @@ pub async fn serve(cfg: &Config, agent: Agent) -> Result<(), String> {
                 .await;
                 continue;
             }
-            current = Some(if is_command(&text, "compact") {
+            let is_compact = text.as_deref().is_some_and(|t| is_command(t, "compact"));
+            current = Some(if is_compact {
                 spawn_compact(cfg, &client, &agent, chat_id)
             } else {
-                spawn_turn(cfg, &client, &agent, chat_id, text)
+                spawn_turn(cfg, &client, &agent, chat_id, user)
             });
         }
     }
@@ -483,7 +846,7 @@ fn spawn_turn(
     client: &reqwest::Client,
     agent: &Arc<Mutex<Agent>>,
     chat_id: i64,
-    text: String,
+    user: Message,
 ) -> Running {
     let (stop, stop_rx) = watch::channel(false);
     let cancel = Arc::new(AtomicBool::new(false));
@@ -492,7 +855,7 @@ fn spawn_turn(
         client.clone(),
         agent.clone(),
         chat_id,
-        text,
+        user,
         stop_rx,
         cancel.clone(),
     ));
@@ -559,10 +922,12 @@ async fn run_turn(
     client: reqwest::Client,
     agent: Arc<Mutex<Agent>>,
     chat_id: i64,
-    text: String,
+    user: Message,
     mut stop: watch::Receiver<bool>,
     cancel: Arc<AtomicBool>,
 ) {
+    // Plain text of the turn, for the status-line summariser.
+    let request = user.text_content();
     let msg_id = match send_message_id(&client, &cfg, chat_id, "…").await {
         Ok(id) => id,
         Err(e) => {
@@ -592,7 +957,7 @@ async fn run_turn(
     let answering = Arc::new(AtomicBool::new(false));
     let _summarizer = AbortOnDrop(tokio::spawn(summary_loop(
         cfg.clone(),
-        text.clone(),
+        request,
         pending.clone(),
         answering.clone(),
         tx.clone(),
@@ -605,8 +970,8 @@ async fn run_turn(
 
     let mut a = agent.lock().await;
     let outcome = tokio::select! {
-        r = a.run_turn_stream(
-            &text,
+        r = a.run_turn_stream_msg(
+            user,
             |delta| {
                 snapshot.push_str(delta);
                 answering_cb.store(true, Ordering::Relaxed);
@@ -856,7 +1221,11 @@ async fn summary_loop(
     let mut previous = String::new();
     let mut first = true;
     loop {
-        let wait = if first { cfg.summary_first } else { cfg.summary_interval };
+        let wait = if first {
+            cfg.summary_first
+        } else {
+            cfg.summary_interval
+        };
         first = false;
         tokio::time::sleep(Duration::from_secs(wait)).await;
         if answering.load(Ordering::Relaxed) {
@@ -877,7 +1246,11 @@ async fn summary_loop(
         let prompt = format!(
             "User request:\n{}\n\nPrevious status: {}\n\nTool calls since then:\n{}",
             crate::log::snippet(&request, 400),
-            if previous.is_empty() { "(none)" } else { &previous },
+            if previous.is_empty() {
+                "(none)"
+            } else {
+                &previous
+            },
             calls
         );
         let msgs = vec![
@@ -891,8 +1264,13 @@ Beispiel: 'Ich lese die Konfiguration und starte den Dienst neu.'",
             ),
             crate::agent::Message::user(&prompt),
         ];
-        let line = match tokio::time::timeout(Duration::from_secs(20), provider.complete(&msgs, &[])).await {
-            Ok(Ok((m, _))) => m.content.unwrap_or_default().trim().replace('\n', " "),
+        let line = match tokio::time::timeout(
+            Duration::from_secs(20),
+            provider.complete(&msgs, &[]),
+        )
+        .await
+        {
+            Ok(Ok((m, _))) => m.text_content().trim().replace('\n', " "),
             _ => String::new(),
         };
         if answering.load(Ordering::Relaxed) {
@@ -1069,4 +1447,241 @@ fn chunk(text: &str, n: usize) -> Vec<String> {
         parts.push(current);
     }
     parts
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base64_matches_rfc4648_vectors() {
+        assert_eq!(base64_encode(b""), "");
+        assert_eq!(base64_encode(b"f"), "Zg==");
+        assert_eq!(base64_encode(b"fo"), "Zm8=");
+        assert_eq!(base64_encode(b"foo"), "Zm9v");
+        assert_eq!(base64_encode(b"foob"), "Zm9vYg==");
+        assert_eq!(base64_encode(b"fooba"), "Zm9vYmE=");
+        assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
+        assert_eq!(base64_encode(&[0xff, 0xfe, 0xfd]), "//79");
+    }
+
+    fn msg(v: serde_json::Value) -> TgMessage {
+        serde_json::from_value(v).unwrap()
+    }
+
+    #[test]
+    fn photo_picks_the_largest_rendition() {
+        let m = msg(serde_json::json!({
+            "chat": { "id": 1 },
+            "photo": [
+                { "file_id": "small", "file_size": 100 },
+                { "file_id": "big", "file_size": 900 }
+            ]
+        }));
+        let media = m.media().unwrap();
+        assert_eq!(media.file_id, "big");
+        assert!(media.kind == MediaKind::Image);
+        assert_eq!(media.mime.as_deref(), Some("image/jpeg"));
+    }
+
+    #[test]
+    fn image_document_is_inline_able() {
+        let m = msg(serde_json::json!({
+            "chat": { "id": 1 },
+            "document": {
+                "file_id": "d", "file_name": "scan.png",
+                "mime_type": "image/png", "file_size": 42
+            }
+        }));
+        let media = m.media().unwrap();
+        assert!(media.kind == MediaKind::Image);
+        assert_eq!(media.name.as_deref(), Some("scan.png"));
+    }
+
+    #[test]
+    fn pdf_document_is_a_plain_file() {
+        let m = msg(serde_json::json!({
+            "chat": { "id": 1 },
+            "caption": "Rechnung",
+            "document": {
+                "file_id": "d", "file_name": "rechnung.pdf",
+                "mime_type": "application/pdf", "file_size": 10
+            }
+        }));
+        assert!(m.media().unwrap().kind == MediaKind::File);
+        assert_eq!(m.caption.as_deref(), Some("Rechnung"));
+    }
+
+    #[test]
+    fn text_only_message_has_no_media() {
+        let m = msg(serde_json::json!({ "chat": { "id": 1 }, "text": "hi" }));
+        assert!(m.media().is_none());
+    }
+
+    #[test]
+    fn extension_prefers_the_reported_suffix_then_mime() {
+        assert_eq!(extension_for("photos/file_1.jpg", &None), "jpg");
+        assert_eq!(
+            extension_for("file", &Some("application/pdf".into())),
+            "pdf"
+        );
+        assert_eq!(extension_for("file", &None), "bin");
+    }
+
+    #[test]
+    fn sanitize_strips_paths_and_odd_chars() {
+        assert_eq!(sanitize("../../etc/passwd"), "passwd");
+        assert_eq!(sanitize("my file (1).pdf"), "my_file__1_.pdf");
+        assert_eq!(sanitize(""), "file");
+    }
+
+    fn test_config(upload_dir: std::path::PathBuf) -> Config {
+        Config {
+            telegram_token: "TEST".into(),
+            api: crate::agent::Api::OpenRouter,
+            api_key: "k".into(),
+            model: "m".into(),
+            allowed_chat: None,
+            system_prompt: String::new(),
+            max_turns: 1,
+            compact_threshold: 1000,
+            utility_model: String::new(),
+            summary_interval: 15,
+            summary_first: 10,
+            upload_dir,
+            vision: true,
+            max_upload_bytes: 1024 * 1024,
+            memory: crate::config::MemoryConfig {
+                enabled: false,
+                log_enabled: false,
+                dir: std::env::temp_dir().join("thegan-test-mem"),
+                core_max_bytes: 0,
+                inject_bytes: 0,
+                log_max_lines: 0,
+                distill_on_new: false,
+                distill_on_shutdown: false,
+                curate_auto: false,
+            },
+        }
+    }
+
+    /// A throwaway HTTP server: `getFile` returns a fixed path, everything else
+    /// is served as the file body. One request per connection.
+    fn spawn_mock(file_body: Vec<u8>) -> (String, std::thread::JoinHandle<()>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let handle = std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let mut stream = match stream {
+                    Ok(s) => s,
+                    Err(_) => break,
+                };
+                let mut buf = [0u8; 8192];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let path = req
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .split_whitespace()
+                    .nth(1)
+                    .unwrap_or("")
+                    .to_string();
+                let (ctype, body): (&str, Vec<u8>) = if path.contains("/getFile") {
+                    (
+                        "application/json",
+                        br#"{"ok":true,"result":{"file_path":"docs/x.png","file_unique_id":"uniq"}}"#
+                            .to_vec(),
+                    )
+                } else {
+                    ("application/octet-stream", file_body.clone())
+                };
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(&body);
+                let _ = stream.flush();
+            }
+        });
+        (base, handle)
+    }
+
+    #[tokio::test]
+    async fn downloads_a_photo_and_inlines_it() {
+        let bytes = vec![1u8, 2, 3, 4];
+        let (base, _server) = spawn_mock(bytes.clone());
+
+        let dir = std::env::temp_dir().join(format!("thegan-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg = test_config(dir.clone());
+        let client = api_client();
+        let m = msg(serde_json::json!({
+            "chat": { "id": 1 },
+            "caption": "schau mal",
+            "photo": [ { "file_id": "p1", "file_size": 4 } ]
+        }));
+
+        let user = user_message(&client, &cfg, &base, &m)
+            .await
+            .unwrap()
+            .unwrap();
+
+        let content = user.content.expect("content");
+        assert!(content.has_images(), "image should be inlined");
+        let text = content.text();
+        assert!(text.contains("schau mal"));
+        assert!(text.contains("Anhang gespeichert"));
+        match &content {
+            crate::agent::Content::Parts(parts) => {
+                let img = parts
+                    .iter()
+                    .find_map(|p| match p {
+                        Part::Image { mime, data } => Some((mime, data)),
+                        _ => None,
+                    })
+                    .expect("image part");
+                assert_eq!(img.0, "image/jpeg");
+                assert_eq!(*img.1, base64_encode(&bytes));
+            }
+            _ => panic!("expected structured content"),
+        }
+        // The file landed on disk with its bytes intact.
+        let saved: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(saved.len(), 1);
+        assert_eq!(std::fs::read(&saved[0]).unwrap(), bytes);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn vision_off_keeps_only_the_saved_path() {
+        let (base, _server) = spawn_mock(vec![9u8, 8, 7]);
+
+        let dir = std::env::temp_dir().join(format!("thegan-test-off-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut cfg = test_config(dir.clone());
+        cfg.vision = false;
+        let client = api_client();
+        let m = msg(serde_json::json!({
+            "chat": { "id": 1 },
+            "document": {
+                "file_id": "d", "file_name": "scan.png",
+                "mime_type": "image/png", "file_size": 3
+            }
+        }));
+
+        let user = user_message(&client, &cfg, &base, &m)
+            .await
+            .unwrap()
+            .unwrap();
+        let content = user.content.expect("content");
+        assert!(!content.has_images());
+        assert!(content.text().contains("Anhang gespeichert"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

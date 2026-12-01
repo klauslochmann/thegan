@@ -146,6 +146,126 @@ impl Api {
     }
 }
 
+/// One part of a structured (multimodal) user message.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Part {
+    Text(String),
+    /// An inline image: MIME type plus base64-encoded bytes (no `data:` prefix).
+    Image {
+        mime: String,
+        data: String,
+    },
+}
+
+/// Message content. Plain text is the common case; an image makes it a list of
+/// parts. Serialized in the canonical OpenAI shape — a bare string for text, or
+/// an array of `{type: text|image_url}` objects otherwise — and translated by
+/// each backend into its own wire format.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Content {
+    Text(String),
+    Parts(Vec<Part>),
+}
+
+impl Content {
+    /// The content as plain text: the text itself, or the text parts of a
+    /// structured message joined with newlines. Images contribute nothing.
+    pub fn text(&self) -> String {
+        match self {
+            Content::Text(t) => t.clone(),
+            Content::Parts(parts) => parts
+                .iter()
+                .filter_map(|p| match p {
+                    Part::Text(t) => Some(t.as_str()),
+                    Part::Image { .. } => None,
+                })
+                .collect::<Vec<_>>()
+                .join("\n"),
+        }
+    }
+
+    /// True when the content carries at least one inline image.
+    pub fn has_images(&self) -> bool {
+        matches!(self, Content::Parts(parts) if parts.iter().any(|p| matches!(p, Part::Image { .. })))
+    }
+}
+
+impl From<&str> for Content {
+    fn from(s: &str) -> Self {
+        Content::Text(s.to_string())
+    }
+}
+
+impl From<String> for Content {
+    fn from(s: String) -> Self {
+        Content::Text(s)
+    }
+}
+
+impl Serialize for Content {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Content::Text(t) => s.serialize_str(t),
+            Content::Parts(parts) => parts.serialize(s),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Content {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        // Responses always carry a plain string; accept the structured shape
+        // too so nothing panics if an upstream echoes parts back.
+        Ok(match Value::deserialize(d)? {
+            Value::String(s) => Content::Text(s),
+            Value::Array(items) => {
+                let mut parts = Vec::with_capacity(items.len());
+                for item in items {
+                    match item.get("type").and_then(Value::as_str) {
+                        Some("text") => {
+                            if let Some(t) = item.get("text").and_then(Value::as_str) {
+                                parts.push(Part::Text(t.to_string()));
+                            }
+                        }
+                        Some("image_url") => {
+                            if let Some(url) =
+                                item.pointer("/image_url/url").and_then(Value::as_str)
+                            {
+                                if let Some((mime, data)) = parse_data_url(url) {
+                                    parts.push(Part::Image { mime, data });
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                Content::Parts(parts)
+            }
+            _ => Content::Text(String::new()),
+        })
+    }
+}
+
+impl Serialize for Part {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Part::Text(t) => serde_json::json!({ "type": "text", "text": t }).serialize(s),
+            Part::Image { mime, data } => serde_json::json!({
+                "type": "image_url",
+                "image_url": { "url": format!("data:{mime};base64,{data}") }
+            })
+            .serialize(s),
+        }
+    }
+}
+
+/// Split a `data:<mime>;base64,<data>` URL into its parts.
+fn parse_data_url(url: &str) -> Option<(String, String)> {
+    let rest = url.strip_prefix("data:")?;
+    let (meta, data) = rest.split_once(',')?;
+    let mime = meta.split(';').next().unwrap_or("application/octet-stream");
+    Some((mime.to_string(), data.to_string()))
+}
+
 /// One chat message in the canonical (OpenAI-compatible) shape. The `Option`
 /// fields map onto the wire format; absent fields are omitted, not sent as
 /// `null`.
@@ -153,7 +273,7 @@ impl Api {
 pub struct Message {
     pub role: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub content: Option<String>,
+    pub content: Option<Content>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_calls: Option<Vec<ToolCall>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -164,7 +284,7 @@ impl Message {
     fn text(role: &str, content: &str) -> Self {
         Self {
             role: role.into(),
-            content: Some(content.into()),
+            content: Some(Content::Text(content.into())),
             tool_calls: None,
             tool_call_id: None,
         }
@@ -178,14 +298,29 @@ impl Message {
         Self::text("user", content)
     }
 
+    /// A user turn built from structured parts (text and/or inline images).
+    pub fn user_parts(parts: Vec<Part>) -> Self {
+        Self {
+            role: "user".into(),
+            content: Some(Content::Parts(parts)),
+            tool_calls: None,
+            tool_call_id: None,
+        }
+    }
+
     /// Result of a tool call, fed back to the model.
     pub fn tool(tool_call_id: &str, content: &str) -> Self {
         Self {
             role: "tool".into(),
-            content: Some(content.into()),
+            content: Some(Content::Text(content.into())),
             tool_calls: None,
             tool_call_id: Some(tool_call_id.into()),
         }
+    }
+
+    /// The message text (empty for a content-free or image-only message).
+    pub fn text_content(&self) -> String {
+        self.content.as_ref().map(Content::text).unwrap_or_default()
     }
 }
 
@@ -302,7 +437,7 @@ pub(crate) fn finalize(st: StreamState) -> Result<(Message, Usage), String> {
         content: if st.content.is_empty() {
             None
         } else {
-            Some(st.content)
+            Some(Content::Text(st.content))
         },
         tool_calls: tool_calls_from(st.tool_calls),
         tool_call_id: None,
@@ -555,16 +690,43 @@ mod tests {
     }
 
     #[test]
+    fn content_serializes_text_as_string_and_image_as_parts() {
+        let v = serde_json::to_value(Message::user("hello")).unwrap();
+        assert_eq!(v["content"], "hello");
+
+        let with_img = Message::user_parts(vec![
+            Part::Text("look".into()),
+            Part::Image {
+                mime: "image/png".into(),
+                data: "AAAA".into(),
+            },
+        ]);
+        let v = serde_json::to_value(&with_img).unwrap();
+        assert_eq!(v["content"][0]["type"], "text");
+        assert_eq!(v["content"][1]["type"], "image_url");
+        assert_eq!(
+            v["content"][1]["image_url"]["url"],
+            "data:image/png;base64,AAAA"
+        );
+        // A structured message round-trips and reports its image.
+        let back: Message = serde_json::from_value(v).unwrap();
+        assert!(back.content.unwrap().has_images());
+    }
+
+    #[test]
     fn openai_body_is_passthrough() {
         let b = OpenAi::openrouter("k", "m");
         let body = b.body(&history(), &tools(), true);
         assert_eq!(body["model"], "m");
         assert_eq!(body["stream"], true);
         assert_eq!(body["messages"][0]["role"], "system");
-        assert_eq!(body["messages"][2]["tool_calls"][0]["function"]["name"], "bash");
+        assert_eq!(
+            body["messages"][2]["tool_calls"][0]["function"]["name"],
+            "bash"
+        );
         assert_eq!(body["messages"][3]["role"], "tool");
         assert_eq!(body["usage"]["include"], true); // OpenRouter-only field
-        // OpenAI must not send OpenRouter's `usage.include`.
+                                                    // OpenAI must not send OpenRouter's `usage.include`.
         let b = OpenAi::openai("k", "m");
         assert!(b.body(&history(), &tools(), true).get("usage").is_none());
     }
@@ -645,8 +807,12 @@ mod tests {
             &mut sink,
         )
         .unwrap();
-        b.stream_event(&json!({"type":"message_stop"}).to_string(), &mut st, &mut sink)
-            .unwrap();
+        b.stream_event(
+            &json!({"type":"message_stop"}).to_string(),
+            &mut st,
+            &mut sink,
+        )
+        .unwrap();
         let (msg, usage) = finalize(st).unwrap();
         let call = &msg.tool_calls.unwrap()[0];
         assert_eq!(call.id, "t1");
@@ -683,7 +849,7 @@ mod tests {
         .unwrap();
         let (msg, usage) = finalize(st).unwrap();
         assert_eq!(seen, "hi ");
-        assert_eq!(msg.content.as_deref(), Some("hi "));
+        assert_eq!(msg.text_content(), "hi ");
         let call = &msg.tool_calls.unwrap()[0];
         assert_eq!(call.function.name, "bash");
         assert_eq!(call.function.arguments, "{\"command\":\"ls\"}");

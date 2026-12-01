@@ -12,7 +12,7 @@ use std::collections::HashMap;
 
 use serde_json::{json, Value};
 
-use super::{env_str, Backend, FunctionCall, Message, StreamState, ToolCall, Usage};
+use super::{env_str, Backend, Content, FunctionCall, Message, Part, StreamState, ToolCall, Usage};
 
 const GOOGLE_BASE: &str = "https://generativelanguage.googleapis.com/v1beta/models";
 
@@ -57,6 +57,22 @@ fn convert_tools(tools: &[Value]) -> Vec<Value> {
         .collect()
 }
 
+/// A user turn as Gemini parts: text plus inline (base64) images.
+fn user_parts(content: Option<&Content>) -> Vec<Value> {
+    match content {
+        Some(Content::Parts(parts)) => parts
+            .iter()
+            .map(|p| match p {
+                Part::Text(t) => json!({"text": t}),
+                Part::Image { mime, data } => json!({
+                    "inlineData": { "mimeType": mime, "data": data }
+                }),
+            })
+            .collect(),
+        other => vec![json!({"text": other.map(Content::text).unwrap_or_default()})],
+    }
+}
+
 impl Backend for Google {
     fn label(&self) -> &'static str {
         "google"
@@ -86,18 +102,22 @@ impl Backend for Google {
             match m.role.as_str() {
                 "system" => {
                     if let Some(c) = &m.content {
-                        if !system.is_empty() {
-                            system.push_str("\n\n");
+                        let text = c.text();
+                        if !text.is_empty() {
+                            if !system.is_empty() {
+                                system.push_str("\n\n");
+                            }
+                            system.push_str(&text);
                         }
-                        system.push_str(c);
                     }
                 }
                 "assistant" => {
                     merging_tool_results = false;
                     let mut parts: Vec<Value> = Vec::new();
                     if let Some(c) = &m.content {
-                        if !c.is_empty() {
-                            parts.push(json!({"text": c}));
+                        let text = c.text();
+                        if !text.is_empty() {
+                            parts.push(json!({"text": text}));
                         }
                     }
                     if let Some(calls) = &m.tool_calls {
@@ -122,7 +142,7 @@ impl Backend for Google {
                     let part = json!({
                         "functionResponse": {
                             "name": name,
-                            "response": { "result": m.content.clone().unwrap_or_default() }
+                            "response": { "result": m.text_content() }
                         }
                     });
                     if merging_tool_results {
@@ -140,7 +160,7 @@ impl Backend for Google {
                     merging_tool_results = false;
                     contents.push(json!({
                         "role": "user",
-                        "parts": [{"text": m.content.clone().unwrap_or_default()}]
+                        "parts": user_parts(m.content.as_ref())
                     }));
                 }
             }
@@ -176,7 +196,11 @@ impl Backend for Google {
                 content.push_str(t);
             }
             if let Some(fc) = p.get("functionCall") {
-                let name = fc.get("name").and_then(Value::as_str).unwrap_or("").to_string();
+                let name = fc
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
                 let args = fc.get("args").cloned().unwrap_or_else(|| json!({}));
                 tool_calls.push(ToolCall {
                     id: format!("call_{}", tool_calls.len()),
@@ -193,7 +217,7 @@ impl Backend for Google {
             content: if content.is_empty() {
                 None
             } else {
-                Some(content)
+                Some(Content::Text(content))
             },
             tool_calls: if tool_calls.is_empty() {
                 None
@@ -211,8 +235,7 @@ impl Backend for Google {
         st: &mut StreamState,
         on_text: &mut (dyn FnMut(&str) + Send),
     ) -> Result<(), String> {
-        let v: Value =
-            serde_json::from_str(data).map_err(|e| format!("bad stream chunk: {e}"))?;
+        let v: Value = serde_json::from_str(data).map_err(|e| format!("bad stream chunk: {e}"))?;
         if let Some(err) = v.get("error") {
             let msg = err
                 .get("message")

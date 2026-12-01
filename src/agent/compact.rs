@@ -47,7 +47,8 @@ pub async fn compact(
          file paths and open tasks. Reply with the summary only.\n\n",
     );
     for m in &history[keep_head..split] {
-        if let Some(content) = &m.content {
+        let content = m.text_content();
+        if !content.is_empty() {
             prompt.push_str(&format!("{}: {}\n", m.role, content));
         }
         if let Some(calls) = &m.tool_calls {
@@ -65,7 +66,7 @@ pub async fn compact(
         Message::user(&prompt),
     ];
     let (summary, _) = provider.complete(&request, &[]).await?;
-    let text = summary.content.unwrap_or_default();
+    let text = summary.text_content();
     if text.trim().is_empty() {
         return Err("model returned an empty summary; history kept as is".into());
     }

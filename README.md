@@ -11,7 +11,13 @@ be: a small, loyal helper.
 - **Our own agent loop**, ported from the Pi agent. One turn loop, sequential
   tool calls, a hard `max_turns` cap.
 - **Telegram only.** The whole interface is `getUpdates` long-polling plus
-  `sendMessage`, hand-rolled against the Bot API.
+  `sendMessage`, hand-rolled against the Bot API. It also **receives files**:
+  photos, documents, voice/audio, video and stickers are downloaded via
+  `getFile` and saved under `THEGAN_UPLOAD_DIR`. Images are inlined into the
+  turn as vision content (disable with `THEGAN_VISION=off`) and every
+  attachment's saved path is named in the prompt, so a text-only model can
+  still open it with its own tools. If the model rejects image input, the turn
+  is retried once without the images.
 - **No tool permission layer.** Every tool is always enabled, but only the chat
   in `THEGAN_CHAT` may talk to the bot (startup fails if it is missing or
   malformed; `THEGAN_ALLOW_ANY=1` opts out). Stale Telegram messages
@@ -104,8 +110,12 @@ same for all four. Endpoints can be pointed at a proxy or a mock with
 | `THEGAN_RETRIES` | no | `1` (extra attempts after a transient failure) |
 | `THEGAN_TCP_KEEPALIVE` | no | `30` (seconds) |
 | `THEGAN_TURN_TIMEOUT` | no | `300` (seconds; force-stop a stuck turn) |
-| `THEGAN_STATUS` | no | on (`off` hides the status footer) || `THEGAN_PRICE_IN` | no | — (USD per 1M prompt tokens; fallback only) |
+| `THEGAN_STATUS` | no | on (`off` hides the status footer) |
+| `THEGAN_PRICE_IN` | no | — (USD per 1M prompt tokens; fallback only) |
 | `THEGAN_PRICE_OUT` | no | — (USD per 1M completion tokens; fallback only) |
+| `THEGAN_VISION` | no | `on` (`off` never inlines images; only the saved path is sent) |
+| `THEGAN_UPLOAD_DIR` | no | `$XDG_DATA_HOME/thegan/uploads` |
+| `THEGAN_MAX_UPLOAD_MB` | no | `20` (attachments larger than this are refused) |
 | `THEGAN_STREAM` | no | — (`1` on `--once` exercises the SSE path) |
 | `THEGAN_API_BASE` | no | — (override the Bot API base, for tests) |
 | `THEGAN_LOG` | no | `info` (`quiet`/`info`/`debug`) |
@@ -126,7 +136,6 @@ curl -fsSL https://thegan.klauslochmann.com/install.sh | sh
 Prebuilt static binaries (Linux/macOS, x86_64/arm64) are attached to every [release](https://github.com/klauslochmann/thegan/releases). Or build from source: `cargo install --git https://github.com/klauslochmann/thegan`.
 
 ## Usage
-
 ```sh
 # long-running Telegram listener
 thegan --serve
@@ -191,6 +200,21 @@ token usage and tool result sizes. `THEGAN_LOG=quiet` keeps only errors.
 - `/forget <id|text>` — remove matching log entries.
 - `/promote <id>` — stage a log entry for the curated profile.
 - `/approve` / `/reject` — apply or discard the candidate profile written by `--curate` (only used with `THEGAN_CURATE_AUTO=0`).
+
+### Attachments
+
+Send a photo, document, voice/audio, video or sticker and Thegan fetches it
+with `getFile` and saves it under `THEGAN_UPLOAD_DIR`
+(default `~/.local/share/thegan/uploads/`). A caption, if present, becomes the
+prompt; the saved path is always appended, so the agent can open the file with
+its own tools.
+
+Images are additionally sent to the model as inline vision content, so a
+vision-capable model sees them directly. If your model is text-only (or you
+prefer not to pay for image tokens), set `THEGAN_VISION=off`: Thegan then only
+names the saved path. If a model rejects image input, the turn is retried once
+automatically without the images. Attachments larger than `THEGAN_MAX_UPLOAD_MB`
+(default 20 MB — Telegram's own bot limit) are refused with a short notice.
 
 ## systemd
 
