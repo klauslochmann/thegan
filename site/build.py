@@ -76,7 +76,7 @@ article pre{background:#05070d;border:1px solid var(--line);border-radius:12px;p
 """
 
 NAV = f"""<header class="nav"><div class="wrap"><a class="brand" href="/" aria-label="Thegan home"><svg width="30" height="30" viewBox="0 0 64 64" aria-hidden="true"><defs><linearGradient id="bmg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#7c9cff"/><stop offset="1" stop-color="#4ee0c0"/></linearGradient></defs><rect width="64" height="64" rx="15" fill="#0d1220"/><rect x="1.5" y="1.5" width="61" height="61" rx="13.5" fill="none" stroke="url(#bmg)" stroke-width="3"/><path d="M18 20h28M32 20v26" stroke="url(#bmg)" stroke-width="7" stroke-linecap="round" fill="none"/></svg>thegan</a>
-<nav aria-label="Main"><a href="/#features">Features</a><a href="/#install">Install</a><a href="/docs.html">Docs</a><a href="/memory.html">Memory</a><a class="gh" href="{REPO}" rel="noopener">GitHub ↗</a></nav></div></header>"""
+<nav aria-label="Main"><a href="/#features">Features</a><a href="/#providers">Providers</a><a href="/#install">Install</a><a href="/docs.html">Docs</a><a href="/memory.html">Memory</a><a class="gh" href="{REPO}" rel="noopener">GitHub ↗</a></nav></div></header>"""
 
 FOOT = f"""<footer><div class="wrap"><div><b style="color:var(--fg)">thegan</b> — a minimal, Telegram-only AI agent in Rust.<br>Dual-licensed MIT OR Apache-2.0 · © Klaus Lochmann</div>
 <div><a href="/">Home</a><a href="/docs.html">Docs</a><a href="/memory.html">Memory design</a><a href="{REPO}" rel="noopener">Source</a><a href="{REPO}/issues" rel="noopener">Issues</a></div></div></footer>"""
@@ -140,7 +140,7 @@ def home():
     return h + f"""
 <main id="main">
 <div class="hero"><div class="wrap">
-<span class="pill"><b>Built for Raspberry Pi</b> · Rust · MIT OR Apache-2.0</span>
+<span class="pill"><b>Built for Raspberry Pi</b> · Rust · v0.2.0 · MIT OR Apache-2.0</span>
 <h1>A tiny agent.<br><em>Loyal. Fast. Yours.</em></h1>
 <p class="lead">Thegan is an AI agent that lives in Telegram and feels at home on a Raspberry Pi: a single static binary, about 2&nbsp;MB of RAM at idle, no runtime, no database, no Docker.</p>
 <div class="term" style="max-width:640px;margin:0 auto 26px"><pre class="cp">curl -fsSL https://thegan.klauslochmann.com/install.sh | sh</pre></div>
@@ -192,8 +192,19 @@ thegan: installed to ~/.local/bin/thegan
 <article class="card"><div class="ico">🧠</div><h3>File-based memory</h3><p>A curated <code>core.md</code> injected every turn plus a searchable <code>log.jsonl</code>. No database, no embeddings — just files you can <code>grep</code>.</p></article>
 <article class="card"><div class="ico">🛡️</div><h3>Locked to one chat</h3><p>Only the chat in <code>THEGAN_CHAT</code> may talk to the bot. Stale messages are dropped. State changes need confirmation first.</p></article>
 <article class="card"><div class="ico">⏱️</div><h3>systemd, not a scheduler</h3><p>Background work is a timer calling <code>thegan --once "…"</code>. Nothing to run, nothing to learn, nothing to break.</p></article>
+<article class="card"><div class="ico">🔌</div><h3>Bring your own model</h3><p>OpenAI, Anthropic, Google or any model OpenRouter offers. One <code>THEGAN_PROVIDER</code> switch, no code changes.</p></article>
 <article class="card"><div class="ico">🧾</div><h3>Honest costs</h3><p>Each reply ends with provider, model, context fill and the turn's real cost — from the provider's own usage report.</p></article>
 </div></div></section>
+
+<section id="providers" aria-labelledby="pv"><div class="wrap"><h2 id="pv">Bring your own model</h2>
+<p class="sub">One internal shape, four vendor APIs. Set <code>THEGAN_PROVIDER</code> and that vendor's key — tool calling, streaming and the status footer behave the same for all of them. The default is OpenRouter, so nothing changes if you do nothing.</p>
+<div class="tblwrap"><table><thead><tr><th><code>THEGAN_PROVIDER</code></th><th>Key environment variable</th><th>Example model</th></tr></thead><tbody>
+<tr><td><code>openrouter</code> (default)</td><td><code>OPENROUTER_API_KEY</code></td><td><code>deepseek/deepseek-v4.1-flash</code></td></tr>
+<tr><td><code>openai</code></td><td><code>OPENAI_API_KEY</code></td><td><code>gpt-4o-mini</code></td></tr>
+<tr><td><code>anthropic</code></td><td><code>ANTHROPIC_API_KEY</code></td><td><code>claude-sonnet-4-6</code></td></tr>
+<tr><td><code>google</code></td><td><code>GOOGLE_API_KEY</code> or <code>GEMINI_API_KEY</code></td><td><code>gemini-2.5-flash</code></td></tr>
+</tbody></table></div>
+<p style="margin-top:18px;color:var(--mut)">Set the model with <code>THEGAN_MODEL</code> using the vendor's own model id. Only OpenRouter reports a per-request cost; for the others the footer's <code>$</code> figure needs <code>THEGAN_PRICE_IN</code>/<code>THEGAN_PRICE_OUT</code>. Endpoints can be redirected with <code>THEGAN_OPENROUTER_URL</code>, <code>THEGAN_OPENAI_URL</code>, <code>THEGAN_ANTHROPIC_URL</code> or <code>THEGAN_GOOGLE_URL</code>.</p></div></section>
 
 <section class="alt" id="install" aria-labelledby="i"><div class="wrap"><h2 id="i">Running in five minutes</h2>
 <p class="sub">On a Raspberry Pi or any Linux box. You need a Telegram bot token and a model API key — OpenAI, Anthropic, Google or OpenRouter. No Rust toolchain required.</p>
@@ -263,6 +274,12 @@ def docs():
 <pre>thegan --serve                       # long-running Telegram listener
 thegan --once "summarize the log"   # one turn, result pushed to THEGAN_CHAT
 thegan --curate                      # fold staged memory into core.md</pre>
+<h2 id="providers">Model providers</h2>
+<p>Thegan talks to four vendors through one internal message format. Choose with <code>THEGAN_PROVIDER</code> (<code>openrouter</code> — the default — <code>openai</code>, <code>anthropic</code> or <code>google</code>) and set that vendor's API key. Tool calling, streaming replies and the status footer work identically for all four; the agent loop never has to know which vendor it is talking to.</p>
+<pre>THEGAN_PROVIDER=anthropic
+ANTHROPIC_API_KEY=sk-ant-…
+THEGAN_MODEL=claude-sonnet-4-6</pre>
+<p>Use the vendor's own model id in <code>THEGAN_MODEL</code>. Anthropic requires a token cap — <code>THEGAN_MAX_TOKENS</code>, default 4096. Only OpenRouter reports a per-request cost; for the others, set <code>THEGAN_PRICE_IN</code>/<code>THEGAN_PRICE_OUT</code> if you want the footer's cost figure.</p>
 <h2 id="config">Configuration</h2>
 <div class="tblwrap"><table><thead><tr><th>Variable</th><th>Req.</th><th>Default</th><th>Meaning</th></tr></thead><tbody>{rows}</tbody></table></div>
 <p>More options (timeouts, retries, memory limits, price fallbacks) are documented in <code>contrib/env.example</code>.</p>
