@@ -2,12 +2,14 @@
 //! readable text).
 //!
 //! `web_search` tries a configurable, ordered list of backends
-//! (`THEGAN_SEARCH_BACKENDS`, default `tavily,searxng,duckduckgo,wikipedia`) and
-//! returns the first non-empty result set:
+//! (`THEGAN_SEARCH_BACKENDS`, default `tavily,google,searxng,duckduckgo,wikipedia`)
+//! and returns the first non-empty result set:
 //!   1. **Tavily** — a real web search; needs `TAVILY_API_KEY`.
-//!   2. **SearxNG** — a self-hosted instance via `THEGAN_SEARCH_URL`.
-//!   3. **DuckDuckGo Instant Answer API** — keyless, but only "instant answers".
-//!   4. **Wikipedia** — keyless; factual.
+//!   2. **Google Programmable Search** — the Custom Search JSON API; needs
+//!      `GOOGLE_SEARCH_API_KEY` and `GOOGLE_SEARCH_CX`.
+//!   3. **SearxNG** — a self-hosted instance via `THEGAN_SEARCH_URL`.
+//!   4. **DuckDuckGo Instant Answer API** — keyless, but only "instant answers".
+//!   5. **Wikipedia** — keyless; factual.
 //!
 //! A backend that is not configured (no key / no URL) is skipped.
 //!
@@ -111,6 +113,7 @@ pub fn search(args: &Value) -> String {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Backend {
     Tavily,
+    Google,
     Searxng,
     DuckDuckGo,
     Wikipedia,
@@ -120,6 +123,7 @@ impl Backend {
     fn parse(s: &str) -> Option<Backend> {
         match s.trim().to_ascii_lowercase().as_str() {
             "tavily" => Some(Backend::Tavily),
+            "google" | "gsearch" | "google-cse" | "cse" => Some(Backend::Google),
             "searxng" | "searx" => Some(Backend::Searxng),
             "duckduckgo" | "ddg" => Some(Backend::DuckDuckGo),
             "wikipedia" | "wiki" => Some(Backend::Wikipedia),
@@ -130,6 +134,7 @@ impl Backend {
     fn label(self) -> &'static str {
         match self {
             Backend::Tavily => "Tavily",
+            Backend::Google => "Google",
             Backend::Searxng => "SearxNG",
             Backend::DuckDuckGo => "DuckDuckGo Instant Answer",
             Backend::Wikipedia => "Wikipedia",
@@ -140,15 +145,16 @@ impl Backend {
     fn configured(self) -> bool {
         match self {
             Backend::Tavily => tavily_key().is_some(),
+            Backend::Google => google_key().is_some() && google_cx().is_some(),
             Backend::Searxng => search_url().is_some(),
             Backend::DuckDuckGo | Backend::Wikipedia => true,
         }
     }
 }
 
-/// Default order: Tavily (when a key is set), then a self-hosted SearxNG, then
-/// the two keyless APIs.
-const DEFAULT_BACKENDS: &str = "tavily,searxng,duckduckgo,wikipedia";
+/// Default order: Tavily (when a key is set), Google Programmable Search, then a
+/// self-hosted SearxNG, then the two keyless APIs.
+const DEFAULT_BACKENDS: &str = "tavily,google,searxng,duckduckgo,wikipedia";
 
 /// Parse `THEGAN_SEARCH_BACKENDS` into an ordered, de-duplicated backend list.
 /// Unknown names are logged and skipped; an empty result falls back to the
@@ -193,6 +199,23 @@ fn search_url() -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+/// Google Programmable Search (Custom Search JSON API). The key is deliberately
+/// *not* `GOOGLE_API_KEY`: that name belongs to the Google *LLM* provider, and
+/// the two are different credentials.
+fn google_key() -> Option<String> {
+    std::env::var("GOOGLE_SEARCH_API_KEY")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+fn google_cx() -> Option<String> {
+    std::env::var("GOOGLE_SEARCH_CX")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
 async fn run_search(query: &str, count: usize) -> Result<String, String> {
     let client = client(API_UA);
     let mut tried: Vec<&str> = Vec::new();
@@ -204,6 +227,7 @@ async fn run_search(query: &str, count: usize) -> Result<String, String> {
         }
         let result = match backend {
             Backend::Tavily => tavily(&client, query, count).await,
+            Backend::Google => google(&client, query, count).await,
             Backend::Searxng => {
                 let base = search_url().unwrap_or_default();
                 searxng(&client, &base, query, count).await
@@ -231,8 +255,8 @@ async fn run_search(query: &str, count: usize) -> Result<String, String> {
     if !failed.is_empty() {
         out.push_str(&format!(" Failed: {}.", failed.join("; ")));
     }
-    if tavily_key().is_none() && search_url().is_none() {
-        out.push_str(" Set TAVILY_API_KEY or THEGAN_SEARCH_URL for a stronger search.");
+    if tavily_key().is_none() && search_url().is_none() && google_key().is_none() {
+        out.push_str(" Set TAVILY_API_KEY, GOOGLE_SEARCH_API_KEY or THEGAN_SEARCH_URL for a stronger search.");
     }
     Ok(out)
 }
@@ -280,6 +304,50 @@ fn parse_tavily(text: &str, count: usize) -> Vec<Hit> {
                 title: str_of(r, "title"),
                 url: str_of(r, "url"),
                 snippet: str_of(r, "content"),
+            });
+        }
+    }
+    out
+}
+
+// --- Google Programmable Search (Custom Search JSON API) ----------------------
+
+async fn google(client: &reqwest::Client, query: &str, count: usize) -> Result<Vec<Hit>, String> {
+    let key = google_key().ok_or("GOOGLE_SEARCH_API_KEY is not set")?;
+    let cx = google_cx().ok_or("GOOGLE_SEARCH_CX is not set")?;
+    let base = std::env::var("THEGAN_GOOGLE_SEARCH_URL")
+        .unwrap_or_else(|_| "https://www.googleapis.com/customsearch/v1".to_string());
+    // The JSON API returns at most 10 results per request.
+    let num = count.clamp(1, 10);
+    let url = format!(
+        "{base}?key={}&cx={}&q={}&num={num}",
+        enc(&key),
+        enc(&cx),
+        enc(query)
+    );
+    let resp = client.get(&url).send().await.map_err(|e| e.to_string())?;
+    let status = resp.status();
+    let text = resp.text().await.map_err(|e| e.to_string())?;
+    if !status.is_success() {
+        return Err(format!(
+            "google HTTP {status}: {}",
+            text.chars().take(200).collect::<String>()
+        ));
+    }
+    Ok(parse_google(&text, count))
+}
+
+fn parse_google(text: &str, count: usize) -> Vec<Hit> {
+    let Ok(v) = serde_json::from_str::<Value>(text) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    if let Some(arr) = v.get("items").and_then(Value::as_array) {
+        for r in arr.iter().take(count) {
+            out.push(Hit {
+                title: str_of(r, "title"),
+                url: str_of(r, "link"),
+                snippet: str_of(r, "snippet"),
             });
         }
     }
@@ -851,8 +919,24 @@ mod tests {
     }
 
     #[test]
+    fn parses_google() {
+        let body = r#"{"items":[
+            {"title":"A","link":"https://a","snippet":"snippet a"},
+            {"title":"B","link":"https://b","snippet":"snippet b"}],
+            "searchInformation":{"totalResults":"2"}}"#;
+        let hits = parse_google(body, 5);
+        let urls: Vec<&str> = hits.iter().map(|h| h.url.as_str()).collect();
+        assert_eq!(urls, ["https://a", "https://b"]);
+        assert_eq!(hits[0].title, "A");
+        assert_eq!(hits[1].snippet, "snippet b");
+        // An error payload (no `items`) yields no hits rather than panicking.
+        assert!(parse_google(r#"{"error":{"code":403}}"#, 5).is_empty());
+    }
+
+    #[test]
     fn parses_backend_names() {
         assert_eq!(Backend::parse("Tavily"), Some(Backend::Tavily));
+        assert_eq!(Backend::parse("google"), Some(Backend::Google));
         assert_eq!(Backend::parse(" ddg "), Some(Backend::DuckDuckGo));
         assert_eq!(Backend::parse("searx"), Some(Backend::Searxng));
         assert_eq!(Backend::parse("bogus"), None);
@@ -924,5 +1008,47 @@ mod tests {
         server.join().unwrap();
         assert!(out.contains("https://mock.example/x"), "{out}");
         assert!(out.contains("Tavily"), "{out}");
+    }
+
+    // Self-contained: a local mock server checks the Google request shape and
+    // response parsing without touching the network. Run with
+    // `cargo test -- --ignored mock_google`.
+    #[test]
+    #[ignore]
+    fn mock_google_roundtrip() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let n = sock.read(&mut buf).unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).to_string();
+            assert!(req.starts_with("GET /v1?"), "bad request line: {req}");
+            assert!(req.contains("key=test-key"), "missing key: {req}");
+            assert!(req.contains("cx=test-cx"), "missing cx: {req}");
+            let body =
+                r#"{"items":[{"title":"Mock","link":"https://mock.example/g","snippet":"hi"}]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            sock.write_all(resp.as_bytes()).unwrap();
+        });
+
+        std::env::set_var("THEGAN_GOOGLE_SEARCH_URL", format!("http://{addr}/v1"));
+        std::env::set_var("GOOGLE_SEARCH_API_KEY", "test-key");
+        std::env::set_var("GOOGLE_SEARCH_CX", "test-cx");
+        std::env::set_var("THEGAN_SEARCH_BACKENDS", "google");
+        let out = search(&json!({"query": "mock", "count": 2}));
+        std::env::remove_var("THEGAN_GOOGLE_SEARCH_URL");
+        std::env::remove_var("GOOGLE_SEARCH_API_KEY");
+        std::env::remove_var("GOOGLE_SEARCH_CX");
+        std::env::remove_var("THEGAN_SEARCH_BACKENDS");
+        server.join().unwrap();
+        assert!(out.contains("https://mock.example/g"), "{out}");
+        assert!(out.contains("Google"), "{out}");
     }
 }

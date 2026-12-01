@@ -29,12 +29,13 @@ be: a small, loyal helper.
 - **Web access.** `web_fetch` downloads any http(s) URL and returns its
   readable text (HTML stripped of tags and scripts). `web_search` tries a
   configurable ordered list of backends (`THEGAN_SEARCH_BACKENDS`, default
-  `tavily,searxng,duckduckgo,wikipedia`) and returns the first that has results:
-  **Tavily** (with `TAVILY_API_KEY`), a self-hosted **SearxNG**
+  `tavily,google,searxng,duckduckgo,wikipedia`) and returns the first that has results:
+  **Tavily** (with `TAVILY_API_KEY`), **Google Programmable Search** (with
+  `GOOGLE_SEARCH_API_KEY` and `GOOGLE_SEARCH_CX`), a self-hosted **SearxNG**
   (`THEGAN_SEARCH_URL`), the **DuckDuckGo Instant Answer API** and
   **Wikipedia**. Unconfigured backends are skipped, so it works with no key at
-  all (via the two keyless APIs) and searches properly once you add Tavily or a
-  SearxNG. See [Web search](#web-search).
+  all (via the two keyless APIs) and searches properly once you add Tavily,
+  Google or a SearxNG. See [Web search](#web-search).
 - **Small, file-based memory.** A curated profile (`core.md`) is injected every
   turn; each turn's conversation is distilled into an append-only, searchable
   log (`log.jsonl`) on compaction, `/new` and shutdown. Plain files, no
@@ -116,7 +117,10 @@ same for all four. Endpoints can be pointed at a proxy or a mock with
 | `THEGAN_BASH_TIMEOUT` | no | `60` (seconds) |
 | `TAVILY_API_KEY` | no | — (enables the Tavily backend) |
 | `THEGAN_TAVILY_URL` | no | `https://api.tavily.com/search` (endpoint override) |
-| `THEGAN_SEARCH_BACKENDS` | no | `tavily,searxng,duckduckgo,wikipedia` (order in which search backends are tried) |
+| `GOOGLE_SEARCH_API_KEY` | no | — (Google Programmable Search key) |
+| `GOOGLE_SEARCH_CX` | no | — (Google Programmable Search engine ID) |
+| `THEGAN_GOOGLE_SEARCH_URL` | no | `https://www.googleapis.com/customsearch/v1` (endpoint override) |
+| `THEGAN_SEARCH_BACKENDS` | no | `tavily,google,searxng,duckduckgo,wikipedia` (order in which search backends are tried) |
 | `THEGAN_SEARCH_URL` | no | — (SearxNG base URL, e.g. `http://127.0.0.1:8080`) |
 | `THEGAN_WEB_TIMEOUT` | no | `20` (seconds per web request) |
 | `THEGAN_WEB_MAX_CHARS` | no | `20000` (cap on `web_fetch` output) |
@@ -222,15 +226,17 @@ The agent has two web tools: `web_search` (find pages) and `web_fetch` (read
 one). `web_fetch` works on any public URL out of the box, no key. `web_search`
 tries a fixed list of backends in order and returns the first that yields
 results; the order is `THEGAN_SEARCH_BACKENDS`
-(default `tavily,searxng,duckduckgo,wikipedia`):
+(default `tavily,google,searxng,duckduckgo,wikipedia`):
 
 1. **Tavily** — a real web search; requires `TAVILY_API_KEY`. The default first
    choice.
-2. **SearxNG** — your own instance (`THEGAN_SEARCH_URL`, queried with
+2. **Google Programmable Search** — the Custom Search JSON API; requires
+   `GOOGLE_SEARCH_API_KEY` and `GOOGLE_SEARCH_CX`.
+3. **SearxNG** — your own instance (`THEGAN_SEARCH_URL`, queried with
    `format=json`); run `docker run -d -p 8080:8080 searxng/searxng`.
-3. **DuckDuckGo Instant Answer API** — no key, but only "instant answers"
+4. **DuckDuckGo Instant Answer API** — no key, but only "instant answers"
    (abstracts, related topics).
-4. **Wikipedia** — no key; solid for factual queries.
+5. **Wikipedia** — no key; solid for factual queries.
 
 A backend that is not configured (no key, no URL) is skipped, so with no
 configuration at all `web_search` still works through the two keyless backends.
