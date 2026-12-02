@@ -22,12 +22,14 @@ thegan — a minimal, Telegram-only agent
 USAGE:
     thegan [--serve]
     thegan --once \"<prompt>\"
+    thegan --send \"<message>\"
     thegan --curate [--force]
     thegan --help
 
 OPTIONS:
     --serve        Run the Telegram long-poll service (default).
     --once <text>  Run one turn with <text> on the command line and exit.
+    --send <text>  Send <text> to the running Telegram agent.
     --curate       Fold the memory log into the curated profile (systemd timer).
     --force        With --curate: curate even when nothing is staged.
     -h, --help     Show this help and exit.
@@ -51,7 +53,7 @@ async fn run() -> Result<(), String> {
             print!("{USAGE}");
             return Ok(());
         }
-        Some("--serve") | Some("--once") | Some("--curate") | None => {}
+        Some("--serve") | Some("--once") | Some("--send") | Some("--curate") | None => {}
         Some(other) => {
             return Err(format!("unknown argument '{other}'\n\n{USAGE}"));
         }
@@ -68,6 +70,12 @@ async fn run() -> Result<(), String> {
     let mut agent = Agent::new(cfg.clone(), ToolRegistry::new());
 
     match arg.as_deref() {
+        Some("--send") => {
+            let text = std::env::args()
+                .nth(2)
+                .ok_or("usage: thegan --send \"<message>\"")?;
+            telegram::send_to_running(&text).await?;
+        }
         Some("--once") => {
             let prompt = std::env::args()
                 .nth(2)

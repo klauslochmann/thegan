@@ -17,6 +17,8 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 use serde_json::json;
 use tokio::signal::unix::{signal, SignalKind};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{mpsc, watch, Mutex};
 use tokio::task::JoinHandle;
 
@@ -122,6 +124,49 @@ const EDIT_INTERVAL: Duration = Duration::from_millis(1200);
 const TYPING_INTERVAL: Duration = Duration::from_secs(4);
 /// How often the placeholder's elapsed clock is refreshed during a turn.
 const DRAFT_TICK: Duration = Duration::from_secs(5);
+
+fn socket_path() -> PathBuf {
+    std::env::var_os("THEGAN_SOCKET")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/tmp/thegan.sock"))
+}
+
+/// Send a message into the already running Telegram agent process.
+pub async fn send_to_running(text: &str) -> Result<(), String> {
+    if text.trim().is_empty() {
+        return Err("usage: thegan --send \"<message>\"".to_string());
+    }
+    let mut stream = UnixStream::connect(socket_path())
+        .await
+        .map_err(|e| format!("cannot connect to running agent: {e}"))?;
+    stream.write_all(text.as_bytes()).await.map_err(|e| e.to_string())?;
+    stream.write_all(b"\n").await.map_err(|e| e.to_string())?;
+    let mut reply = String::new();
+    BufReader::new(stream).read_to_string(&mut reply).await.map_err(|e| e.to_string())?;
+    if reply.trim() == "OK" { Ok(()) } else { Err(reply.trim().to_string()) }
+}
+
+async fn socket_listener(tx: mpsc::Sender<String>) -> Result<(), String> {
+    let path = socket_path();
+    let _ = std::fs::remove_file(&path);
+    let listener = UnixListener::bind(&path).map_err(|e| format!("socket bind {}: {e}", path.display()))?;
+    loop {
+        let (stream, _) = listener.accept().await.map_err(|e| e.to_string())?;
+        let tx = tx.clone();
+        tokio::spawn(async move {
+            let (r, mut w) = stream.into_split();
+            let mut line = String::new();
+            let result = async {
+                BufReader::new(r).read_line(&mut line).await.map_err(|e| e.to_string())?;
+                let text = line.trim_end_matches(['\r', '\n']).to_string();
+                if text.is_empty() { return Err("empty message".to_string()); }
+                tx.send(text).await.map_err(|_| "agent is stopping".to_string())
+            }.await;
+            let response = if result.is_ok() { "OK\n" } else { "ERROR\n" };
+            let _ = w.write_all(response.as_bytes()).await;
+        });
+    }
+}
 
 #[derive(Deserialize)]
 struct Updates {
@@ -601,11 +646,41 @@ pub async fn serve(cfg: &Config, agent: Agent) -> Result<(), String> {
     }
 
     let agent = Arc::new(Mutex::new(agent));
+    let (send_tx, mut send_rx) = mpsc::channel::<String>(MAX_QUEUE);
+    let _socket_task = tokio::spawn(socket_listener(send_tx));
     let mut current: Option<Running> = None;
     let mut stopping: Option<(Running, Instant)> = None;
     let mut queue: VecDeque<(i64, TgMessage)> = VecDeque::new();
 
     loop {
+        while let Ok(text) = send_rx.try_recv() {
+            let message = TgMessage {
+                chat: Chat { id: cfg.allowed_chat.unwrap_or(0) },
+                text: Some(text),
+                caption: None,
+                date: now_secs(),
+                photo: None,
+                document: None,
+                audio: None,
+                voice: None,
+                video: None,
+                video_note: None,
+                sticker: None,
+            };
+            let chat_id = message.chat.id;
+            if current.as_ref().is_some_and(|r| !r.handle.is_finished()) {
+                if queue.len() < MAX_QUEUE {
+                    queue.push_back((chat_id, message));
+                    let _ = send_message_id(&client, cfg, chat_id,
+                        &format!("🕓 Queued ({} waiting). Send /stop to cancel.", queue.len())).await;
+                } else {
+                    let _ = send_message_id(&client, cfg, chat_id,
+                        &format!("🕓 Queue full ({MAX_QUEUE}). Send /stop to cancel.")).await;
+                }
+            } else {
+                queue.push_back((chat_id, message));
+            }
+        }
         // Reap a stopped turn that did not exit in time: abort it so it can
         // never hold the agent lock while every later turn times out.
         if let Some((r, at)) = &stopping {
@@ -666,6 +741,18 @@ pub async fn serve(cfg: &Config, agent: Agent) -> Result<(), String> {
                     None => std::future::pending::<()>().await,
                 }
             } => continue,
+            Some(text) = send_rx.recv() => {
+                let message = TgMessage {
+                    chat: Chat { id: cfg.allowed_chat.unwrap_or(0) },
+                    text: Some(text), caption: None, date: now_secs(), photo: None,
+                    document: None, audio: None, voice: None, video: None,
+                    video_note: None, sticker: None,
+                };
+                if queue.len() < MAX_QUEUE {
+                    queue.push_back((cfg.allowed_chat.unwrap_or(0), message));
+                }
+                continue;
+            },
             r = client
                 .post(&url)
                 .json(&json!({ "timeout": POLL_TIMEOUT, "offset": offset }))

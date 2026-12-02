@@ -163,6 +163,9 @@ thegan --serve
 # one turn, result pushed to THEGAN_CHAT (for systemd timers)
 thegan --once "summarize the last backup log"
 
+# send a message into the history of the running --serve agent
+thegan --send "continue with the previous task"
+
 # fold the log + staged proposals into a fresh core profile (systemd timer);
 # exits without a model call when nothing is staged, unless --force is given
 thegan --curate
