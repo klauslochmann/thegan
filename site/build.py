@@ -5,7 +5,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 BASE = "https://thegan.klauslochmann.com"
 REPO = "https://github.com/klauslochmann/thegan"
-VERSION = "0.4.2"
+VERSION = "0.4.3"
 TODAY = datetime.date.today().isoformat()
 OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "dist")
 os.makedirs(OUT, exist_ok=True)
@@ -220,7 +220,9 @@ OPENROUTER_API_KEY=sk-or-…   # or OPENAI_API_KEY / ANTHROPIC_API_KEY / GOOGLE_
 THEGAN_CHAT=&lt;your chat id&gt;</pre></div></div>
 <div class="card"><h3>Run</h3><p>Start the listener — or install the provided systemd user unit to keep it running.</p><div class="term" style="margin-top:14px"><pre class="cp">thegan --serve
 <span class="c"># background job, result pushed to your chat</span>
-thegan --once "summarize the last backup log"</pre></div></div>
+thegan --once "summarize the last backup log"
+<span class="c"># message into the running agent</span>
+thegan --send "continue with the previous task"</pre></div></div>
 </div><p style="margin-top:26px;color:var(--mut)">All settings are listed in the <a href="/docs.html">documentation</a>.</p></div></section>
 
 <section aria-labelledby="w"><div class="wrap"><h2 id="w">How it compares</h2>
@@ -288,6 +290,7 @@ def docs():
 <h2 id="usage">Usage</h2>
 <pre>thegan --serve                       # long-running Telegram listener
 thegan --once "summarize the log"   # one turn, result pushed to THEGAN_CHAT
+thegan --send "continue the task"   # message into the running agent
 thegan --curate                      # fold staged memory into core.md</pre>
 <h2 id="providers">Model providers</h2>
 <p>Thegan talks to four vendors through one internal message format. Choose with <code>THEGAN_PROVIDER</code> (<code>openrouter</code> — the default — <code>openai</code>, <code>anthropic</code> or <code>google</code>) and set that vendor's API key. Tool calling, streaming replies and the status footer work identically for all four; the agent loop never has to know which vendor it is talking to.</p>
