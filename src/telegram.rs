@@ -702,14 +702,27 @@ pub async fn serve(cfg: &Config, agent: Agent) -> Result<(), String> {
                 current = None;
             } else if r.started.elapsed() > turn_timeout() {
                 crate::error!("turn exceeded {}s — cancelling", turn_timeout().as_secs());
+                let r = current.take().expect("current turn exists");
                 r.cancel.store(true, Ordering::Relaxed);
                 let _ = r.stop.send(true);
                 r.handle.abort();
+                // Wait until run_turn has released the agent lock so the
+                // partial stats from the last provider call are available.
+                let _ = r.handle.await;
+                let (stats, provider) = {
+                    let a = agent.lock().await;
+                    (a.last_stats().cloned(), a.provider_label())
+                };
                 if let Some(c) = cfg.allowed_chat {
-                    let _ =
-                        send_message_id(&client, cfg, c, "⏹ Turn timed out and was stopped.").await;
+                    let mut notice = "⏹ Turn timed out and was stopped.".to_string();
+                    if let Some(stats) = stats.as_ref() {
+                        if let Some(footer) = status_footer(stats, &provider, cfg) {
+                            notice.push_str("\n\n");
+                            notice.push_str(&footer);
+                        }
+                    }
+                    let _ = send_message_id(&client, cfg, c, &notice).await;
                 }
-                current = None;
             }
         }
 

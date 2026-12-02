@@ -180,7 +180,9 @@ impl Agent {
             // Trigger on prompt tokens (the real context size), not the sum.
             if self.should_compact(usage.prompt_tokens, compacted) {
                 compacted = true;
-                self.try_compact(usage.prompt_tokens).await;
+                self.maybe_compact(usage.prompt_tokens, &mut stats).await;
+                stats.elapsed_ms = started.elapsed().as_millis() as u64;
+                self.last = Some(stats.clone());
             }
             if let Some(result) = finished {
                 return Ok(result);
@@ -273,7 +275,9 @@ impl Agent {
                 && !cancel.load(Ordering::Relaxed)
             {
                 compacted = true;
-                self.try_compact(usage.prompt_tokens).await;
+                self.maybe_compact(usage.prompt_tokens, &mut stats).await;
+                stats.elapsed_ms = started.elapsed().as_millis() as u64;
+                self.last = Some(stats.clone());
             }
             if let Some(result) = finished {
                 return Ok(result);
@@ -326,6 +330,13 @@ impl Agent {
         );
     }
 
+    fn add_usage(stats: &mut TurnStats, usage: provider::Usage) {
+        stats.prompt_tokens += usage.prompt_tokens;
+        stats.completion_tokens += usage.completion_tokens;
+        stats.total_tokens += usage.total_tokens;
+        stats.cost += usage.cost;
+    }
+
     /// Compaction trigger with hysteresis: at the threshold, but after a
     /// compaction already ran this turn only again half a budget later.
     fn should_compact(&self, prompt_tokens: u64, compacted: bool) -> bool {
@@ -335,20 +346,21 @@ impl Agent {
     }
 
     /// Best-effort compaction: a failure is logged and the turn goes on.
-    async fn try_compact(&mut self, tokens: u64) {
-        if let Err(e) = self.maybe_compact(tokens).await {
-            crate::error!("compaction failed (history kept): {e}");
-        }
-    }
-
-    async fn maybe_compact(&mut self, tokens: u64) -> Result<(), String> {
+    async fn maybe_compact(&mut self, tokens: u64, stats: &mut TurnStats) {
         crate::info!(
             "compacting history ({} messages, {tokens} tok)",
             self.history.len()
         );
         let head = self.head_len();
-        let (dropped, usage) = compact::compact(&self.provider, &mut self.history, head).await?;
+        let (dropped, usage) = match compact::compact(&self.provider, &mut self.history, head).await {
+            Ok(result) => result,
+            Err(e) => {
+                crate::error!("compaction failed (history kept): {e}");
+                return;
+            }
+        };
         self.log_usage(0, usage);
+        Self::add_usage(stats, usage);
         crate::info!(
             "compacted to {} messages ({} tok, ${:.6})",
             self.history.len(),
@@ -357,11 +369,16 @@ impl Agent {
         );
         // The dropped span is the last chance to salvage durable facts.
         if !dropped.is_empty() {
-            if let Err(e) = self.memory.distill(&self.provider, &dropped).await {
-                crate::error!("memory distill after compaction failed: {e}");
+            match self.memory.distill(&self.provider, &dropped).await {
+                Ok((_, usage)) => {
+                    self.log_usage(0, usage);
+                    Self::add_usage(stats, usage);
+                }
+                Err(e) => crate::error!("memory distill after compaction failed: {e}"),
             }
         }
-        Ok(())
+        stats.elapsed_ms = stats.elapsed_ms.max(0);
+        self.last = Some(stats.clone());
     }
 
     /// Drop the conversation, keeping the system prompt and the memory profile.

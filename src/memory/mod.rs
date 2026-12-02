@@ -213,13 +213,17 @@ impl Memory {
     /// Extract durable facts from a conversation tail and append them to the
     /// log (core suggestions are staged for review). Backs compaction, `/new`
     /// and shutdown. One model call, cheap: the tail is capped.
-    pub async fn distill(&self, provider: &Provider, tail: &[Message]) -> Result<usize, String> {
+    pub async fn distill(
+        &self,
+        provider: &Provider,
+        tail: &[Message],
+    ) -> Result<(usize, crate::agent::Usage), String> {
         if !self.cfg.enabled || !self.cfg.log_enabled {
-            return Ok(0);
+            return Ok((0, crate::agent::Usage::default()));
         }
         let convo = render_convo(tail);
         if convo.trim().len() < 40 {
-            return Ok(0);
+            return Ok((0, crate::agent::Usage::default()));
         }
         let prompt = format!(
             "Read this conversation excerpt and extract DURABLE memory.\n\
@@ -238,7 +242,7 @@ impl Memory {
             Message::system("You extract durable memory as strict JSON."),
             Message::user(&prompt),
         ];
-        let (msg, _) = provider.complete(&request, &[]).await?;
+        let (msg, usage) = provider.complete(&request, &[]).await?;
         let raw = msg.text_content();
         let cleaned = extract_json(&raw).to_string();
         let parsed: DistillOut =
@@ -264,7 +268,7 @@ impl Memory {
         if added > 0 || core_proposals > 0 {
             crate::info!("memory: distilled {added} fact(s), staged proposals");
         }
-        Ok(added)
+        Ok((added, usage))
     }
 
     /// True when there are staged proposals worth folding into the profile.
