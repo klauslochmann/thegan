@@ -5,7 +5,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 BASE = "https://thegan.klauslochmann.com"
 REPO = "https://github.com/klauslochmann/thegan"
-VERSION = "0.5.1"
+VERSION = "0.5.2"
 TODAY = datetime.date.today().isoformat()
 # sitemap/JSON-LD dates must reflect real content changes, not the build day.
 try:
@@ -124,7 +124,7 @@ import json
 def ld(obj): return '<script type="application/ld+json">'+json.dumps(obj,ensure_ascii=False)+'</script>'
 
 FAQ = [
- ("What is Thegan?","Thegan is a minimal AI agent written in Rust that you talk to exclusively through Telegram. It has its own agent loop, eight built-in tools (bash, read, write, edit, grep, memory, web_search, web_fetch), small file-based memory and talks to OpenAI, Anthropic, Google or any model OpenRouter offers. The release binary is under 2 MB on ARM."),
+ ("What is Thegan?","Thegan is a minimal AI agent written in Rust that you talk to exclusively through Telegram. It has its own agent loop, nine built-in tools (bash, read, write, edit, grep, memory, web_search, web_fetch, spawn), small file-based memory and talks to OpenAI, Anthropic, Google or any model OpenRouter offers. The release binary is under 2 MB on ARM."),
  ("Does Thegan run on a Raspberry Pi?","Yes — that is what it is built for. Thegan ships a static 1.9 MB ARMv7 binary for 32-bit Raspberry Pi OS and an arm64 build for 64-bit systems. On a Raspberry Pi 3 Model B it uses about 2 MB of RAM at idle. Install it with: curl -fsSL https://thegan.klauslochmann.com/install.sh | sh"),
  ("Which Raspberry Pi models are supported?","Any Pi that runs Raspberry Pi OS or another Linux with systemd: Pi 2, 3, 4, 5, Zero 2 W and Pi 400. 32-bit systems use the ARMv7 build, 64-bit systems the arm64 build. The installer picks the right one automatically. The Pi Zero (ARMv6) and Pi 1 are not covered by the prebuilt binaries."),
  ("Does Thegan run on Windows?","Yes \u2014 there is a prebuilt x86_64 Windows binary. Install it in PowerShell with: irm https://thegan.klauslochmann.com/install.ps1 | iex. There is no systemd on Windows, so background jobs run through Task Scheduler, and the shell tool uses cmd.exe."),
@@ -134,7 +134,7 @@ FAQ = [
  ("Can Thegan search the web?","Yes \u2014 web_search finds pages and web_fetch reads one. Search runs the backends in the order you set with THEGAN_SEARCH_BACKENDS (default tavily,google,searxng,duckduckgo,wikipedia) and returns the first that has results: Tavily with TAVILY_API_KEY, Google Programmable Search with GOOGLE_SEARCH_API_KEY + GOOGLE_SEARCH_CX, a self-hosted SearxNG via THEGAN_SEARCH_URL, or the keyless DuckDuckGo Instant Answer and Wikipedia APIs. It works with no key at all, and gets a real search index once you add Tavily, Google or a SearxNG."),
  ("Is Thegan safe to run on my server?","Only the single Telegram chat configured in THEGAN_CHAT may talk to the bot, and stale messages are dropped. Tools run without a permission layer, so you should run it on a machine you trust and never expose it. The system prompt makes the agent ask for confirmation before it changes any state."),
  ("How does Thegan remember things?","Memory is two plain files: a small curated profile (core.md) that is injected into every turn, and an append-only searchable log (log.jsonl). Facts are distilled on compaction, on /new and on shutdown. There is no database and no vector store."),
- ("Does Thegan have a scheduler or sub-agents?","No. Background work is delegated to systemd: timers call the binary in one-shot mode with thegan --once \"<prompt>\". There are no sub-agents by design."),
+ ("Does Thegan have a scheduler or sub-agents?","No sub-agents, by design. Recurring work is delegated to systemd: timers call the binary in one-shot mode with thegan --once \"<prompt>\". Work that is meant to outlive a single turn inside the chat — a build, a benchmark, a big download — uses the spawn tool (start/list/stop), which returns at once and logs the job under <memory dir>/jobs/."),
  ("What does it cost to run?","The binary itself is free and open source. You pay only for the model usage of the provider you pick — and Thegan gives full cost transparency: every LLM call is reported in your Telegram chat. Each reply ends with a status footer showing the turn's cost (including the live status summaries), and background work — one-shot jobs, memory distillation and curation — posts its own usage line with tokens and cost. Exact for OpenRouter, which reports it, and derived from your configured prices for the others; a call the provider did not price shows n/a (nothing ran) or unknown rather than looking free."),
  ("How do I find my Telegram chat id?","Message @userinfobot in Telegram — it replies with your numeric user id, which is what THEGAN_CHAT expects for a private chat. Put it in ~/.config/thegan/env next to the bot token and the provider key. The installer writes an env template with this hint included."),
  ("What license is Thegan under?","Thegan is dual-licensed under MIT or Apache-2.0, at your option."),
@@ -222,7 +222,7 @@ thegan: env template written to ~/.config/thegan/env.example
 <article class="card"><div class="ico">🧠</div><h3>File-based memory</h3><p>A curated <code>core.md</code> injected every turn plus a searchable <code>log.jsonl</code>. No database, no embeddings — just files you can <code>grep</code>.</p></article>
 <article class="card"><div class="ico">📎</div><h3>Files in, files out</h3><p>Send a photo, PDF or voice note and Thegan fetches it, saves it and drops its path into the prompt. Images go straight to a vision model — no extra service.</p></article>
 <article class="card"><div class="ico">🛡️</div><h3>Locked to one chat</h3><p>Only the chat in <code>THEGAN_CHAT</code> may talk to the bot. Stale messages are dropped. State changes need confirmation first.</p></article>
-<article class="card"><div class="ico">⏱️</div><h3>systemd, not a scheduler</h3><p>Background work is a timer calling <code>thegan --once "…"</code>. Nothing to run, nothing to learn, nothing to break.</p></article>
+<article class="card"><div class="ico">⏱️</div><h3>systemd, not a scheduler</h3><p>Recurring work is a timer calling <code>thegan --once "…"</code>. A job that must outlive one turn goes through the <code>spawn</code> tool instead of a detach hack. Nothing to run, nothing to learn, nothing to break.</p></article>
 <article class="card"><div class="ico">🔌</div><h3>Bring your own model</h3><p>OpenAI, Anthropic, Google or any model OpenRouter offers. One <code>THEGAN_PROVIDER</code> switch, no code changes.</p></article>
 <article class="card"><div class="ico">🧾</div><h3>Full cost transparency</h3><p>Every LLM call lands in your Telegram chat: each reply ends with provider, model, context fill and the turn's real cost, and background jobs, memory distillation and curation post their own usage lines. Nothing is billed silently.</p></article>
 </div></div></section>
@@ -315,7 +315,7 @@ def docs():
       {"@type":"ListItem","position":1,"name":"Thegan","item":BASE+"/"},
       {"@type":"ListItem","position":2,"name":"Documentation","item":BASE+"/docs.html"}]}
     art = {"@context":"https://schema.org","@type":"TechArticle","headline":"Thegan documentation","url":BASE+"/docs.html","inLanguage":"en","dateModified":LASTMOD,"author":{"@type":"Person","name":"Klaus Lochmann"}}
-    toc = """<nav class="toc" aria-label="Sections"><a href="#usage">Usage</a><a href="#providers">Providers</a><a href="#config">Configuration</a><a href="#commands">Chat commands</a><a href="#tools">Tools</a><a href="#attachments">Attachments</a><a href="#web">Web search</a><a href="#costs">Costs</a><a href="#raspberry-pi">Raspberry Pi</a><a href="#windows">Windows</a><a href="#systemd">systemd</a><a href="#upgrade">Upgrade &amp; uninstall</a><a href="#security">Security</a></nav>"""
+    toc = """<nav class="toc" aria-label="Sections"><a href="#usage">Usage</a><a href="#providers">Providers</a><a href="#config">Configuration</a><a href="#commands">Chat commands</a><a href="#tools">Tools</a><a href="#jobs">Long jobs</a><a href="#attachments">Attachments</a><a href="#web">Web search</a><a href="#costs">Costs</a><a href="#raspberry-pi">Raspberry Pi</a><a href="#windows">Windows</a><a href="#systemd">systemd</a><a href="#upgrade">Upgrade &amp; uninstall</a><a href="#security">Security</a></nav>"""
     return head("Thegan documentation — configuration, commands and systemd","Install, configure and operate Thegan: environment variables, Telegram chat commands, one-shot mode and systemd units.","/docs.html",ld(bc)+ld(art),"article")+f"""
 <main id="main"><article><div class="crumbs"><a href="/">Thegan</a> › Documentation</div>
 <h1>Documentation</h1>
@@ -340,7 +340,11 @@ THEGAN_MODEL=claude-sonnet-4-6</pre>
 <h2 id="commands">Chat commands</h2>
 <div class="tblwrap"><table><thead><tr><th>Command</th><th>What it does</th></tr></thead><tbody>{cm}</tbody></table></div>
 <h2 id="tools">Built-in tools</h2>
-<p><code>bash</code>, <code>read</code>, <code>write</code>, <code>edit</code>, <code>grep</code>, <code>memory</code>, <code>web_search</code> and <code>web_fetch</code>. Tool results are capped at roughly 2000 lines / 50 KB, and <code>bash</code> is killed after <code>THEGAN_BASH_TIMEOUT</code> seconds, so one huge command cannot flood the context.</p>
+<p><code>bash</code>, <code>read</code>, <code>write</code>, <code>edit</code>, <code>grep</code>, <code>memory</code>, <code>web_search</code>, <code>web_fetch</code> and <code>spawn</code>. Tool results are capped at roughly 2000 lines / 50 KB, and <code>bash</code> is killed — the whole process group — after <code>THEGAN_BASH_TIMEOUT</code> seconds, so one huge command can neither flood the context nor leave orphans behind.</p>
+<h2 id="jobs">Long-running jobs</h2>
+<p>A turn is bounded: <code>bash</code> dies after <code>THEGAN_BASH_TIMEOUT</code> seconds (default 60) and the turn is force-stopped after <code>THEGAN_TURN_TIMEOUT</code> (default 300). Work that needs longer — a build, a benchmark, a large download — goes through the <code>spawn</code> tool:</p>
+<ul><li><code>spawn action=start name=build command="cargo build --release"</code> runs the command in its own session and returns at once.</li><li><code>spawn action=list</code> shows every job with its status and the tail of its log; the exit code lands in the job directory.</li><li><code>spawn action=stop name=build</code> kills the job's process group.</li></ul>
+<p>Jobs live under <code>&lt;memory dir&gt;/jobs/&lt;name&gt;/</code> (log, pid, command, exit code); at most 8 run at once, and names are limited to letters, digits, <code>-</code> and <code>_</code>. The job directory is the durable record — read the full log with the <code>read</code> tool.</p>
 <h2 id="attachments">Attachments</h2>
 <p>Send a photo, document, voice note, audio, video or sticker and Thegan fetches it with <code>getFile</code>, saves it under <code>THEGAN_UPLOAD_DIR</code> and appends the saved path to the prompt, so the agent can open it with its own tools. A caption, if present, becomes the question. Attachments larger than <code>THEGAN_MAX_UPLOAD_MB</code> (default 20 MB — Telegram's own bot limit) are refused with a short notice.</p>
 <p>Images are additionally sent to the model as inline vision content. Set <code>THEGAN_VISION=off</code> to send only the path — useful for a text-only model or to avoid image tokens. If a model rejects image input, the turn is retried once automatically without the image.</p>

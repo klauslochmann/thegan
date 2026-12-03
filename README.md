@@ -89,8 +89,15 @@ helper.
   (`THEGAN_MAX_AGE`) are dropped. Run it in a place you
   trust; do not expose it.
 - **Capped tool output.** Tool results are trimmed to ~2000 lines / 50 KB and
-  `bash` is killed after `THEGAN_BASH_TIMEOUT` seconds, so one huge command
-  cannot blow up the context or wedge the agent.
+  `bash` is killed after `THEGAN_BASH_TIMEOUT` seconds (the whole process
+  group, so nothing is orphaned), and a turn is force-stopped after
+  `THEGAN_TURN_TIMEOUT`, so one huge command cannot blow up the context or
+  wedge the agent.
+- **Long jobs outlive the turn.** The `spawn` tool starts a command in its own
+  session, logs it under `<memory dir>/jobs/<name>/` (with pid and exit code)
+  and returns at once; later turns poll it with `spawn action=list`, read the
+  log, or `spawn action=stop`. At most 8 jobs run at a time. Use it for builds,
+  benchmarks and downloads instead of detaching inside `bash`.
 - **Web access.** `web_fetch` downloads any http(s) URL and returns its
   readable text (HTML stripped of tags and scripts). `web_search` tries a
   configurable ordered list of backends (`THEGAN_SEARCH_BACKENDS`, default
@@ -106,10 +113,11 @@ helper.
   log (`log.jsonl`) on compaction, `/new` and shutdown. Plain files, no
   database. See [docs/memory-design.md](docs/memory-design.md).
 - **No sub-agents.**
-- **Background work via systemd.** There is no built-in scheduler for arbitrary
-  jobs; timers call the binary in one-shot mode (`thegan --once "<prompt>"`).
-  The one exception is memory curation, which the running service performs
-  itself (see [Memory](#memory)).
+- **Background work via systemd, long jobs via `spawn`.** There is no built-in
+  scheduler for arbitrary jobs; timers call the binary in one-shot mode
+  (`thegan --once "<prompt>"`), and the `spawn` tool covers work that must
+  outlive a single turn. The one exception is memory curation, which the
+  running service performs itself (see [Memory](#memory)).
 - **Replies stream.** The model's text is edited into the Telegram message as
   it arrives, throttled to about one edit per second; the final answer is
   written in one last edit, converted from Markdown to Telegram HTML (bold, italic, code, links, lists, quotes; tables become monospace blocks; plain text if Telegram rejects it). A "typing…" indicator is refreshed for as long as
