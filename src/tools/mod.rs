@@ -4,6 +4,7 @@ mod bash;
 mod edit;
 mod grep;
 mod read;
+mod spawn;
 mod web;
 mod write;
 
@@ -60,6 +61,22 @@ impl ToolRegistry {
                         "type": "object",
                         "properties": { "command": { "type": "string" } },
                         "required": ["command"]
+                    }
+                }
+            }),
+            json!({
+                "type": "function",
+                "function": {
+                    "name": "spawn",
+                    "description": "Manage detached background jobs that survive the bash timeout and turn limits. action=start runs 'command' via sh in a new session, logging to <memory dir>/jobs/<name>/log, and returns immediately; the exit code lands in that dir's 'exit' file. action=list shows all jobs with status and log tail. action=stop kills a running job by name. Use this for anything expected to run longer than the bash timeout (builds, benchmarks, downloads); poll with action=list in later turns.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "action": { "type": "string", "enum": ["start", "list", "stop"] },
+                            "name": { "type": "string", "description": "short job id (letters, digits, -, _); required for start and stop" },
+                            "command": { "type": "string", "description": "shell command to run; required for start" }
+                        },
+                        "required": ["action"]
                     }
                 }
             }),
@@ -171,6 +188,7 @@ impl ToolRegistry {
         };
         let raw = match name {
             "bash" => bash::run(&value, cancel),
+            "spawn" => spawn::run(&value),
             "read" => read::run(&value),
             "write" => write::run(&value),
             "edit" => edit::run(&value),

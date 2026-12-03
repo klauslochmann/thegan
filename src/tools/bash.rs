@@ -151,12 +151,32 @@ fn join_bounded(h: std::thread::JoinHandle<Vec<u8>>) -> Vec<u8> {
 /// Kill a whole process group (negative pid) so grandchildren cannot keep the
 /// command's pipes open past its end — which would wedge the drain threads and,
 /// with them, the entire turn.
+///
+/// Uses the `kill` syscall directly: spawning the external `kill` binary
+/// silently fails in minimal containers where coreutils' `/bin/kill` is not
+/// installed (dash's `kill` is a shell builtin only), which previously let
+/// timed-out or cancelled commands keep running as orphans.
 #[cfg(unix)]
 fn kill_group(pgid: u32) {
-    let _ = Command::new("kill")
-        .arg("-KILL")
-        .arg(format!("-{pgid}"))
-        .status();
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    const SIGKILL: i32 = 9;
+    // Negative pid addresses the whole group. i32::MIN cannot be negated, so
+    // a pgid that does not fit is rejected rather than wrapped.
+    let Ok(pid) = i32::try_from(pgid) else {
+        crate::error!("bash: cannot kill process group {pgid}: pid out of range");
+        return;
+    };
+    // SAFETY: plain libc call, no pointers involved.
+    let rc = unsafe { kill(-pid, SIGKILL) };
+    if rc != 0 {
+        let err = std::io::Error::last_os_error();
+        // ESRCH just means the group is already gone — nothing to report.
+        if err.raw_os_error() != Some(3) {
+            crate::error!("bash: kill(-{pgid}, SIGKILL) failed: {err}");
+        }
+    }
 }
 
 /// Windows equivalent: kill the process tree with `taskkill /T`.
@@ -219,5 +239,24 @@ mod tests {
         let cancel = AtomicBool::new(false);
         let out = run_with_timeout("sleep 30", Duration::from_secs(1), &cancel).unwrap();
         assert!(out.contains("timed out"), "{out}");
+    }
+
+    /// The whole process group must die, not just the shell: a grandchild
+    /// (shell loop spawning a long compute job) must not survive the timeout.
+    #[cfg(unix)]
+    #[test]
+    fn timeout_kills_grandchildren() {
+        let marker = std::env::temp_dir().join(format!("thegan-kill-test-{}", std::process::id()));
+        let _ = std::fs::remove_file(&marker);
+        let cancel = AtomicBool::new(false);
+        // Shell stays alive waiting; grandchild touches the marker after 3s
+        // unless the group kill reaches it.
+        let cmd = format!("(sleep 3; touch {}) & wait", marker.display());
+        let out = run_with_timeout(&cmd, Duration::from_secs(1), &cancel).unwrap();
+        assert!(out.contains("timed out"), "{out}");
+        std::thread::sleep(Duration::from_secs(4));
+        let survived = marker.exists();
+        let _ = std::fs::remove_file(&marker);
+        assert!(!survived, "grandchild survived the group kill");
     }
 }

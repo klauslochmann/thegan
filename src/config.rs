@@ -12,6 +12,7 @@ You also have web access: use web_search to find pages and web_fetch to read one
 
 Available tools:
 - bash: run a shell command and return its output
+- spawn: start/stop/list detached background jobs for long-running work
 - read: read a text file
 - write: create or overwrite a file
 - edit: replace a piece of text in a file
@@ -55,6 +56,11 @@ Rules:
 - When a change is needed, ask first and show the exact file or command verbatim
   (see Guardrails). Read a file before editing it.
 - Use read to examine a file instead of cat or sed.
+- bash commands are killed after THEGAN_BASH_TIMEOUT seconds (default 60), and
+  a whole turn after THEGAN_TURN_TIMEOUT (default 300). For anything longer —
+  builds, benchmarks, big downloads — use spawn (action=start) instead of bash,
+  then poll with spawn action=list in later turns; never try to detach with
+  nohup/setsid inside bash.
 - Tool output is capped (about 2000 lines / 50 KB); narrow commands with grep,
   head or tail instead of dumping whole files or logs.
 - Skip narration: do not preface with "let me check". Act, then report.
@@ -333,7 +339,7 @@ impl MemoryConfig {
 
 /// `$XDG_DATA_HOME` (or `~/.local/share`), the base for durable state. On
 /// Windows it falls back to `%LOCALAPPDATA%`.
-fn data_dir() -> PathBuf {
+pub(crate) fn data_dir() -> PathBuf {
     if let Some(x) = env::var_os("XDG_DATA_HOME") {
         return PathBuf::from(x);
     }
