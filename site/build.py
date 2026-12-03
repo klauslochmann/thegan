@@ -144,10 +144,10 @@ def home():
 <main id="main">
 <div class="hero"><div class="wrap">
 <span class="pill"><b>Built for Raspberry Pi</b> · Rust · v{VERSION} · MIT OR Apache-2.0</span>
-<h1>A tiny agent.<br><em>Loyal. Fast. Yours.</em></h1>
-<p class="lead">Thegan is an AI agent that lives in Telegram and feels at home on a Raspberry Pi: a single static binary, about 2&nbsp;MB of RAM at idle, no runtime, no database, no Docker.</p>
+<h1>Your AI agent.<br><em>On your Raspberry Pi.</em></h1>
+<p class="lead">Thegan is a self-hosted AI agent you control through Telegram: one static Rust binary, about 2&nbsp;MB of RAM at idle, no Docker, no database and no inbound ports.</p>
 <div class="term" style="max-width:640px;margin:0 auto 26px"><pre class="cp">curl -fsSL https://thegan.klauslochmann.com/install.sh | sh</pre></div>
-<div class="cta"><a class="btn p" href="#raspberry-pi">Why Raspberry Pi</a><a class="btn" href="/case.html">Runs on a router →</a><a class="btn" href="{REPO}" rel="noopener">View on GitHub ↗</a></div>
+<div class="cta"><a class="btn p" href="#install">Install Thegan</a><a class="btn" href="#raspberry-pi">Why Raspberry Pi</a><a class="btn" href="{REPO}" rel="noopener">View on GitHub ↗</a></div>
 <div class="stats">
 <div class="stat"><b>1.9 MB</b><span>static ARMv7 binary</span></div>
 <div class="stat"><b>~2 MB</b><span>RAM at idle (Pi 3)</span></div>
@@ -155,9 +155,17 @@ def home():
 <div class="stat"><b>5</b><span>platforms prebuilt</span></div></div>
 </div></div>
 
-<section class="alt" aria-labelledby="demo"><div class="wrap two">
+<section class="alt" aria-labelledby="use-cases"><div class="wrap"><h2 id="use-cases">A private assistant for real tasks</h2>
+<p class="sub">Ask from Telegram. Thegan can inspect your machine, read files and search the web, while asking before it changes anything.</p>
+<div class="grid">
+<article class="card"><div class="ico">🖥️</div><h3>Diagnose your server</h3><p>“Why did the backup fail?” Thegan reads logs, checks disk space and explains what happened before suggesting a repair.</p></article>
+<article class="card"><div class="ico">📎</div><h3>Send it a file</h3><p>Send a PDF, photo, voice note or log file in Telegram and ask for a summary or the important problems.</p></article>
+<article class="card"><div class="ico">⏱️</div><h3>Run checks on schedule</h3><p>Use ordinary systemd timers for recurring checks and receive the result in your private Telegram chat.</p></article>
+</div></div></section>
+
+<section aria-labelledby="demo"><div class="wrap two">
 <div><h2 id="demo">Chat in. Work done.</h2>
-<p class="sub" style="margin-bottom:0">Message your bot like a colleague. Thegan streams its answer into the Telegram message as it is written, shows a live plain-language status while tools run, and ends every turn with the exact cost.</p>
+<p class="sub" style="margin-bottom:0">Message your own server like a colleague. Thegan streams its answer into the Telegram message as it is written, shows a live plain-language status while tools run, and ends every turn with the exact cost.</p>
 <ul class="chk"><li><b>Streaming replies</b> edited into one message, Markdown converted to Telegram HTML.</li><li><b>Live status</b> from a cheap utility model while tools are running.</li><li><b>Never blocked</b> — <code>/stop</code> works even mid-turn; extra messages are queued.</li><li><b>Full cost transparency</b> — background model calls (status summaries, memory distillation, one-shot jobs) are reported in the chat too.</li></ul></div>
 <div class="term" role="img" aria-label="Example Telegram conversation with Thegan"><div class="bar"><i></i><i></i><i></i></div><pre><span class="b">you ›</span> why is the backup job red?
 

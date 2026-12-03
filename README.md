@@ -1,8 +1,56 @@
-# thegan
+# Thegan
 
-A minimal, Telegram-only agent in Rust, built for the Raspberry Pi (static 1.9 MB ARMv7 binary, ~2 MB RAM idle). Its name is Old High German for a
-*thegan* — a retainer or sworn servant, which is exactly what it is meant to
-be: a small, loyal helper.
+Your own AI agent on a Raspberry Pi, controlled through Telegram.
+
+Thegan is a self-hosted Linux agent for people who want an assistant that can
+inspect files, logs and services on their own machine — without Docker, a web
+dashboard or a large runtime. It is a single static Rust binary that runs
+outbound-only through Telegram long polling.
+
+- **1.9 MB** static ARMv7 binary
+- **About 2 MB RAM** at idle on a Raspberry Pi 3
+- **No Docker, runtime or database**
+- **No inbound ports** or port forwarding
+- Bring your own **OpenAI, Anthropic, Google or OpenRouter** model
+- **MIT / Apache-2.0** licensed
+
+## Install
+
+```sh
+curl -fsSL https://thegan.klauslochmann.com/install.sh | sh
+```
+
+Then create a Telegram bot with [@BotFather](https://t.me/BotFather), configure
+your bot token, model-provider key and chat ID, and run `thegan --serve`. The
+complete setup is documented in the [installation guide](https://thegan.klauslochmann.com/docs.html).
+
+## What can it do?
+
+From Telegram, you can ask Thegan to:
+
+- diagnose a failed backup or systemd service from its logs;
+- inspect disk space, processes and configuration files;
+- summarize a PDF, photo, voice note or other uploaded file;
+- search the web and report the relevant sources;
+- run recurring checks through ordinary systemd timers; and
+- make changes only after asking for confirmation.
+
+Thegan keeps its memory in two plain files, streams replies into Telegram,
+responds to `/stop` while a turn is running and reports the actual model cost
+at the end of every turn.
+
+[Documentation](https://thegan.klauslochmann.com/docs.html) · [Releases](https://github.com/klauslochmann/thegan/releases) · [Website](https://thegan.klauslochmann.com/)
+
+## Why Thegan?
+
+Most AI agents are built as broad platforms with many dependencies. Thegan is
+intentionally narrower: Telegram is the interface, Linux and systemd provide
+the runtime, and plain files provide memory. That makes it small enough for a
+Raspberry Pi, straightforward to audit and useful as a private server
+assistant.
+
+Its name is Old High German for a retainer or sworn servant — a small, loyal
+helper.
 
 ## Design goals
 
