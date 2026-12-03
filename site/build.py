@@ -5,7 +5,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 BASE = "https://thegan.klauslochmann.com"
 REPO = "https://github.com/klauslochmann/thegan"
-VERSION = "0.4.4"
+VERSION = "0.4.5"
 TODAY = datetime.date.today().isoformat()
 OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "dist")
 os.makedirs(OUT, exist_ok=True)
