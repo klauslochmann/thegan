@@ -82,7 +82,9 @@ article pre{background:#05070d;border:1px solid var(--line);border-radius:12px;p
 .cpw{position:relative}.cpw>pre{padding-right:96px!important}
 .cpb{position:absolute;top:10px;right:10px;background:#1a2342;color:var(--fg);border:1px solid var(--line);border-radius:8px;padding:6px 12px;font:600 13px/1 -apple-system,"Segoe UI",sans-serif;cursor:pointer}
 .cpb:hover{background:#243059}.cpb.ok{color:var(--acc2);border-color:var(--acc2)}
-@media(max-width:860px){.grid{grid-template-columns:1fr}.two{grid-template-columns:1fr}.stats{grid-template-columns:repeat(2,1fr)}nav a:not(.gh):not(.keep){display:none}.hero{padding:64px 0 48px}.cpw{padding-top:42px}.cpw .cpb{top:8px;right:8px}.cpw>pre{padding-right:22px!important;white-space:pre-wrap;overflow-wrap:anywhere}}
+@media(max-width:860px){.grid{grid-template-columns:1fr}.two{grid-template-columns:1fr}.stats{grid-template-columns:repeat(2,1fr)}nav a:not(.gh):not(.keep){display:none}.hero{padding:64px 0 48px}.cpw{padding-top:36px}.cpw .cpb{top:6px;right:6px;padding:5px 10px;font-size:12px}.cpw>pre{padding:12px 14px!important;white-space:pre-wrap;overflow-wrap:break-word;word-break:normal}}
+@media(max-width:520px){.hero .cpw>pre{font-size:13px}.wrap{padding:0 16px}.cpw{padding-top:34px}}
+@media(max-width:400px){.hero .cpw>pre{font-size:12px}}
 .toc{display:flex;flex-wrap:wrap;gap:8px 16px;background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px 18px;margin:18px 0;font-size:14px}.toc a{color:var(--mut)}.toc a:hover{color:var(--fg)}
 @media(prefers-reduced-motion:no-preference){.btn{transition:transform .15s}}
 """
@@ -159,7 +161,7 @@ def home():
 <span class="pill"><b>Built for Raspberry Pi</b> · Rust · v{VERSION} · MIT OR Apache-2.0</span>
 <h1>Your AI agent.<br><em>On your Raspberry Pi.</em></h1>
 <p class="lead">Thegan is a self-hosted AI agent you control through Telegram: one static Rust binary, about 2&nbsp;MB of RAM at idle, no Docker, no database and no inbound ports.</p>
-<div class="term" style="max-width:640px;margin:0 auto 26px"><pre class="cp">curl -fsSL https://thegan.klauslochmann.com/install.sh | sh</pre></div>
+<div class="term" style="max-width:640px;margin:0 auto 26px"><pre class="cp">curl -fsSL https://thegan.klauslochmann.com/<wbr><span style="white-space:nowrap">install.sh | sh</span></pre></div>
 <div class="cta"><a class="btn p" href="#install">Install Thegan</a><a class="btn" href="#raspberry-pi">Why Raspberry Pi</a><a class="btn" href="{REPO}" rel="noopener">View on GitHub ↗</a></div>
 <div class="stats">
 <div class="stat"><b>1.9 MB</b><span>static ARMv7 binary</span></div>
