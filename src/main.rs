@@ -170,7 +170,7 @@ async fn run() -> Result<(), String> {
             let (report, usage) = mem.curate(&provider).await?;
             crate::info!("memory: {report}");
             let footer = telegram::memory_footer(&provider.label(), &cfg.model, &usage);
-            let message = format!("Memory curation finished: {report}\\n{footer}");
+            let message = telegram::curate_notice(&report, &footer);
             telegram::send_message(&cfg, &message).await?;
         }
         // The service is the default; `--serve` and a bare invocation run it.

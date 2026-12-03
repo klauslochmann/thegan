@@ -5,7 +5,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 BASE = "https://thegan.klauslochmann.com"
 REPO = "https://github.com/klauslochmann/thegan"
-VERSION = "0.5.0"
+VERSION = "0.5.1"
 TODAY = datetime.date.today().isoformat()
 # sitemap/JSON-LD dates must reflect real content changes, not the build day.
 try:

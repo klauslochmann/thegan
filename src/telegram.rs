@@ -735,7 +735,7 @@ pub async fn serve(cfg: &Config, agent: Agent) -> Result<(), String> {
                     Ok((report, usage)) => {
                         crate::info!("memory: daily curation: {report}");
                         let footer = memory_footer(provider.label(), &curate_cfg.model, &usage);
-                        let _ = send_message(&curate_cfg, &format!("Memory curation finished: {report}\\n{footer}")).await;
+                        let _ = send_message(&curate_cfg, &curate_notice(&report, &footer)).await;
                     }
                     Err(e) => crate::error!("memory: daily curation failed: {e}"),
                 }
@@ -996,10 +996,9 @@ pub async fn serve(cfg: &Config, agent: Agent) -> Result<(), String> {
                         tokio::spawn(async move {
                             let result = rx.await;
                             let message = match result {
-                                Ok(Ok((facts, usage))) => format!(
-                                    "Memory distilling finished: {facts} fact(s) added.\n{}",
-                                    memory_footer(&provider, &model, &usage)
-                                ),
+                                Ok(Ok((facts, usage))) => {
+                                    distill_notice(facts, &memory_footer(&provider, &model, &usage))
+                                }
                                 Ok(Err(e)) => format!("Memory distilling failed: {e}"),
                                 Err(_) => "Memory distilling was cancelled.".to_string(),
                             };
@@ -1247,10 +1246,7 @@ async fn shutdown(
     .await;
     match done {
         Ok((provider, model, Some(Ok((facts, usage))))) => {
-            let message = format!(
-                "Memory distilling finished: {facts} fact(s) added.\\n{}",
-                memory_footer(&provider, &model, &usage)
-            );
+            let message = distill_notice(facts, &memory_footer(&provider, &model, &usage));
             if let Some(chat) = cfg.allowed_chat {
                 let _ = send_message_id(client, cfg, chat, &message).await;
             }
@@ -1453,10 +1449,7 @@ async fn run_turn(
         crate::error!("could not finalize reply: {e}");
     }
     for (facts, usage) in distillations {
-        let message = format!(
-            "Memory distilling finished: {facts} fact(s) added.\\n{}",
-            memory_footer(&provider, &model, &usage)
-        );
+        let message = distill_notice(facts, &memory_footer(&provider, &model, &usage));
         let _ = send_message_id(&client, &cfg, chat_id, &message).await;
     }
 }
@@ -1501,6 +1494,18 @@ async fn run_compact(
 }
 
 /// One-line accounting for a memory distillation call.
+/// The "Memory distilling finished" notice: the fact count, then the usage
+/// footer on its own line. Built in one place so the newline cannot regress
+/// into a literal `\n` in the message text.
+pub(crate) fn distill_notice(facts: usize, footer: &str) -> String {
+    format!("Memory distilling finished: {facts} fact(s) added.\n{footer}")
+}
+
+/// The curation counterpart of [`distill_notice`].
+pub(crate) fn curate_notice(report: &str, footer: &str) -> String {
+    format!("Memory curation finished: {report}\n{footer}")
+}
+
 pub(crate) fn memory_footer(provider: &str, model: &str, usage: &crate::agent::Usage) -> String {
     compact_footer(provider, model, usage)
 }
@@ -2341,5 +2346,24 @@ mod tests {
         assert!(!content.has_images());
         assert!(content.text().contains("Anhang gespeichert"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod notice_tests {
+    use super::*;
+
+    #[test]
+    fn notices_use_real_newlines() {
+        let footer = "openrouter openai/gpt-5.6-luna t580 | 0 in / 0 out | $?";
+        let d = distill_notice(0, footer);
+        assert!(!d.contains('\\'), "literal backslash in notice: {d}");
+        assert_eq!(d.lines().count(), 2);
+        assert!(d.starts_with("Memory distilling finished: 0 fact(s) added."));
+        assert!(d.ends_with(footer));
+
+        let c = curate_notice("3 entries folded", footer);
+        assert!(!c.contains('\\'), "literal backslash in notice: {c}");
+        assert_eq!(c.lines().count(), 2);
     }
 }
