@@ -1,4 +1,5 @@
 use std::io::Read;
+#[cfg(unix)]
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -37,17 +38,29 @@ fn run_with_timeout(
     timeout: Duration,
     cancel: &AtomicBool,
 ) -> Result<String, String> {
-    let mut child = Command::new("sh")
-        .arg("-c")
-        .arg(command)
-        .stdin(Stdio::null())
+    // Unix runs the command through `sh -c`, Windows through `cmd /C`. Both
+    // give the command its own process group/tree so stop and timeout can kill
+    // grandchildren too.
+    #[cfg(unix)]
+    let mut cmd = {
+        let mut c = Command::new("sh");
+        c.arg("-c").arg(command);
+        c
+    };
+    #[cfg(windows)]
+    let mut cmd = {
+        let mut c = Command::new("cmd");
+        c.arg("/C").arg(command);
+        c
+    };
+    cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        // Own process group: on stop/timeout we kill the whole group, so no
-        // grandchild can survive and hold our pipes open.
-        .process_group(0)
-        .spawn()
-        .map_err(|e| e.to_string())?;
+        .stderr(Stdio::piped());
+    // Own process group on Unix: on stop/timeout we kill the whole group, so no
+    // grandchild can survive and hold our pipes open.
+    #[cfg(unix)]
+    cmd.process_group(0);
+    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
     let pgid = child.id();
 
     // Drain both pipes on separate threads so a large output cannot deadlock on
@@ -138,10 +151,20 @@ fn join_bounded(h: std::thread::JoinHandle<Vec<u8>>) -> Vec<u8> {
 /// Kill a whole process group (negative pid) so grandchildren cannot keep the
 /// command's pipes open past its end — which would wedge the drain threads and,
 /// with them, the entire turn.
+#[cfg(unix)]
 fn kill_group(pgid: u32) {
     let _ = Command::new("kill")
         .arg("-KILL")
         .arg(format!("-{pgid}"))
+        .status();
+}
+
+/// Windows equivalent: kill the process tree with `taskkill /T`.
+#[cfg(windows)]
+fn kill_group(pid: u32) {
+    let _ = Command::new("taskkill")
+        .args(["/F", "/T", "/PID"])
+        .arg(pid.to_string())
         .status();
 }
 
@@ -175,6 +198,7 @@ fn drain(reader: &mut impl Read) -> Vec<u8> {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
     #[test]
     fn background_child_does_not_wedge() {
         let cancel = AtomicBool::new(false);
@@ -189,6 +213,7 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
     #[test]
     fn timeout_kills() {
         let cancel = AtomicBool::new(false);

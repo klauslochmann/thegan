@@ -301,12 +301,28 @@ impl MemoryConfig {
     }
 }
 
-/// `$XDG_DATA_HOME` (or `~/.local/share`), the base for durable state.
+/// `$XDG_DATA_HOME` (or `~/.local/share`), the base for durable state. On
+/// Windows it falls back to `%LOCALAPPDATA%`.
 fn data_dir() -> PathBuf {
-    env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .or_else(|| env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
-        .unwrap_or_else(|| PathBuf::from("."))
+    if let Some(x) = env::var_os("XDG_DATA_HOME") {
+        return PathBuf::from(x);
+    }
+    #[cfg(unix)]
+    {
+        if let Some(h) = env::var_os("HOME") {
+            return PathBuf::from(h).join(".local/share");
+        }
+    }
+    #[cfg(windows)]
+    {
+        if let Some(a) = env::var_os("LOCALAPPDATA") {
+            return PathBuf::from(a);
+        }
+        if let Some(h) = env::var_os("USERPROFILE") {
+            return PathBuf::from(h).join("AppData").join("Local");
+        }
+    }
+    PathBuf::from(".")
 }
 
 fn env_usize(key: &str, default: usize) -> usize {

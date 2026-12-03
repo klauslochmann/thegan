@@ -92,6 +92,7 @@ mod tests {
     use super::run;
     use serde_json::json;
 
+    #[cfg(unix)]
     #[test]
     fn survives_symlink_cycle_and_skips_binary() {
         let d = std::env::temp_dir().join(format!("thegan-grep-{}", std::process::id()));

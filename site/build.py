@@ -114,6 +114,7 @@ FAQ = [
  ("What is Thegan?","Thegan is a minimal AI agent written in Rust that you talk to exclusively through Telegram. It has its own agent loop, eight built-in tools (bash, read, write, edit, grep, memory, web_search, web_fetch), small file-based memory and talks to OpenAI, Anthropic, Google or any model OpenRouter offers. The release binary is under 2 MB on ARM."),
  ("Does Thegan run on a Raspberry Pi?","Yes — that is what it is built for. Thegan ships a static 1.9 MB ARMv7 binary for 32-bit Raspberry Pi OS and an arm64 build for 64-bit systems. On a Raspberry Pi 3 Model B it uses about 2 MB of RAM at idle. Install it with: curl -fsSL https://thegan.klauslochmann.com/install.sh | sh"),
  ("Which Raspberry Pi models are supported?","Any Pi that runs Raspberry Pi OS or another Linux with systemd: Pi 2, 3, 4, 5, Zero 2 W and Pi 400. 32-bit systems use the ARMv7 build, 64-bit systems the arm64 build. The installer picks the right one automatically. The Pi Zero (ARMv6) and Pi 1 are not covered by the prebuilt binaries."),
+ ("Does Thegan run on Windows?","Yes \u2014 there is a prebuilt x86_64 Windows binary. Install it in PowerShell with: irm https://thegan.klauslochmann.com/install.ps1 | iex. There is no systemd on Windows, so background jobs run through Task Scheduler, and the shell tool uses cmd.exe."),
  ("Why the name Thegan?","Thegan is the Old High German word for a retainer or sworn servant — a small, loyal helper. That is exactly the role the agent is designed for."),
  ("Which language models can Thegan use?","Thegan speaks to four vendors — OpenRouter (the default), OpenAI, Anthropic and Google. Pick one with THEGAN_PROVIDER and set that vendor's API key; the model is chosen with THEGAN_MODEL. Tool calling, streaming and the status footer work the same for all four. The default is deepseek/deepseek-v4.1-flash via OpenRouter, and a cheaper utility model produces the live status summaries."),
  ("Can I send it photos and files?","Yes. Send a photo, document, voice note, audio, video or sticker and Thegan downloads it with getFile, saves it under THEGAN_UPLOAD_DIR, and adds the saved path to the prompt so the agent can open it with its tools. Images are additionally inlined as vision content, so a vision-capable model sees them directly; set THEGAN_VISION=off to send only the path. If a model rejects image input, the turn is retried once without the image."),
@@ -127,7 +128,7 @@ FAQ = [
 
 def home():
     sw = {"@context":"https://schema.org","@type":"SoftwareApplication","name":"Thegan",
-      "alternateName":"thegan","applicationCategory":"DeveloperApplication","operatingSystem":"Linux (Raspberry Pi OS, ARMv7, arm64, x86_64), macOS",
+      "alternateName":"thegan","applicationCategory":"DeveloperApplication","operatingSystem":"Linux (Raspberry Pi OS, ARMv7, arm64, x86_64), macOS, Windows (x86_64)",
       "description":"An AI agent built for the Raspberry Pi: one static binary, about 2 MB RAM at idle, Telegram as the interface, file-based memory, OpenAI, Anthropic, Google or OpenRouter models.",
       "url":BASE+"/","downloadUrl":REPO,"codeRepository":REPO,"programmingLanguage":"Rust",
       "license":"https://opensource.org/licenses/MIT","isAccessibleForFree":True,
@@ -152,7 +153,7 @@ def home():
 <div class="stat"><b>1.9 MB</b><span>static ARMv7 binary</span></div>
 <div class="stat"><b>~2 MB</b><span>RAM at idle (Pi 3)</span></div>
 <div class="stat"><b>0</b><span>runtimes or databases</span></div>
-<div class="stat"><b>5</b><span>platforms prebuilt</span></div></div>
+<div class="stat"><b>6</b><span>platforms prebuilt</span></div></div>
 </div></div>
 
 <section class="alt" aria-labelledby="use-cases"><div class="wrap"><h2 id="use-cases">A private assistant for real tasks</h2>
@@ -185,7 +186,7 @@ snapshots older than 30 days — shall I?
 <section id="raspberry-pi" aria-labelledby="pi"><div class="wrap two">
 <div><h2 id="pi">Made for the Pi in your drawer</h2>
 <p class="sub" style="margin-bottom:0">Most AI agents want Node, Python, Docker and a gigabyte of RAM. Thegan runs on a Raspberry Pi 3 Model B with 1&nbsp;GB — and barely notices.</p>
-<ul class="chk"><li><b>One static binary.</b> No runtime, no libc surprises — prebuilt for 32-bit Raspberry Pi OS (ARMv7), 64-bit (arm64) and x86_64.</li><li><b>~2 MB RAM idle.</b> Measured on a Pi 3 Model B running Raspberry Pi OS (Debian 13): about 2&nbsp;MB resident, 5 threads, near-zero CPU while waiting.</li><li><b>No inbound ports.</b> Telegram long-polling goes outbound only — no port forwarding, no dynamic DNS, no TLS certificates.</li><li><b>Runs forever.</b> A systemd user unit with linger starts it at boot and restarts it on failure.</li><li><b>SD-card friendly.</b> Memory is two small text files; no database writes hammering your card.</li><li><b>The model runs in the cloud.</b> Your Pi is the hands, the model provider is the brain — a reply costs a fraction of a cent.</li></ul><p style="margin-top:22px"><a class="btn" href="/case.html">Case: Thegan on a home router →</a></p></div>
+<ul class="chk"><li><b>One static binary.</b> No runtime, no libc surprises — prebuilt for 32-bit Raspberry Pi OS (ARMv7), 64-bit (arm64) and x86_64, plus a Windows (x86_64) build.</li><li><b>~2 MB RAM idle.</b> Measured on a Pi 3 Model B running Raspberry Pi OS (Debian 13): about 2&nbsp;MB resident, 5 threads, near-zero CPU while waiting.</li><li><b>No inbound ports.</b> Telegram long-polling goes outbound only — no port forwarding, no dynamic DNS, no TLS certificates.</li><li><b>Runs forever.</b> A systemd user unit with linger starts it at boot and restarts it on failure.</li><li><b>SD-card friendly.</b> Memory is two small text files; no database writes hammering your card.</li><li><b>The model runs in the cloud.</b> Your Pi is the hands, the model provider is the brain — a reply costs a fraction of a cent.</li></ul><p style="margin-top:22px"><a class="btn" href="/case.html">Case: Thegan on a home router →</a></p></div>
 <div class="term" role="img" aria-label="Installing Thegan on a Raspberry Pi"><div class="bar"><i></i><i></i><i></i></div><pre><span class="c">pi@raspberrypi:~$</span> curl -fsSL https://thegan.klauslochmann.com/install.sh | sh
 thegan: downloading thegan-armv7-unknown-linux-musleabihf ...
 thegan: installed to ~/.local/bin/thegan
@@ -222,7 +223,7 @@ thegan: installed to ~/.local/bin/thegan
 <section class="alt" id="install" aria-labelledby="i"><div class="wrap"><h2 id="i">Running in five minutes</h2>
 <p class="sub">On a Raspberry Pi or any Linux box. You need a Telegram bot token and a model API key — OpenAI, Anthropic, Google or OpenRouter. No Rust toolchain required.</p>
 <div class="steps">
-<div class="card"><h3>Install</h3><p>One line, prebuilt static binary for Linux and macOS (x86_64 and arm64), checksum-verified:</p><div class="term" style="margin-top:14px"><pre class="cp">curl -fsSL https://thegan.klauslochmann.com/install.sh | sh</pre></div><p style="margin-top:14px">Prefer to build it yourself? <code>cargo install --git {REPO}</code> works too. Binaries are also on the <a href="{REPO}/releases/latest" rel="noopener">releases page</a>.</p></div>
+<div class="card"><h3>Install</h3><p>One line, prebuilt static binary for Linux, macOS and Windows (checksum-verified):</p><div class="term" style="margin-top:14px"><pre class="cp">curl -fsSL https://thegan.klauslochmann.com/install.sh | sh</pre></div><p style="margin-top:10px;color:var(--mut)">Windows (PowerShell):</p><div class="term"><pre class="cp">irm https://thegan.klauslochmann.com/install.ps1 | iex</pre></div><p style="margin-top:14px">Prefer to build it yourself? <code>cargo install --git {REPO}</code> works too. Binaries are also on the <a href="{REPO}/releases/latest" rel="noopener">releases page</a>.</p></div>
 <div class="card"><h3>Configure</h3><p>Create a bot with <a href="https://t.me/BotFather" rel="noopener nofollow">@BotFather</a>, then put the two secrets and your chat ID into <code>~/.config/thegan/env</code>.</p><div class="term" style="margin-top:14px"><pre class="cp">TELEGRAM_TOKEN=123456:ABC…
 OPENROUTER_API_KEY=sk-or-…   # or OPENAI_API_KEY / ANTHROPIC_API_KEY / GOOGLE_API_KEY
 THEGAN_CHAT=&lt;your chat id&gt;</pre></div></div>
@@ -331,6 +332,17 @@ mkdir -p ~/.config/thegan &amp;&amp; $EDITOR ~/.config/thegan/env
 loginctl enable-linger $USER      # start at boot without a login
 systemctl --user enable --now thegan</pre>
 <p>No inbound port or public IP is needed: Thegan polls Telegram outbound. Measured on a Raspberry Pi 3 Model B (Debian 13): ~2 MB resident memory, 1.9 MB binary.</p>
+<h2 id="windows">Windows</h2>
+<p>Thegan also ships a prebuilt <code>x86_64-pc-windows-msvc</code> binary. There is no systemd on Windows, so background work — memory curation and scheduled jobs — runs through Task Scheduler calling <code>thegan --curate</code> or <code>thegan --once</code> instead of a timer.</p>
+<pre># PowerShell
+irm https://thegan.klauslochmann.com/install.ps1 | iex
+
+# set the environment variables, then run
+$env:TELEGRAM_TOKEN = "123456:ABC…"
+$env:OPENROUTER_API_KEY = "sk-or-…"
+$env:THEGAN_CHAT = "&lt;your chat id&gt;"
+thegan --serve</pre>
+<p>Windows has no Unix signals or Unix-domain sockets: the service stops on Ctrl-C, and <code>thegan --send</code> reaches the running process over a loopback TCP port published in <code>%TEMP%\thegan.sock</code>. The <code>bash</code> tool runs commands through <code>cmd /C</code> and kills the process tree with <code>taskkill</code>.</p>
 <h2 id="systemd">systemd</h2>
 <p>Run Thegan as a user service with the unit in <code>contrib/thegan.service</code>:</p>
 <pre>[Service]
@@ -451,6 +463,7 @@ w("sitemap.xml",'<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://w
 w("robots.txt",f"User-agent: *\nAllow: /\n\nSitemap: {BASE}/sitemap.xml\n")
 w("llms.txt",f"# Thegan\n\n> A minimal, Telegram-only AI agent in Rust: own agent loop, receives files and images, file-based memory, OpenAI/Anthropic/Google/OpenRouter as providers, systemd for background work, full cost transparency — every LLM call reported in Telegram.\n\n- [Home]({BASE}/)\n- [Documentation]({BASE}/docs.html)\n- [Memory design]({BASE}/memory.html)\n- [Case: a home router]({BASE}/case.html)\n- [Source code]({REPO})\n")
 import shutil; shutil.copy(os.path.join(os.path.dirname(os.path.abspath(__file__)),"..","install.sh"),os.path.join(OUT,"install.sh"))
+import shutil; shutil.copy(os.path.join(os.path.dirname(os.path.abspath(__file__)),"..","install.ps1"),os.path.join(OUT,"install.ps1"))
 _sd = os.path.dirname(os.path.abspath(__file__))
 for _v in os.listdir(_sd):
     if (_v.startswith("google") and _v.endswith(".html")) or _v in ("BingSiteAuth.xml","IndexNow.txt") or _v.endswith(".txt"):

@@ -16,9 +16,11 @@ use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use serde_json::json;
-use tokio::signal::unix::{signal, SignalKind};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+#[cfg(unix)]
 use tokio::net::{UnixListener, UnixStream};
+#[cfg(windows)]
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, watch, Mutex};
 use tokio::task::JoinHandle;
 
@@ -82,11 +84,17 @@ fn cost_field(cost: Option<f64>) -> String {
 
 /// Short host name, for the footer.
 fn hostname() -> String {
-    std::fs::read_to_string("/etc/hostname")
+    #[cfg(unix)]
+    if let Ok(s) = std::fs::read_to_string("/etc/hostname") {
+        let s = s.trim().to_string();
+        if !s.is_empty() {
+            return s;
+        }
+    }
+    std::env::var("HOSTNAME")
+        .or_else(|_| std::env::var("COMPUTERNAME"))
         .ok()
-        .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
-        .or_else(|| std::env::var("HOSTNAME").ok())
         .unwrap_or_else(|| "host".to_string())
 }
 
@@ -107,13 +115,21 @@ const TYPING_INTERVAL: Duration = Duration::from_secs(4);
 /// How often the placeholder's elapsed clock is refreshed during a turn.
 const DRAFT_TICK: Duration = Duration::from_secs(5);
 
+/// Where `--send` finds the running service: a Unix socket path on Unix, the
+/// loopback port file on Windows.
 fn socket_path() -> PathBuf {
-    std::env::var_os("THEGAN_SOCKET")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("/tmp/thegan.sock"))
+    if let Some(p) = std::env::var_os("THEGAN_SOCKET") {
+        return PathBuf::from(p);
+    }
+    #[cfg(unix)]
+    let default = PathBuf::from("/tmp/thegan.sock");
+    #[cfg(windows)]
+    let default = std::env::temp_dir().join("thegan.sock");
+    default
 }
 
 /// Send a message into the already running Telegram agent process.
+#[cfg(unix)]
 pub async fn send_to_running(text: &str) -> Result<(), String> {
     if text.trim().is_empty() {
         return Err("usage: thegan --send \"<message>\"".to_string());
@@ -128,10 +144,61 @@ pub async fn send_to_running(text: &str) -> Result<(), String> {
     if reply.trim() == "OK" { Ok(()) } else { Err(reply.trim().to_string()) }
 }
 
+/// Send a message into the already running Telegram agent process. Windows has
+/// no Unix sockets in std, so the service listens on a loopback TCP port and
+/// publishes the port number in `socket_path()`.
+#[cfg(windows)]
+pub async fn send_to_running(text: &str) -> Result<(), String> {
+    if text.trim().is_empty() {
+        return Err("usage: thegan --send \"<message>\"".to_string());
+    }
+    let port = std::fs::read_to_string(socket_path())
+        .map_err(|e| format!("cannot find the running agent: {e}"))?;
+    let addr = format!("127.0.0.1:{}", port.trim());
+    let mut stream = TcpStream::connect(&addr)
+        .await
+        .map_err(|e| format!("cannot connect to running agent: {e}"))?;
+    stream.write_all(text.as_bytes()).await.map_err(|e| e.to_string())?;
+    stream.write_all(b"\n").await.map_err(|e| e.to_string())?;
+    let mut reply = String::new();
+    BufReader::new(stream).read_to_string(&mut reply).await.map_err(|e| e.to_string())?;
+    if reply.trim() == "OK" { Ok(()) } else { Err(reply.trim().to_string()) }
+}
+
+#[cfg(unix)]
 async fn socket_listener(tx: mpsc::Sender<String>) -> Result<(), String> {
     let path = socket_path();
     let _ = std::fs::remove_file(&path);
     let listener = UnixListener::bind(&path).map_err(|e| format!("socket bind {}: {e}", path.display()))?;
+    loop {
+        let (stream, _) = listener.accept().await.map_err(|e| e.to_string())?;
+        let tx = tx.clone();
+        tokio::spawn(async move {
+            let (r, mut w) = stream.into_split();
+            let mut line = String::new();
+            let result = async {
+                BufReader::new(r).read_line(&mut line).await.map_err(|e| e.to_string())?;
+                let text = line.trim_end_matches(['\r', '\n']).to_string();
+                if text.is_empty() { return Err("empty message".to_string()); }
+                tx.send(text).await.map_err(|_| "agent is stopping".to_string())
+            }.await;
+            let response = if result.is_ok() { "OK\n" } else { "ERROR\n" };
+            let _ = w.write_all(response.as_bytes()).await;
+        });
+    }
+}
+
+#[cfg(windows)]
+async fn socket_listener(tx: mpsc::Sender<String>) -> Result<(), String> {
+    // Loopback TCP, bound to an ephemeral port; the port number is written to
+    // `socket_path()` so `thegan --send` can reach the running service.
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|e| format!("socket bind: {e}"))?;
+    let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+    let path = socket_path();
+    std::fs::write(&path, port.to_string())
+        .map_err(|e| format!("socket file {}: {e}", path.display()))?;
     loop {
         let (stream, _) = listener.accept().await.map_err(|e| e.to_string())?;
         let tx = tx.clone();
@@ -581,15 +648,34 @@ fn base64_encode(data: &[u8]) -> String {
     out
 }
 
+/// Resolves when the process should stop: SIGTERM or SIGINT on Unix, Ctrl-C on
+/// Windows.
+#[cfg(unix)]
+async fn wait_for_shutdown() {
+    use tokio::signal::unix::{signal, SignalKind};
+    let mut term = signal(SignalKind::terminate()).expect("SIGTERM handler");
+    let mut intr = signal(SignalKind::interrupt()).expect("SIGINT handler");
+    tokio::select! {
+        _ = term.recv() => {}
+        _ = intr.recv() => {}
+    }
+}
+
+#[cfg(windows)]
+async fn wait_for_shutdown() {
+    // Windows has no SIGTERM; Ctrl-C is the closest equivalent.
+    let _ = tokio::signal::ctrl_c().await;
+}
+
 /// Run the long-poll loop forever.
 pub async fn serve(cfg: &Config, agent: Agent) -> Result<(), String> {
     let client = api_client();
     set_commands(&client, cfg).await;
 
-    // Exit cleanly on systemd's SIGTERM (or Ctrl-C) so the current history can
-    // be mined for durable memory first.
-    let mut sigterm = signal(SignalKind::terminate()).map_err(|e| e.to_string())?;
-    let mut sigint = signal(SignalKind::interrupt()).map_err(|e| e.to_string())?;
+    // Exit cleanly on SIGTERM/SIGINT (Unix) or Ctrl-C (Windows) so the current
+    // history can be mined for durable memory first.
+    let shutdown_sig = wait_for_shutdown();
+    tokio::pin!(shutdown_sig);
 
     // Resume where we left off. Without this, a restart re-fetches the update
     // that was in flight (its `offset` was never confirmed) and answers it
@@ -733,8 +819,7 @@ pub async fn serve(cfg: &Config, agent: Agent) -> Result<(), String> {
 
         let url = format!("{}/getUpdates", base(cfg));
         let response = tokio::select! {
-            _ = sigterm.recv() => return shutdown(&client, cfg, &agent, &mut current, &mut stopping).await,
-            _ = sigint.recv() => return shutdown(&client, cfg, &agent, &mut current, &mut stopping).await,
+            _ = &mut shutdown_sig => return shutdown(&client, cfg, &agent, &mut current, &mut stopping).await,
             // Wake as soon as the running (or stopping) turn ends and once a
             // second to enforce the turn timeout and the stop grace period.
             _ = async {

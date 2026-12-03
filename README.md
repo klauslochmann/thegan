@@ -2,10 +2,11 @@
 
 Your own AI agent on a Raspberry Pi, controlled through Telegram.
 
-Thegan is a self-hosted Linux agent for people who want an assistant that can
+Thegan is a self-hosted agent for people who want an assistant that can
 inspect files, logs and services on their own machine — without Docker, a web
 dashboard or a large runtime. It is a single static Rust binary that runs
-outbound-only through Telegram long polling.
+outbound-only through Telegram long polling. It builds for Linux (ARMv7, arm64,
+x86_64), macOS and Windows.
 
 - **1.9 MB** static ARMv7 binary
 - **About 2 MB RAM** at idle on a Raspberry Pi 3
@@ -18,6 +19,12 @@ outbound-only through Telegram long polling.
 
 ```sh
 curl -fsSL https://thegan.klauslochmann.com/install.sh | sh
+```
+
+On Windows (PowerShell):
+
+```powershell
+irm https://thegan.klauslochmann.com/install.ps1 | iex
 ```
 
 Then create a Telegram bot with [@BotFather](https://t.me/BotFather), configure
@@ -204,7 +211,7 @@ same for all four. Endpoints can be pointed at a proxy or a mock with
 curl -fsSL https://thegan.klauslochmann.com/install.sh | sh
 ```
 
-Prebuilt static binaries (Linux/macOS, x86_64/arm64) are attached to every [release](https://github.com/klauslochmann/thegan/releases). Or build from source: `cargo install --git https://github.com/klauslochmann/thegan`.
+Prebuilt binaries (Linux, macOS and Windows; x86_64, arm64, armv7) are attached to every [release](https://github.com/klauslochmann/thegan/releases). Or build from source: `cargo install --git https://github.com/klauslochmann/thegan`.
 
 ## Usage
 ```sh

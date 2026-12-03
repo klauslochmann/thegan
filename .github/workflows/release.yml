@@ -13,10 +13,14 @@ jobs:
         include:
           - { target: x86_64-unknown-linux-musl,  os: ubuntu-latest,    musl: true }
           - { target: aarch64-unknown-linux-musl, os: ubuntu-24.04-arm, musl: true }
-          - { target: x86_64-apple-darwin,        os: macos-latest }
           - { target: armv7-unknown-linux-musleabihf, os: ubuntu-latest, cross: true }
+          - { target: x86_64-apple-darwin,        os: macos-latest }
           - { target: aarch64-apple-darwin,       os: macos-latest }
+          - { target: x86_64-pc-windows-msvc,     os: windows-latest }
     runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v4
       - name: musl tools
@@ -39,7 +43,9 @@ jobs:
         run: |
           name=thegan-${{ matrix.target }}
           mkdir "$name"
-          cp target/${{ matrix.target }}/release/thegan README.md LICENSE-MIT LICENSE-APACHE "$name"/
+          bin="target/${{ matrix.target }}/release/thegan"
+          [ -f "$bin.exe" ] && bin="$bin.exe"
+          cp "$bin" README.md LICENSE-MIT LICENSE-APACHE "$name"/
           cp -r contrib "$name"/
           tar czf "$name.tar.gz" "$name"
           (command -v sha256sum >/dev/null && sha256sum "$name.tar.gz" || shasum -a 256 "$name.tar.gz") > "$name.tar.gz.sha256"
