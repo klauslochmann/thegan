@@ -121,7 +121,7 @@ FAQ = [
  ("Is Thegan safe to run on my server?","Only the single Telegram chat configured in THEGAN_CHAT may talk to the bot, and stale messages are dropped. Tools run without a permission layer, so you should run it on a machine you trust and never expose it. The system prompt makes the agent ask for confirmation before it changes any state."),
  ("How does Thegan remember things?","Memory is two plain files: a small curated profile (core.md) that is injected into every turn, and an append-only searchable log (log.jsonl). Facts are distilled on compaction, on /new and on shutdown. There is no database and no vector store."),
  ("Does Thegan have a scheduler or sub-agents?","No. Background work is delegated to systemd: timers call the binary in one-shot mode with thegan --once \"<prompt>\". There are no sub-agents by design."),
- ("What does it cost to run?","The binary itself is free and open source. You pay only for the model usage of the provider you pick. Every reply ends with a status footer that shows the cost of the turn — exact for OpenRouter, which reports it, and derived from your configured prices for the others."),
+ ("What does it cost to run?","The binary itself is free and open source. You pay only for the model usage of the provider you pick — and Thegan gives full cost transparency: every LLM call is reported in your Telegram chat. Each reply ends with a status footer showing the turn's cost (including the live status summaries), and background work — one-shot jobs, memory distillation and curation — posts its own usage line with tokens and cost. Exact for OpenRouter, which reports it, and derived from your configured prices for the others; an unpriced model shows $? rather than looking free."),
  ("What license is Thegan under?","Thegan is dual-licensed under MIT or Apache-2.0, at your option."),
 ]
 
@@ -158,7 +158,7 @@ def home():
 <section class="alt" aria-labelledby="demo"><div class="wrap two">
 <div><h2 id="demo">Chat in. Work done.</h2>
 <p class="sub" style="margin-bottom:0">Message your bot like a colleague. Thegan streams its answer into the Telegram message as it is written, shows a live plain-language status while tools run, and ends every turn with the exact cost.</p>
-<ul class="chk"><li><b>Streaming replies</b> edited into one message, Markdown converted to Telegram HTML.</li><li><b>Live status</b> from a cheap utility model while tools are running.</li><li><b>Never blocked</b> — <code>/stop</code> works even mid-turn; extra messages are queued.</li></ul></div>
+<ul class="chk"><li><b>Streaming replies</b> edited into one message, Markdown converted to Telegram HTML.</li><li><b>Live status</b> from a cheap utility model while tools are running.</li><li><b>Never blocked</b> — <code>/stop</code> works even mid-turn; extra messages are queued.</li><li><b>Full cost transparency</b> — background model calls (status summaries, memory distillation, one-shot jobs) are reported in the chat too.</li></ul></div>
 <div class="term" role="img" aria-label="Example Telegram conversation with Thegan"><div class="bar"><i></i><i></i><i></i></div><pre><span class="b">you ›</span> why is the backup job red?
 
 <span class="w">⚙ Checking the backup log …</span>
@@ -198,7 +198,7 @@ thegan: installed to ~/.local/bin/thegan
 <article class="card"><div class="ico">🛡️</div><h3>Locked to one chat</h3><p>Only the chat in <code>THEGAN_CHAT</code> may talk to the bot. Stale messages are dropped. State changes need confirmation first.</p></article>
 <article class="card"><div class="ico">⏱️</div><h3>systemd, not a scheduler</h3><p>Background work is a timer calling <code>thegan --once "…"</code>. Nothing to run, nothing to learn, nothing to break.</p></article>
 <article class="card"><div class="ico">🔌</div><h3>Bring your own model</h3><p>OpenAI, Anthropic, Google or any model OpenRouter offers. One <code>THEGAN_PROVIDER</code> switch, no code changes.</p></article>
-<article class="card"><div class="ico">🧾</div><h3>Honest costs</h3><p>Each reply ends with provider, model, context fill and the turn's real cost — from the provider's own usage report.</p></article>
+<article class="card"><div class="ico">🧾</div><h3>Full cost transparency</h3><p>Every LLM call lands in your Telegram chat: each reply ends with provider, model, context fill and the turn's real cost, and background jobs, memory distillation and curation post their own usage lines. Nothing is billed silently.</p></article>
 </div></div></section>
 
 <section id="providers" aria-labelledby="pv"><div class="wrap"><h2 id="pv">Bring your own model</h2>
@@ -312,6 +312,10 @@ THEGAN_MODEL=claude-sonnet-4-6</pre>
 <p>Two tools reach the web. <code>web_fetch</code> downloads any http(s) URL and returns its readable text (HTML stripped of tags and scripts) — no key needed. <code>web_search</code> walks a configurable, ordered list of backends (<code>THEGAN_SEARCH_BACKENDS</code>, default <code>tavily,searxng,duckduckgo,wikipedia</code>) and returns the first that has results; a backend that is not configured is skipped.</p>
 <ul><li><b>Tavily</b> — a real web search; set <code>TAVILY_API_KEY</code>.</li><li><b>SearxNG</b> — your own instance via <code>THEGAN_SEARCH_URL</code> (e.g. <code>http://127.0.0.1:8080</code>), queried with <code>format=json</code>.</li><li><b>DuckDuckGo Instant Answer</b> and <b>Wikipedia</b> — no key, so search still works with nothing configured.</li></ul>
 <p>The public search engines now sit behind JavaScript/bot walls, so Tavily or a self-hosted SearxNG is the reliable path; the two keyless backends are the fallback. <code>web_fetch</code> output is trimmed to <code>THEGAN_WEB_MAX_CHARS</code>.</p>
+<h2 id="costs">Cost transparency</h2>
+<p>Thegan reports every LLM call in your Telegram chat — no hidden spend. Each reply ends with a status footer: provider, model, host, context fill, elapsed time, call count and the turn's real cost, including the cheap utility-model calls that write the live status lines. A turn that hits the timeout still gets its footer.</p>
+<ul><li><b>Background jobs</b> — <code>thegan --once</code> replies carry the same status footer.</li><li><b>Memory distillation</b> — after automatic compaction, <code>/new</code> and shutdown, a “Memory distilling finished” notice posts its own one-line accounting: provider, model, tokens in/out and cost. Each dollar is reported exactly once.</li><li><b>Curation</b> — the hourly <code>thegan --curate</code> reports “Memory curation finished” with the same accounting line.</li><li><b>Compaction</b> — <code>/compact</code> shows the tokens and cost of the summarizing call.</li></ul>
+<p>Costs are exact for OpenRouter, which reports them per request. For OpenAI, Anthropic and Google, set <code>THEGAN_PRICE_IN</code>/<code>THEGAN_PRICE_OUT</code> to derive the figure from token counts; without prices the footer shows <code>$?</code>, so an unpriced model is visible instead of looking free. <code>THEGAN_STATUS=off</code> hides the turn footer.</p>
 <h2 id="raspberry-pi">Raspberry Pi</h2>
 <p>Thegan is designed for small ARM boards. The installer picks the matching prebuilt binary: <code>armv7</code> for 32-bit Raspberry Pi OS, <code>aarch64</code> for 64-bit. Supported: Pi 2, 3, 4, 5, Zero 2 W and 400.</p>
 <pre>curl -fsSL https://thegan.klauslochmann.com/install.sh | sh
@@ -437,7 +441,7 @@ w("index.html", home()); w("docs.html", docs()); w("memory.html", memory()); w("
 pages=[("/","1.0"),("/docs.html","0.8"),("/memory.html","0.7"),("/case.html","0.7")]
 w("sitemap.xml",'<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n'+"".join(f"<url><loc>{BASE}{p}</loc><lastmod>{TODAY}</lastmod><priority>{pr}</priority></url>\n" for p,pr in pages)+"</urlset>\n")
 w("robots.txt",f"User-agent: *\nAllow: /\n\nSitemap: {BASE}/sitemap.xml\n")
-w("llms.txt",f"# Thegan\n\n> A minimal, Telegram-only AI agent in Rust: own agent loop, receives files and images, file-based memory, OpenAI/Anthropic/Google/OpenRouter as providers, systemd for background work.\n\n- [Home]({BASE}/)\n- [Documentation]({BASE}/docs.html)\n- [Memory design]({BASE}/memory.html)\n- [Case: a home router]({BASE}/case.html)\n- [Source code]({REPO})\n")
+w("llms.txt",f"# Thegan\n\n> A minimal, Telegram-only AI agent in Rust: own agent loop, receives files and images, file-based memory, OpenAI/Anthropic/Google/OpenRouter as providers, systemd for background work, full cost transparency — every LLM call reported in Telegram.\n\n- [Home]({BASE}/)\n- [Documentation]({BASE}/docs.html)\n- [Memory design]({BASE}/memory.html)\n- [Case: a home router]({BASE}/case.html)\n- [Source code]({REPO})\n")
 import shutil; shutil.copy(os.path.join(os.path.dirname(os.path.abspath(__file__)),"..","install.sh"),os.path.join(OUT,"install.sh"))
 _sd = os.path.dirname(os.path.abspath(__file__))
 for _v in os.listdir(_sd):
