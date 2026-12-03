@@ -818,7 +818,7 @@ dependencies = [
 
 [[package]]
 name = "thegan"
-version = "0.5.3"
+version = "0.5.4"
 dependencies = [
  "reqwest",
  "serde",

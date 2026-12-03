@@ -13,6 +13,9 @@ use crate::config::Config;
 use crate::memory::Memory;
 use crate::tools::ToolRegistry;
 
+/// Background `/new` distillation result: facts stored plus provider usage.
+type DistillReceiver = tokio::sync::oneshot::Receiver<Result<(usize, provider::Usage), String>>;
+
 /// Numbers from the last completed turn, for the chat status footer.
 #[derive(Debug, Clone, Default)]
 pub struct TurnStats {
@@ -362,8 +365,7 @@ impl Agent {
     /// compaction already ran this turn only again half a budget later.
     fn should_compact(&self, prompt_tokens: u64, compacted: bool) -> bool {
         let threshold = self.cfg.compact_threshold;
-        prompt_tokens >= threshold
-            && (!compacted || prompt_tokens >= threshold + threshold / 2)
+        prompt_tokens >= threshold && (!compacted || prompt_tokens >= threshold + threshold / 2)
     }
 
     /// Best-effort compaction: a failure is logged and the turn goes on.
@@ -373,7 +375,8 @@ impl Agent {
             self.history.len()
         );
         let head = self.head_len();
-        let (dropped, usage) = match compact::compact(&self.provider, &mut self.history, head).await {
+        let (dropped, usage) = match compact::compact(&self.provider, &mut self.history, head).await
+        {
             Ok(result) => result,
             Err(e) => {
                 crate::error!("compaction failed (history kept): {e}");
@@ -392,7 +395,7 @@ impl Agent {
         if !dropped.is_empty() {
             match self.memory.distill(&self.provider, &dropped).await {
                 Ok((facts, usage)) => {
-                    self.log_usage(0, usage.clone());
+                    self.log_usage(0, usage);
                     // Reported once, in the dedicated "Memory distilling
                     // finished" notice; adding it to the turn stats as well
                     // would show the same dollars twice.
@@ -401,7 +404,6 @@ impl Agent {
                 Err(e) => crate::error!("memory distill after compaction failed: {e}"),
             }
         }
-        stats.elapsed_ms = stats.elapsed_ms.max(0);
         self.last = Some(stats.clone());
     }
 
@@ -409,13 +411,7 @@ impl Agent {
     /// When `distill` is set, the discarded tail is mined for durable facts in
     /// the background — the same primitive compaction uses. Backs `/new`.
     /// Returns the number of messages dropped.
-    pub fn reset(
-        &mut self,
-        distill: bool,
-    ) -> (
-        usize,
-        Option<tokio::sync::oneshot::Receiver<Result<(usize, provider::Usage), String>>>,
-    ) {
+    pub fn reset(&mut self, distill: bool) -> (usize, Option<DistillReceiver>) {
         let head = self.head_len();
         let dropped: Vec<Message> = self.history.split_off(head);
         let n = dropped.len();
@@ -429,10 +425,7 @@ impl Agent {
 
     /// Fire-and-forget distillation so `/new` stays instant. The receiver lets
     /// Telegram report the result and provider cost when the background call ends.
-    fn spawn_distill(
-        &self,
-        tail: Vec<Message>,
-    ) -> Option<tokio::sync::oneshot::Receiver<Result<(usize, provider::Usage), String>>> {
+    fn spawn_distill(&self, tail: Vec<Message>) -> Option<DistillReceiver> {
         if !self.memory.enabled() || !self.cfg.memory.distill_on_new || tail.is_empty() {
             return None;
         }
@@ -693,7 +686,8 @@ mod tests {
     }
 
     fn agent(models: &[&str], model: &str) -> Agent {
-        Agent::new(cfg(models, model), ToolRegistry::new())
+        let jobs = cfg(models, model).memory.dir.join("jobs");
+        Agent::new(cfg(models, model), ToolRegistry::new(jobs))
     }
 
     /// A leading `provider:` prefix picks the backend; a bare model id keeps

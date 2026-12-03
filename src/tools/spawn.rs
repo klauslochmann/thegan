@@ -4,13 +4,13 @@
 //! Long compute jobs (benchmarks, builds, downloads) therefore need a first-
 //! class home: spawn runs the command in a new session (setsid), logs to
 //! `<memory dir>/jobs/<name>/`, and returns immediately. Later turns poll
-//! with `jobs`, read `log` with the read tool, or `stop` the job.
+//! with `spawn action=list`, read `log` with the read tool, or `stop` the job.
 //!
 //! Nothing in the job process has to report anything: the running service
 //! watches the job directory itself (`prime` once at startup, then `poll`
-//! every few seconds) and posts a short notice into the chat when a job
-//! reaches a terminal state. A `notified` marker keeps that to exactly one
-//! message per job, across restarts.
+//! every few seconds). `poll` only reports terminal jobs; the caller confirms
+//! delivery with `mark_notified`. A crash between delivery and the marker can
+//! therefore repeat a notice, but a finished job is never silently lost.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -21,20 +21,19 @@ use super::arg;
 /// Cap on concurrently running jobs, so a confused model cannot fork-bomb
 /// the host through the one tool that deliberately escapes the group kill.
 const MAX_RUNNING: usize = 8;
-/// Bytes of the log tail returned by `jobs`.
+/// Bytes of the log tail returned by `spawn action=list`.
 const LOG_TAIL: u64 = 2048;
-/// Marker written when the running service has reported a finished job.
+/// Marker written once the running service has delivered a finished job's
+/// notice to the chat queue.
 const NOTIFIED: &str = "notified";
 /// Marker written by `stop`, so a job we killed on purpose is not reported as
 /// having finished. A job that merely crashed still is — that is the case the
 /// watcher exists for.
 const STOPPED: &str = "stopped";
 
-fn jobs_root() -> PathBuf {
-    let dir = std::env::var("THEGAN_MEMORY_DIR")
-        .map(PathBuf::from)
-        .unwrap_or_else(|_| crate::config::data_dir().join("thegan"));
-    dir.join("jobs")
+/// `<memory dir>/jobs`, the one place job directories live.
+pub(crate) fn jobs_root(memory_dir: &Path) -> PathBuf {
+    memory_dir.join("jobs")
 }
 
 /// A background job the service should tell the owner about.
@@ -45,12 +44,23 @@ pub(crate) struct FinishedJob {
     pub outcome: String,
 }
 
+/// Identity of a spawned process, recorded at start and re-checked before a
+/// kill. The start time defeats PID reuse; pgid/sid prove the process still
+/// belongs to the job's own session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ProcIdentity {
+    pid: u32,
+    start: Option<u64>,
+    pgid: Option<u32>,
+    sid: Option<u32>,
+}
+
 /// Terminal-state scan for the service watcher. Reports every job that has
-/// reached a terminal state and has not been reported yet, and claims each
-/// one by writing its `notified` marker, so a notice is sent exactly once —
-/// even if sending it fails.
-pub(crate) fn poll() -> Vec<FinishedJob> {
-    let Ok(entries) = fs::read_dir(jobs_root()) else {
+/// reached a terminal state and has no `notified` marker yet. It does not
+/// claim the job: the caller must call `mark_notified` after the notice is
+/// safely queued, otherwise the job is reported again on the next tick.
+pub(crate) fn poll(root: &Path) -> Vec<FinishedJob> {
+    let Ok(entries) = fs::read_dir(root) else {
         return Vec::new();
     };
     let mut out = Vec::new();
@@ -66,20 +76,28 @@ pub(crate) fn poll() -> Vec<FinishedJob> {
             .unwrap_or_default()
             .to_string_lossy()
             .into_owned();
-        if fs::write(dir.join(NOTIFIED), format!("{outcome}\n")).is_ok() {
-            out.push(FinishedJob { name, outcome });
-        }
-        // Unwritable marker: leave the job alone and try again next tick.
+        out.push(FinishedJob { name, outcome });
     }
     out.sort_by(|a, b| a.name.cmp(&b.name));
     out
 }
 
+/// Confirm that a finished job's notice was handed to the chat queue. Written
+/// after delivery, so a crash in between can duplicate a notice but cannot
+/// lose one.
+pub(crate) fn mark_notified(root: &Path, name: &str, outcome: &str) {
+    let dir = root.join(name);
+    if !dir.is_dir() {
+        return;
+    }
+    let _ = fs::write(dir.join(NOTIFIED), format!("{outcome}\n"));
+}
+
 /// Mark every already-finished job as reported without a word. Called once at
 /// service start, so a restart does not replay the backlog of the whole job
 /// directory into the chat.
-pub(crate) fn prime() {
-    let Ok(entries) = fs::read_dir(jobs_root()) else {
+pub(crate) fn prime(root: &Path) {
+    let Ok(entries) = fs::read_dir(root) else {
         return;
     };
     for dir in entries.filter_map(|e| e.ok().map(|e| e.path())) {
@@ -96,17 +114,43 @@ pub(crate) fn prime() {
 /// wrapper's exit code, an explicit `stop`, or a pid that is gone without
 /// either (killed, OOM or crashed).
 fn terminal_state(dir: &Path) -> Option<String> {
-    if let Ok(code) = fs::read_to_string(dir.join("exit")) {
-        return Some(format!("exit {}", code.trim()));
+    if let Some(code) = read_exit(dir) {
+        return Some(format!("exit {code}{}", session_note(dir)));
     }
     if dir.join(STOPPED).exists() {
         return Some("stopped".into());
     }
-    match read_pid(dir) {
-        Some(pid) if pid_alive(pid) => None,
-        // No exit file and no pid at all: the job never got going.
+    match read_identity(dir) {
+        Some(id) if process_matches(&id) => None,
+        // No pid at all: the job never got going.
         None => Some("no pid recorded (never started?)".into()),
         Some(_) => Some("no exit code — killed or crashed".into()),
+    }
+}
+
+/// An exit file is only meaningful once complete; the wrapper writes it via
+/// rename, so an empty value means a legacy/corrupt file, not a real code.
+fn read_exit(dir: &Path) -> Option<String> {
+    let code = fs::read_to_string(dir.join("exit")).ok()?;
+    let code = code.trim();
+    (!code.is_empty()).then(|| code.to_string())
+}
+
+/// Suffix for a job whose wrapper exited but whose session still has live
+/// members (e.g. `some-daemon &`). Empty when the session is gone or the
+/// platform cannot inspect it.
+fn session_note(dir: &Path) -> String {
+    let Some(id) = read_identity(dir) else {
+        return String::new();
+    };
+    let sid = id.sid.unwrap_or(id.pid);
+    match session_members(sid) {
+        Some(pids) if !pids.is_empty() => format!(
+            " ({} process{} still running in the job session)",
+            pids.len(),
+            if pids.len() == 1 { "" } else { "es" }
+        ),
+        _ => String::new(),
     }
 }
 
@@ -119,25 +163,25 @@ fn valid_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
-pub fn run(args: &serde_json::Value) -> String {
+pub fn run(args: &serde_json::Value, root: &Path) -> String {
     #[cfg(not(unix))]
     {
-        let _ = args;
+        let _ = (args, root);
         return "error: spawn is only supported on unix".into();
     }
     #[cfg(unix)]
     {
         let action = arg(args, "action").unwrap_or("start");
         match action {
-            "start" => start(args),
-            "list" => list(),
-            "stop" => stop(args),
+            "start" => start(args, root),
+            "list" => list(root),
+            "stop" => stop(args, root),
             other => format!("error: unknown action '{other}' (start, list, stop)"),
         }
     }
 }
 
-fn start(args: &serde_json::Value) -> String {
+fn start(args: &serde_json::Value, root: &Path) -> String {
     let Some(command) = arg(args, "command") else {
         return "error: missing 'command'".into();
     };
@@ -147,7 +191,6 @@ fn start(args: &serde_json::Value) -> String {
     if !valid_name(name) {
         return "error: invalid name (1-64 chars of letters, digits, '-', '_')".into();
     }
-    let root = jobs_root();
     let dir = root.join(name);
     if dir.exists() {
         return format!(
@@ -155,9 +198,11 @@ fn start(args: &serde_json::Value) -> String {
             dir.display()
         );
     }
-    let running = count_running(&root);
+    let running = count_running(root);
     if running >= MAX_RUNNING {
-        return format!("error: {running} jobs already running (limit {MAX_RUNNING}); stop one first");
+        return format!(
+            "error: {running} jobs already running (limit {MAX_RUNNING}); stop one first"
+        );
     }
     if let Err(e) = fs::create_dir_all(&dir) {
         return format!("error: cannot create {}: {e}", dir.display());
@@ -165,28 +210,41 @@ fn start(args: &serde_json::Value) -> String {
     let log_path = dir.join("log");
     let log = match fs::File::create(&log_path) {
         Ok(f) => f,
-        Err(e) => return format!("error: cannot create log: {e}"),
+        Err(e) => {
+            cleanup_failed_start(&dir);
+            return format!("error: cannot create log: {e}");
+        }
     };
     let log_err = match log.try_clone() {
         Ok(f) => f,
-        Err(e) => return format!("error: cannot clone log handle: {e}"),
+        Err(e) => {
+            cleanup_failed_start(&dir);
+            return format!("error: cannot clone log handle: {e}");
+        }
     };
 
     // Wrap in a subshell so the exit-code recorder runs even when the command
     // itself calls `exit` (a plain `cmd; echo $?` line would be skipped then).
+    // The exit path is passed as a positional parameter, never interpolated
+    // into the script, so spaces/quotes in THEGAN_MEMORY_DIR are harmless.
+    // The temp file is renamed so a concurrent poll sees a complete code.
+    let exit_path = dir.join("exit");
     let wrapped = format!(
-        "( {command}\n); printf '%s\\n' $? > '{}'",
-        dir.join("exit").display()
+        "( {command}\n); code=$?; printf '%s\\n' \"$code\" > \"$1.tmp.$$\" && mv \"$1.tmp.$$\" \"$1\""
     );
     let mut cmd = Command::new("sh");
     cmd.arg("-c")
-        .arg(&wrapped)
+        .arg(wrapped)
+        .arg("thegan-job")
+        .arg(&exit_path)
         .stdin(Stdio::null())
         .stdout(Stdio::from(log))
         .stderr(Stdio::from(log_err))
         .current_dir(&dir);
     // New session: the job escapes the bash-style process-group kill and
-    // survives turn timeouts, /stop and even a thegan restart.
+    // survives turn timeouts and /stop. Surviving a service restart requires
+    // the unit to use KillMode=process (see contrib/thegan.service); setsid
+    // alone does not escape systemd's control-group kill.
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -199,27 +257,49 @@ fn start(args: &serde_json::Value) -> String {
             });
         }
     }
-    let child = match cmd.spawn() {
+    let mut child = match cmd.spawn() {
         Ok(c) => c,
-        Err(e) => return format!("error: spawn failed: {e}"),
+        Err(e) => {
+            cleanup_failed_start(&dir);
+            return format!("error: spawn failed: {e}");
+        }
     };
     let pid = child.id();
+    let identity = current_identity(pid).unwrap_or(ProcIdentity {
+        pid,
+        start: None,
+        pgid: Some(pid),
+        sid: Some(pid),
+    });
+    if let Err(e) = write_identity(&dir, &identity) {
+        // Do not leave an untracked running job behind.
+        let _ = kill_job(pid, identity.pgid.unwrap_or(pid));
+        let _ = child.wait();
+        cleanup_failed_start(&dir);
+        return format!("error: cannot write pid file: {e}");
+    }
+    let _ = fs::write(dir.join("command"), format!("{command}\n"));
     // The wrapper is a direct child; reaping it is cheap and keeps `ps` clean
     // for the common short job. Long jobs are reparented to init on exit of
     // this process — fine, status comes from the exit file, not wait().
     std::thread::spawn(move || {
-        let mut child = child;
         let _ = child.wait();
     });
-    if let Err(e) = fs::write(dir.join("pid"), format!("{pid}\n")) {
-        return format!("error: cannot write pid file: {e}");
-    }
-    let _ = fs::write(dir.join("command"), format!("{command}\n"));
     format!(
-        "job '{name}' started (pid {pid})\nlog: {}\nexit code will appear in {}/exit when done; poll with jobs action=list",
+        "job '{name}' started (pid {pid})\nlog: {}\nexit code will appear in {}/exit when done; poll with spawn action=list",
         log_path.display(),
         dir.display()
     )
+}
+
+/// Remove only the files this module creates, then the directory if it is
+/// empty. A foreign file (a race, or a user's own artifact) keeps the
+/// directory alive instead of being deleted.
+fn cleanup_failed_start(dir: &Path) {
+    for name in ["log", "pid", "pid.tmp", "command", "exit"] {
+        let _ = fs::remove_file(dir.join(name));
+    }
+    let _ = fs::remove_dir(dir);
 }
 
 #[cfg(unix)]
@@ -231,9 +311,191 @@ fn libc_setsid() -> i32 {
     unsafe { setsid() }
 }
 
-fn list() -> String {
-    let root = jobs_root();
-    let entries = match fs::read_dir(&root) {
+fn write_identity(dir: &Path, id: &ProcIdentity) -> std::io::Result<()> {
+    let mut text = format!("pid={}\n", id.pid);
+    if let Some(start) = id.start {
+        text.push_str(&format!("start={start}\n"));
+    }
+    if let Some(pgid) = id.pgid {
+        text.push_str(&format!("pgid={pgid}\n"));
+    }
+    if let Some(sid) = id.sid {
+        text.push_str(&format!("sid={sid}\n"));
+    }
+    let tmp = dir.join("pid.tmp");
+    fs::write(&tmp, text)?;
+    fs::rename(tmp, dir.join("pid"))
+}
+
+/// Read the identity file. A legacy file containing only the pid still works,
+/// but is treated more strictly before a kill (see `process_matches`).
+fn read_identity(dir: &Path) -> Option<ProcIdentity> {
+    let text = fs::read_to_string(dir.join("pid")).ok()?;
+    let mut id = ProcIdentity {
+        pid: 0,
+        start: None,
+        pgid: None,
+        sid: None,
+    };
+    let mut have_pid = false;
+    for line in text.lines() {
+        let line = line.trim();
+        if let Some((key, value)) = line.split_once('=') {
+            match key {
+                "pid" => {
+                    id.pid = value.parse().ok()?;
+                    have_pid = true;
+                }
+                "start" => id.start = value.parse().ok(),
+                "pgid" => id.pgid = value.parse().ok(),
+                "sid" => id.sid = value.parse().ok(),
+                _ => {}
+            }
+        } else if !have_pid {
+            id.pid = line.parse().ok()?;
+            have_pid = true;
+        }
+    }
+    have_pid.then_some(id)
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug)]
+struct ProcStat {
+    state: char,
+    pgid: u32,
+    session: u32,
+    starttime: u64,
+}
+
+/// `/proc/<pid>/stat`, parsed past the `(comm)` field (which may contain
+/// spaces and parentheses).
+#[cfg(target_os = "linux")]
+fn proc_stat(pid: u32) -> Option<ProcStat> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let rest = stat.rsplit_once(") ")?.1;
+    let f: Vec<&str> = rest.split_whitespace().collect();
+    Some(ProcStat {
+        state: f.first()?.chars().next()?,
+        pgid: f.get(2)?.parse().ok()?,
+        session: f.get(3)?.parse().ok()?,
+        starttime: f.get(19)?.parse().ok()?,
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn current_identity(pid: u32) -> Option<ProcIdentity> {
+    let stat = proc_stat(pid)?;
+    if stat.state == 'Z' {
+        return None;
+    }
+    Some(ProcIdentity {
+        pid,
+        start: Some(stat.starttime),
+        pgid: Some(stat.pgid),
+        sid: Some(stat.session),
+    })
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn current_identity(pid: u32) -> Option<ProcIdentity> {
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    let p = i32::try_from(pid).ok()?;
+    // SAFETY: signal 0 only checks existence/permission.
+    if unsafe { kill(p, 0) } != 0 {
+        return None;
+    }
+    let ps = Command::new("ps")
+        .args(["-o", "stat=,pgid=", "-p", &pid.to_string()])
+        .output()
+        .ok()?;
+    if !ps.status.success() {
+        return None;
+    }
+    let line = String::from_utf8(ps.stdout).ok()?;
+    let line = line.trim();
+    if line.is_empty() || line.starts_with('Z') {
+        return None;
+    }
+    // No /proc: pgid is available from ps, start time is not portable.
+    let pgid = line.split_whitespace().nth(1).and_then(|s| s.parse().ok());
+    Some(ProcIdentity {
+        pid,
+        start: None,
+        pgid,
+        sid: None,
+    })
+}
+
+#[cfg(not(unix))]
+fn current_identity(_pid: u32) -> Option<ProcIdentity> {
+    None
+}
+
+/// True only if the recorded process is still the same live process. A
+/// pid-only legacy record must at least still be a session leader, which is
+/// what every spawn job is.
+fn process_matches(id: &ProcIdentity) -> bool {
+    let Some(current) = current_identity(id.pid) else {
+        return false;
+    };
+    if let (Some(recorded), Some(now)) = (id.start, current.start) {
+        if recorded != now {
+            return false;
+        }
+    }
+    if let (Some(recorded), Some(now)) = (id.pgid, current.pgid) {
+        if recorded != now {
+            return false;
+        }
+    }
+    if let (Some(recorded), Some(now)) = (id.sid, current.sid) {
+        if recorded != now {
+            return false;
+        }
+    }
+    if id.start.is_none() && id.pgid.is_none() && id.sid.is_none() {
+        // Legacy record with only a pid: require the process to still lead
+        // its own process group where we can inspect it. Session id is not
+        // available on macOS, so there the group check is the strict one.
+        let leads_group = current.pgid == Some(id.pid);
+        let in_own_session = current.sid.is_none_or(|sid| sid == id.pid);
+        return leads_group && in_own_session;
+    }
+    true
+}
+
+/// Live members of a job's session, excluding the wrapper itself. `None`
+/// means the platform cannot inspect sessions (non-Linux).
+#[cfg(target_os = "linux")]
+fn session_members(sid: u32) -> Option<Vec<u32>> {
+    let mut members = Vec::new();
+    for entry in fs::read_dir("/proc").ok()? {
+        let name = entry.ok()?.file_name();
+        let Some(pid) = name.to_str().and_then(|s| s.parse::<u32>().ok()) else {
+            continue;
+        };
+        if pid == sid {
+            continue;
+        }
+        if let Some(stat) = proc_stat(pid) {
+            if stat.session == sid && stat.state != 'Z' {
+                members.push(pid);
+            }
+        }
+    }
+    Some(members)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn session_members(_sid: u32) -> Option<Vec<u32>> {
+    None
+}
+
+fn list(root: &Path) -> String {
+    let entries = match fs::read_dir(root) {
         Ok(e) => e,
         Err(_) => return "no jobs".into(),
     };
@@ -268,18 +530,14 @@ fn list() -> String {
 
 /// running | exited N | stopped (pid gone, no exit code) | unknown
 fn status(dir: &Path) -> String {
-    if let Ok(code) = fs::read_to_string(dir.join("exit")) {
-        return format!("exited {}", code.trim());
+    if let Some(code) = read_exit(dir) {
+        return format!("exited {code}{}", session_note(dir));
     }
-    match read_pid(dir) {
-        Some(pid) if pid_alive(pid) => format!("running (pid {pid})"),
+    match read_identity(dir) {
+        Some(id) if process_matches(&id) => format!("running (pid {})", id.pid),
         Some(_) => "stopped (process gone, no exit code — killed or crashed)".into(),
         None => "unknown (no pid file)".into(),
     }
-}
-
-fn read_pid(dir: &Path) -> Option<u32> {
-    fs::read_to_string(dir.join("pid")).ok()?.trim().parse().ok()
 }
 
 fn count_running(root: &Path) -> usize {
@@ -294,71 +552,52 @@ fn count_running(root: &Path) -> usize {
 }
 
 #[cfg(unix)]
-fn pid_alive(pid: u32) -> bool {
-    // /proc check, no signal sent: exists and not a zombie.
-    let Ok(stat) = fs::read_to_string(format!("/proc/{pid}/stat")) else {
-        return false;
-    };
-    // State follows the (comm) field, which may itself contain spaces.
-    match stat.rsplit_once(") ") {
-        Some((_, rest)) => !rest.starts_with('Z'),
-        None => false,
+fn kill_job(pid: u32, pgid: u32) -> std::io::Result<()> {
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
     }
+    let p = i32::try_from(pid).map_err(|_| std::io::Error::other("pid out of range"))?;
+    let g = i32::try_from(pgid).map_err(|_| std::io::Error::other("pgid out of range"))?;
+    // SAFETY: plain libc calls.
+    if unsafe { kill(-g, 9) } != 0 {
+        // The group may not exist (job called setsid again); fall back to pid.
+        if unsafe { kill(p, 9) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
 }
 
 #[cfg(not(unix))]
-fn pid_alive(_pid: u32) -> bool {
-    false
+fn kill_job(_pid: u32, _pgid: u32) -> std::io::Result<()> {
+    Err(std::io::Error::other("not supported on this platform"))
 }
 
-fn stop(args: &serde_json::Value) -> String {
+fn stop(args: &serde_json::Value, root: &Path) -> String {
     let Some(name) = arg(args, "name") else {
         return "error: missing 'name'".into();
     };
     if !valid_name(name) {
         return "error: invalid name".into();
     }
-    let dir = jobs_root().join(name);
+    let dir = root.join(name);
     if !dir.is_dir() {
         return format!("error: no job '{name}'");
     }
-    let Some(pid) = read_pid(&dir) else {
+    let Some(id) = read_identity(&dir) else {
         return format!("error: job '{name}' has no pid file");
     };
-    if !pid_alive(pid) {
+    // Never signal a bare pid: it may have been recycled since the job ended.
+    if !process_matches(&id) {
         return format!("job '{name}' is not running ({})", status(&dir));
     }
     // Write the marker before signalling: the service watcher must see an
     // intentional stop as its own terminal state, not as a crash.
     let _ = fs::write(dir.join(STOPPED), "stopped by request\n");
-    #[cfg(unix)]
-    {
-        // The job owns a session, so its pid is also its pgid: kill the group
-        // to take grandchildren down with it.
-        extern "C" {
-            fn kill(pid: i32, sig: i32) -> i32;
-        }
-        let Ok(p) = i32::try_from(pid) else {
-            return "error: pid out of range".into();
-        };
-        // SAFETY: plain libc call.
-        let rc = unsafe { kill(-p, 9) };
-        if rc != 0 {
-            // Group may not exist (job called setsid again); fall back to pid.
-            let rc = unsafe { kill(p, 9) };
-            if rc != 0 {
-                return format!(
-                    "error: kill failed: {}",
-                    std::io::Error::last_os_error()
-                );
-            }
-        }
-        format!("job '{name}' (pid {pid}) killed")
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = pid;
-        "error: stop is only supported on unix".into()
+    let pgid = id.pgid.unwrap_or(id.pid);
+    match kill_job(id.pid, pgid) {
+        Ok(()) => format!("job '{name}' (pid {}) killed", id.pid),
+        Err(e) => format!("error: kill failed: {e}"),
     }
 }
 
@@ -385,38 +624,43 @@ fn log_tail(path: &Path) -> Option<String> {
 mod tests {
     use super::*;
     use serde_json::json;
-    use std::sync::Mutex;
 
-    /// Tests share THEGAN_MEMORY_DIR (process-wide env), so serialize them.
-    static LOCK: Mutex<()> = Mutex::new(());
-
-    fn setup() -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("thegan-spawn-test-{}", std::process::id()));
+    /// Each test gets its own job root; no process-wide environment variable
+    /// is touched, so tests can run in parallel and cannot leak state.
+    fn setup(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("thegan-spawn-test-{}-{name}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        std::env::set_var("THEGAN_MEMORY_DIR", &dir);
+        fs::create_dir_all(&dir).unwrap();
         dir
     }
 
-    /// A job that finished is reported once, not again on the next tick, and
+    fn wait_for_exit(dir: &Path) {
+        for _ in 0..100 {
+            if dir.join("exit").exists() {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        panic!("job did not write its exit file");
+    }
+
+    /// A finished job is reported by poll, claimed with mark_notified, and
     /// `prime` claims the backlog without reporting it.
     #[cfg(unix)]
     #[test]
     fn reports_a_finished_job_once() {
-        let _g = LOCK.lock().unwrap();
-        setup();
-        let out = run(&json!({"action":"start","name":"t-done","command":"exit 0"}));
+        let root = setup("once");
+        let out = run(
+            &json!({"action":"start","name":"t-done","command":"exit 0"}),
+            &root,
+        );
         assert!(out.contains("started"), "{out}");
-        let dir = jobs_root().join("t-done");
-        for _ in 0..100 {
-            if dir.join("exit").exists() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
-        // `exit` may land before the shell has exited; the pid check decides.
+        let dir = root.join("t-done");
+        wait_for_exit(&dir);
         let mut seen = Vec::new();
         for _ in 0..100 {
-            seen = poll();
+            seen = poll(&root);
             if !seen.is_empty() {
                 break;
             }
@@ -425,13 +669,15 @@ mod tests {
         assert_eq!(seen.len(), 1, "expected exactly one report");
         assert_eq!(seen[0].name, "t-done");
         assert_eq!(seen[0].outcome, "exit 0");
-        // Second pass: nothing left to report.
-        assert!(poll().is_empty());
+        // Unacknowledged: reported again rather than lost.
+        assert_eq!(poll(&root).len(), 1);
+        mark_notified(&root, &seen[0].name, &seen[0].outcome);
+        assert!(poll(&root).is_empty());
         // Prime marks a fresh terminal job without reporting it.
         fs::remove_file(dir.join(NOTIFIED)).unwrap();
-        prime();
-        assert!(poll().is_empty());
-        let _ = fs::remove_dir_all(&dir);
+        prime(&root);
+        assert!(poll(&root).is_empty());
+        let _ = fs::remove_dir_all(&root);
     }
 
     /// A running job is not a finished one, and a job that was stopped on
@@ -439,18 +685,20 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn running_job_is_not_reported_and_stop_is_marked() {
-        let _g = LOCK.lock().unwrap();
-        setup();
-        let out = run(&json!({"action":"start","name":"t-run","command":"sleep 300 & wait"}));
+        let root = setup("running");
+        let out = run(
+            &json!({"action":"start","name":"t-run","command":"sleep 300 & wait"}),
+            &root,
+        );
         assert!(out.contains("started"), "{out}");
         std::thread::sleep(std::time::Duration::from_millis(300));
-        assert!(poll().is_empty(), "a running job must not be reported");
-        run(&json!({"action":"stop","name":"t-run"}));
-        let dir = jobs_root().join("t-run");
-        let reported = poll();
+        assert!(poll(&root).is_empty(), "a running job must not be reported");
+        let out = run(&json!({"action":"stop","name":"t-run"}), &root);
+        assert!(out.contains("killed"), "{out}");
+        let reported = poll(&root);
         assert_eq!(reported.len(), 1, "{reported:?}");
         assert_eq!(reported[0].outcome, "stopped");
-        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&root);
     }
 
     /// The `stopped` marker makes a stop terminal even when the process is
@@ -471,53 +719,150 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn start_run_exit_and_survive() {
-        let _g = LOCK.lock().unwrap();
-        setup();
-        let out = run(&json!({"action":"start","name":"t-ok","command":"echo hello; exit 3"}));
+        let root = setup("survive");
+        let out = run(
+            &json!({"action":"start","name":"t-ok","command":"echo hello; exit 3"}),
+            &root,
+        );
         assert!(out.contains("started"), "{out}");
-        // Wait for the exit file.
-        let dir = jobs_root().join("t-ok");
-        for _ in 0..100 {
-            if dir.join("exit").exists() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
+        let dir = root.join("t-ok");
+        wait_for_exit(&dir);
         assert_eq!(fs::read_to_string(dir.join("exit")).unwrap().trim(), "3");
-        let listed = run(&json!({"action":"list"}));
+        let listed = run(&json!({"action":"list"}), &root);
         assert!(listed.contains("t-ok: exited 3"), "{listed}");
         assert!(listed.contains("hello"), "{listed}");
         // Duplicate name rejected.
-        let dup = run(&json!({"action":"start","name":"t-ok","command":"true"}));
+        let dup = run(
+            &json!({"action":"start","name":"t-ok","command":"true"}),
+            &root,
+        );
         assert!(dup.contains("already exists"), "{dup}");
-        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[cfg(unix)]
     #[test]
     fn stop_kills_running_job_and_grandchildren() {
-        let _g = LOCK.lock().unwrap();
-        setup();
-        let out = run(&json!({"action":"start","name":"t-stop","command":"sleep 300 & wait"}));
+        let root = setup("stop");
+        let out = run(
+            &json!({"action":"start","name":"t-stop","command":"sleep 300 & wait"}),
+            &root,
+        );
         assert!(out.contains("started"), "{out}");
         std::thread::sleep(std::time::Duration::from_millis(300));
-        let listed = run(&json!({"action":"list"}));
+        let listed = run(&json!({"action":"list"}), &root);
         assert!(listed.contains("t-stop: running"), "{listed}");
-        let out = run(&json!({"action":"stop","name":"t-stop"}));
+        let out = run(&json!({"action":"stop","name":"t-stop"}), &root);
         assert!(out.contains("killed"), "{out}");
         std::thread::sleep(std::time::Duration::from_millis(200));
-        let dir = jobs_root().join("t-stop");
+        let dir = root.join("t-stop");
         assert!(!status(&dir).starts_with("running"));
-        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// The exit path is passed as a positional parameter, so a job directory
+    /// with spaces and shell metacharacters still yields a clean exit file.
+    #[cfg(unix)]
+    #[test]
+    fn exit_code_survives_shell_special_job_root() {
+        let base = setup("special");
+        let root = base.join("dir with spaces and 'quotes' $x");
+        fs::create_dir_all(&root).unwrap();
+        let out = run(
+            &json!({"action":"start","name":"t-special","command":"exit 7"}),
+            &root,
+        );
+        assert!(out.contains("started"), "{out}");
+        let dir = root.join("t-special");
+        wait_for_exit(&dir);
+        assert_eq!(fs::read_to_string(dir.join("exit")).unwrap().trim(), "7");
+        assert!(poll(&root).iter().any(|j| j.outcome == "exit 7"));
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// A wrapper that leaves a background child is reported as exited, but
+    /// the notice says the session is not fully gone.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn background_child_is_reported_as_still_running() {
+        let root = setup("child");
+        let out = run(
+            &json!({"action":"start","name":"t-child","command":"sleep 60 & echo $! > child.pid; exit 0"}),
+            &root,
+        );
+        assert!(out.contains("started"), "{out}");
+        let dir = root.join("t-child");
+        wait_for_exit(&dir);
+        let mut seen = Vec::new();
+        for _ in 0..100 {
+            seen = poll(&root);
+            if !seen.is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        assert!(
+            seen[0].outcome.contains("still running in the job session"),
+            "{}",
+            seen[0].outcome
+        );
+        // Clean up the deliberately orphaned child.
+        if let Ok(pid) = fs::read_to_string(dir.join("child.pid")) {
+            if let Ok(pid) = pid.trim().parse::<i32>() {
+                unsafe {
+                    extern "C" {
+                        fn kill(pid: i32, sig: i32) -> i32;
+                    }
+                    kill(pid, 9);
+                }
+            }
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A forged pid file must not make stop signal an unrelated process.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn stop_refuses_a_reused_pid() {
+        let root = setup("reuse");
+        let dir = root.join("t-reuse");
+        fs::create_dir_all(&dir).unwrap();
+        // PID 1 exists but its start time cannot match this forged record.
+        fs::write(dir.join("pid"), "pid=1\nstart=1\npgid=1\nsid=1\n").unwrap();
+        let out = run(&json!({"action":"stop","name":"t-reuse"}), &root);
+        assert!(out.contains("not running"), "{out}");
+        assert!(
+            !dir.join(STOPPED).exists(),
+            "must not mark a foreign process"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Cleanup removes only our own artifacts, never a foreign file.
+    #[test]
+    fn failed_start_cleanup_preserves_foreign_files() {
+        let root = setup("cleanup");
+        let dir = root.join("t-cleanup");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("log"), "ours").unwrap();
+        fs::write(dir.join("keep.me"), "foreign").unwrap();
+        cleanup_failed_start(&dir);
+        assert!(dir.join("keep.me").exists());
+        assert!(!dir.join("log").exists());
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
     fn rejects_bad_names() {
-        let _g = LOCK.lock().unwrap();
-        setup();
+        let root = setup("names");
         for name in ["", "../evil", "a/b", "with space"] {
-            let out = run(&json!({"action":"start","name":name,"command":"true"}));
+            let out = run(
+                &json!({"action":"start","name":name,"command":"true"}),
+                &root,
+            );
             assert!(out.contains("error"), "{name}: {out}");
         }
+        let _ = fs::remove_dir_all(&root);
     }
 }

@@ -126,7 +126,8 @@ async fn run() -> Result<(), String> {
         crate::error!("memory maintain: {e}");
     }
 
-    let mut agent = Agent::new(cfg.clone(), ToolRegistry::new());
+    let jobs_root = crate::tools::spawn::jobs_root(&cfg.memory.dir);
+    let mut agent = Agent::new(cfg.clone(), ToolRegistry::new(jobs_root));
 
     match mode.as_str() {
         "send" => {
@@ -169,7 +170,7 @@ async fn run() -> Result<(), String> {
             let provider = agent::Provider::new(cfg.api, &cfg.api_key, &cfg.model);
             let (report, usage) = mem.curate(&provider).await?;
             crate::info!("memory: {report}");
-            let footer = telegram::memory_footer(&provider.label(), &cfg.model, &usage);
+            let footer = telegram::memory_footer(provider.label(), &cfg.model, &usage);
             let message = telegram::curate_notice(&report, &footer);
             telegram::send_message(&cfg, &message).await?;
         }

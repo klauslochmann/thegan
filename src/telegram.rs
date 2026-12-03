@@ -17,16 +17,16 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 use serde_json::json;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
-#[cfg(unix)]
-use tokio::net::{UnixListener, UnixStream};
 #[cfg(windows)]
 use tokio::net::{TcpListener, TcpStream};
+#[cfg(unix)]
+use tokio::net::{UnixListener, UnixStream};
 use tokio::sync::{mpsc, watch, Mutex};
 use tokio::task::JoinHandle;
 
 use crate::agent::{Agent, Message, Part, Provider};
-use crate::memory::Memory;
 use crate::config::Config;
+use crate::memory::Memory;
 
 /// Plain-text status footer at the end of a turn: provider, model, context
 /// fill, duration and cost. The cost is the provider's own figure, or a
@@ -151,11 +151,21 @@ pub async fn send_to_running(text: &str) -> Result<(), String> {
     let mut stream = UnixStream::connect(socket_path())
         .await
         .map_err(|e| format!("cannot connect to running agent: {e}"))?;
-    stream.write_all(text.as_bytes()).await.map_err(|e| e.to_string())?;
+    stream
+        .write_all(text.as_bytes())
+        .await
+        .map_err(|e| e.to_string())?;
     stream.write_all(b"\n").await.map_err(|e| e.to_string())?;
     let mut reply = String::new();
-    BufReader::new(stream).read_to_string(&mut reply).await.map_err(|e| e.to_string())?;
-    if reply.trim() == "OK" { Ok(()) } else { Err(reply.trim().to_string()) }
+    BufReader::new(stream)
+        .read_to_string(&mut reply)
+        .await
+        .map_err(|e| e.to_string())?;
+    if reply.trim() == "OK" {
+        Ok(())
+    } else {
+        Err(reply.trim().to_string())
+    }
 }
 
 /// Send a message into the already running Telegram agent process. Windows has
@@ -172,18 +182,29 @@ pub async fn send_to_running(text: &str) -> Result<(), String> {
     let mut stream = TcpStream::connect(&addr)
         .await
         .map_err(|e| format!("cannot connect to running agent: {e}"))?;
-    stream.write_all(text.as_bytes()).await.map_err(|e| e.to_string())?;
+    stream
+        .write_all(text.as_bytes())
+        .await
+        .map_err(|e| e.to_string())?;
     stream.write_all(b"\n").await.map_err(|e| e.to_string())?;
     let mut reply = String::new();
-    BufReader::new(stream).read_to_string(&mut reply).await.map_err(|e| e.to_string())?;
-    if reply.trim() == "OK" { Ok(()) } else { Err(reply.trim().to_string()) }
+    BufReader::new(stream)
+        .read_to_string(&mut reply)
+        .await
+        .map_err(|e| e.to_string())?;
+    if reply.trim() == "OK" {
+        Ok(())
+    } else {
+        Err(reply.trim().to_string())
+    }
 }
 
 #[cfg(unix)]
 async fn socket_listener(tx: mpsc::Sender<String>) -> Result<(), String> {
     let path = socket_path();
     let _ = std::fs::remove_file(&path);
-    let listener = UnixListener::bind(&path).map_err(|e| format!("socket bind {}: {e}", path.display()))?;
+    let listener =
+        UnixListener::bind(&path).map_err(|e| format!("socket bind {}: {e}", path.display()))?;
     loop {
         let (stream, _) = listener.accept().await.map_err(|e| e.to_string())?;
         let tx = tx.clone();
@@ -191,11 +212,19 @@ async fn socket_listener(tx: mpsc::Sender<String>) -> Result<(), String> {
             let (r, mut w) = stream.into_split();
             let mut line = String::new();
             let result = async {
-                BufReader::new(r).read_line(&mut line).await.map_err(|e| e.to_string())?;
+                BufReader::new(r)
+                    .read_line(&mut line)
+                    .await
+                    .map_err(|e| e.to_string())?;
                 let text = line.trim_end_matches(['\r', '\n']).to_string();
-                if text.is_empty() { return Err("empty message".to_string()); }
-                tx.send(text).await.map_err(|_| "agent is stopping".to_string())
-            }.await;
+                if text.is_empty() {
+                    return Err("empty message".to_string());
+                }
+                tx.send(text)
+                    .await
+                    .map_err(|_| "agent is stopping".to_string())
+            }
+            .await;
             let response = if result.is_ok() { "OK\n" } else { "ERROR\n" };
             let _ = w.write_all(response.as_bytes()).await;
         });
@@ -220,11 +249,19 @@ async fn socket_listener(tx: mpsc::Sender<String>) -> Result<(), String> {
             let (r, mut w) = stream.into_split();
             let mut line = String::new();
             let result = async {
-                BufReader::new(r).read_line(&mut line).await.map_err(|e| e.to_string())?;
+                BufReader::new(r)
+                    .read_line(&mut line)
+                    .await
+                    .map_err(|e| e.to_string())?;
                 let text = line.trim_end_matches(['\r', '\n']).to_string();
-                if text.is_empty() { return Err("empty message".to_string()); }
-                tx.send(text).await.map_err(|_| "agent is stopping".to_string())
-            }.await;
+                if text.is_empty() {
+                    return Err("empty message".to_string());
+                }
+                tx.send(text)
+                    .await
+                    .map_err(|_| "agent is stopping".to_string())
+            }
+            .await;
             let response = if result.is_ok() { "OK\n" } else { "ERROR\n" };
             let _ = w.write_all(response.as_bytes()).await;
         });
@@ -743,7 +780,8 @@ pub async fn serve(cfg: &Config, agent: Agent) -> Result<(), String> {
                     crate::info!("memory: no staged proposals; skipping daily curation");
                     continue;
                 }
-                let provider = Provider::new(curate_cfg.api, &curate_cfg.api_key, &curate_cfg.model);
+                let provider =
+                    Provider::new(curate_cfg.api, &curate_cfg.api_key, &curate_cfg.model);
                 match mem.curate(&provider).await {
                     Ok((report, usage)) => {
                         crate::info!("memory: daily curation: {report}");
@@ -757,10 +795,13 @@ pub async fn serve(cfg: &Config, agent: Agent) -> Result<(), String> {
     }
     let (send_tx, mut send_rx) = mpsc::channel::<String>(MAX_QUEUE);
     let _socket_task = tokio::spawn(socket_listener(send_tx));
+    // Jobs live next to the configured memory dir, so a custom
+    // THEGAN_MEMORY_DIR is honored without spawn re-reading the environment.
+    let jobs_root = crate::tools::spawn::jobs_root(&cfg.memory.dir);
     // A finished job must not replay into the chat after a restart: mark the
     // whole backlog as reported once, then only look at what finishes later.
     if cfg.job_notify {
-        crate::tools::spawn::prime();
+        crate::tools::spawn::prime(&jobs_root);
     }
     let mut job_tick = tokio::time::interval(JOB_POLL);
     job_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -771,7 +812,9 @@ pub async fn serve(cfg: &Config, agent: Agent) -> Result<(), String> {
     loop {
         while let Ok(text) = send_rx.try_recv() {
             let message = TgMessage {
-                chat: Chat { id: cfg.allowed_chat.unwrap_or(0) },
+                chat: Chat {
+                    id: cfg.allowed_chat.unwrap_or(0),
+                },
                 text: Some(text),
                 caption: None,
                 date: now_secs(),
@@ -787,11 +830,21 @@ pub async fn serve(cfg: &Config, agent: Agent) -> Result<(), String> {
             if current.as_ref().is_some_and(|r| !r.handle.is_finished()) {
                 if queue.len() < MAX_QUEUE {
                     queue.push_back((chat_id, message));
-                    let _ = send_message_id(&client, cfg, chat_id,
-                        &format!("🕓 Queued ({} waiting). Send /stop to cancel.", queue.len())).await;
+                    let _ = send_message_id(
+                        &client,
+                        cfg,
+                        chat_id,
+                        &format!("🕓 Queued ({} waiting). Send /stop to cancel.", queue.len()),
+                    )
+                    .await;
                 } else {
-                    let _ = send_message_id(&client, cfg, chat_id,
-                        &format!("🕓 Queue full ({MAX_QUEUE}). Send /stop to cancel.")).await;
+                    let _ = send_message_id(
+                        &client,
+                        cfg,
+                        chat_id,
+                        &format!("🕓 Queue full ({MAX_QUEUE}). Send /stop to cancel."),
+                    )
+                    .await;
                 }
             } else {
                 queue.push_back((chat_id, message));
@@ -866,15 +919,32 @@ pub async fn serve(cfg: &Config, agent: Agent) -> Result<(), String> {
         let response = tokio::select! {
             _ = &mut shutdown_sig => return shutdown(&client, cfg, &agent, &mut current, &mut stopping).await,
             // A `spawn` job reached a terminal state: hand the news to the
-            // agent as a normal turn, exactly like an incoming message.
+            // agent as a normal turn, exactly like an incoming message. All
+            // jobs that finished in one tick share one notice, so a batch of
+            // endings costs one agent turn instead of one per job. The
+            // notified marker is written only after the notice is queued; if
+            // the queue is full or we crash first, the job is reported again
+            // rather than silently lost.
             _ = job_tick.tick(), if cfg.job_notify => {
                 if let Some(chat) = cfg.allowed_chat {
-                    for job in crate::tools::spawn::poll() {
-                        let text = job_notice(&job.name, &job.outcome);
-                        if queue.len() < MAX_QUEUE {
+                    let finished = crate::tools::spawn::poll(&jobs_root);
+                    if !finished.is_empty() {
+                        // One notice per batch of endings. If a notice is
+                        // already waiting behind the running turn, merge the
+                        // new jobs into it instead of queueing another turn.
+                        let merged = queue
+                            .iter_mut()
+                            .find(|(_, m)| m.text.as_deref().is_some_and(is_job_notice))
+                            .map(|(_, m)| {
+                                if let Some(text) = m.text.as_mut() {
+                                    *text = job_notice_append(text, &finished);
+                                }
+                            })
+                            .is_some();
+                        if !merged && queue.len() < MAX_QUEUE {
                             queue.push_back((chat, TgMessage {
                                 chat: Chat { id: chat },
-                                text: Some(text),
+                                text: Some(job_notice(&finished)),
                                 caption: None,
                                 date: now_secs(),
                                 photo: None,
@@ -885,6 +955,13 @@ pub async fn serve(cfg: &Config, agent: Agent) -> Result<(), String> {
                                 video_note: None,
                                 sticker: None,
                             }));
+                        } else if !merged {
+                            // Queue full: leave the jobs unmarked and retry
+                            // on the next tick rather than losing the notice.
+                            continue;
+                        }
+                        for job in &finished {
+                            crate::tools::spawn::mark_notified(&jobs_root, &job.name, &job.outcome);
                         }
                     }
                 }
@@ -1022,9 +1099,8 @@ pub async fn serve(cfg: &Config, agent: Agent) -> Result<(), String> {
                     let reply = match agent.try_lock().ok().filter(|_| !is_busy(&current)) {
                         Some(mut a) => {
                             let (dropped, done) = a.reset(!forget);
-                            distill_done = done.map(|rx| {
-                                (rx, a.provider_label(), a.active_model())
-                            });
+                            distill_done =
+                                done.map(|rx| (rx, a.provider_label(), a.active_model()));
                             crate::info!("/new forget={forget}: {dropped} messages dropped");
                             if forget {
                                 format!("New session. History cleared ({dropped} messages dropped, nothing remembered).")
@@ -1306,6 +1382,9 @@ async fn shutdown(
 }
 
 /// One streamed model turn, in the background. Cancellable via `stop`.
+// The control channels are deliberately separate arguments: bundling them
+// into a struct would only move the same eight values one level down.
+#[allow(clippy::too_many_arguments)]
 async fn run_turn(
     cfg: Config,
     client: reqwest::Client,
@@ -1361,8 +1440,8 @@ async fn run_turn(
         chat_id,
     )));
     let (tx, rx) = mpsc::channel::<String>(64);
-    let mut editor = msg_id
-        .map(|id| tokio::spawn(edit_loop(cfg.clone(), client.clone(), chat_id, id, rx)));
+    let mut editor =
+        msg_id.map(|id| tokio::spawn(edit_loop(cfg.clone(), client.clone(), chat_id, id, rx)));
 
     // While the turn runs the placeholder carries exactly one thing: the
     // summarised status line and its clock. No streamed answer text (that
@@ -1455,7 +1534,10 @@ async fn run_turn(
     drop(_summarizer); // holds a sender; abort before waiting for the editor
 
     if let Some(ed) = editor.as_mut() {
-        if tokio::time::timeout(Duration::from_secs(10), &mut *ed).await.is_err() {
+        if tokio::time::timeout(Duration::from_secs(10), &mut *ed)
+            .await
+            .is_err()
+        {
             crate::error!("reply editor did not stop; aborting it");
             ed.abort();
         }
@@ -1692,11 +1774,65 @@ fn fmt_ago(secs: u64) -> String {
     }
 }
 
-/// The message the agent gets when a `spawn` job stops running. It lands in
-/// the chat as its own turn, so it also tells the owner what happened; the
-/// agent is expected to pick the news up from there (`spawn action=list`).
-fn job_notice(name: &str, outcome: &str) -> String {
-    format!("\u{2699}\u{fe0f} spawned job {name} just finished ({outcome}). Have a look.")
+/// Prefix shared by all job notices, so a later batch can find and extend one
+/// that is still waiting in the queue.
+const JOB_NOTICE_PREFIX: &str = "\u{2699}\u{fe0f} spawned job";
+
+fn is_job_notice(text: &str) -> bool {
+    text.starts_with(JOB_NOTICE_PREFIX)
+}
+
+/// The message the agent gets when one or more `spawn` jobs stop running. It
+/// lands in the chat as its own turn, so it also tells the owner what
+/// happened; the agent is expected to pick the news up from there
+/// (`spawn action=list`). Several jobs in one tick share one notice, so a
+/// batch of endings costs one agent turn instead of one per job.
+fn job_notice(jobs: &[crate::tools::spawn::FinishedJob]) -> String {
+    match jobs {
+        [job] => format!(
+            "{JOB_NOTICE_PREFIX} {} just finished ({}). Have a look.",
+            job.name, job.outcome
+        ),
+        _ => job_notice_append(&format!("{JOB_NOTICE_PREFIX}s just finished:"), jobs),
+    }
+}
+
+/// Append more finished jobs to a notice that may already be queued, keeping
+/// the single-job phrasing readable and avoiding a second agent turn.
+fn job_notice_append(existing: &str, jobs: &[crate::tools::spawn::FinishedJob]) -> String {
+    let mut entries: Vec<(String, String)> = Vec::new();
+    let body = existing
+        .strip_prefix(JOB_NOTICE_PREFIX)
+        .unwrap_or(existing)
+        .trim();
+    let body = body.strip_suffix("Have a look.").unwrap_or(body).trim_end();
+    // Multi-job form ends in a "- name: outcome" list.
+    if let Some(rest) = body.strip_prefix("s just finished:") {
+        for line in rest.lines() {
+            if let Some((name, outcome)) = line
+                .trim()
+                .strip_prefix("- ")
+                .and_then(|l| l.split_once(": "))
+            {
+                entries.push((name.to_string(), outcome.to_string()));
+            }
+        }
+    } else {
+        // Single-job form: "<name> just finished (<outcome>)."
+        let rest = body.strip_suffix('.').unwrap_or(body);
+        if let Some(rest) = rest.strip_suffix(')') {
+            if let Some((name, outcome)) = rest.split_once(" just finished (") {
+                entries.push((name.trim().to_string(), outcome.to_string()));
+            }
+        }
+    }
+    entries.extend(jobs.iter().map(|j| (j.name.clone(), j.outcome.clone())));
+    let mut out = format!("{JOB_NOTICE_PREFIX}s just finished:");
+    for (name, outcome) in entries {
+        out.push_str(&format!("\n- {name}: {outcome}"));
+    }
+    out.push_str("\nHave a look.");
+    out
 }
 
 /// The startup message: one line of identity, one line of provenance, so the
@@ -1824,6 +1960,8 @@ async fn ticker_loop(draft: Arc<std::sync::Mutex<Draft>>, tx: mpsc::Sender<Strin
 /// Every `summary_interval` seconds, summarise the tool calls collected since
 /// the last tick with the utility model and push the result as a status line.
 /// Silent while no new calls arrived.
+// Same trade-off as run_turn: the shared handles stay explicit.
+#[allow(clippy::too_many_arguments)]
 async fn summary_loop(
     cfg: Config,
     request: String,
@@ -1969,10 +2107,9 @@ async fn finalize(
         match edit_html(client, cfg, chat_id, id, &html).await {
             Ok(()) => delivered = true,
             Err(e) if e.contains("parse entities") || e.contains("too long") => {
-                delivered =
-                    edit_text(client, cfg, chat_id, id, &chunk(&parts[0], MAX_LEN)[0])
-                        .await
-                        .is_ok();
+                delivered = edit_text(client, cfg, chat_id, id, &chunk(&parts[0], MAX_LEN)[0])
+                    .await
+                    .is_ok();
             }
             Err(e) if e.contains("not modified") => delivered = true,
             Err(e) => crate::error!("final edit failed: {e}"),
@@ -2081,7 +2218,8 @@ async fn edit_html(
     html: &str,
 ) -> Result<(), String> {
     let url = format!("{}/editMessageText", base(cfg));
-    let body = json!({ "chat_id": chat_id, "message_id": msg_id, "text": html, "parse_mode": "HTML" });
+    let body =
+        json!({ "chat_id": chat_id, "message_id": msg_id, "text": html, "parse_mode": "HTML" });
     tg_post(client, &url, &body).await.map(|_| ())
 }
 
@@ -2445,5 +2583,38 @@ mod notice_tests {
         let c = curate_notice("3 entries folded", footer);
         assert!(!c.contains('\\'), "literal backslash in notice: {c}");
         assert_eq!(c.lines().count(), 2);
+    }
+
+    fn job(name: &str, outcome: &str) -> crate::tools::spawn::FinishedJob {
+        crate::tools::spawn::FinishedJob {
+            name: name.into(),
+            outcome: outcome.into(),
+        }
+    }
+
+    #[test]
+    fn single_job_notice_keeps_its_phrasing() {
+        let text = job_notice(&[job("build", "exit 0")]);
+        assert_eq!(
+            text,
+            "\u{2699}\u{fe0f} spawned job build just finished (exit 0). Have a look."
+        );
+        assert!(is_job_notice(&text));
+    }
+
+    #[test]
+    fn several_jobs_share_one_notice_and_merge_across_ticks() {
+        let first = job_notice(&[job("build", "exit 0")]);
+        let merged = job_notice_append(&first, &[job("download", "exit 1")]);
+        assert_eq!(
+            merged,
+            "\u{2699}\u{fe0f} spawned jobs just finished:\n- build: exit 0\n- download: exit 1\nHave a look."
+        );
+        assert!(is_job_notice(&merged));
+        // A third batch appends to the same notice instead of adding a turn.
+        let again = job_notice_append(&merged, &[job("tests", "exit 0")]);
+        assert_eq!(again.matches("spawned jobs just finished:").count(), 1);
+        assert!(again.contains("- tests: exit 0"));
+        assert!(again.ends_with("Have a look."));
     }
 }

@@ -93,15 +93,26 @@ helper.
   group, so nothing is orphaned), and a turn is force-stopped after
   `THEGAN_TURN_TIMEOUT`, so one huge command cannot blow up the context or
   wedge the agent.
-- **Long jobs outlive the turn.** The `spawn` tool starts a command in its own
-  session, logs it under `<memory dir>/jobs/<name>/` (with pid and exit code)
-  and returns at once; later turns poll it with `spawn action=list`, read the
-  log, or `spawn action=stop`. At most 8 jobs run at a time. Use it for builds,
-  benchmarks and downloads instead of detaching inside `bash`. When a job stops
-  running — exit code, or no exit code at all because it was killed — the
-  service posts a short notice into the chat, so a finished build or a crashed
-  download does not wait for the next poll (`THEGAN_JOB_NOTIFY=off` mutes it;
-  jobs that ended before the service started are never replayed).
+- **Long jobs outlive the turn (Unix only).** The `spawn` tool starts a command
+  in its own session, logs it under `<memory dir>/jobs/<name>/` (with pid,
+  process identity and exit code) and returns at once; later turns poll it with
+  `spawn action=list`, read the log, or `spawn action=stop`. At most 8 jobs run
+  at a time. Use it for builds, benchmarks and downloads instead of detaching
+  inside `bash`. When a job stops running — exit code, or no exit code at all
+  because it was killed — the service posts one short notice per batch into
+  the chat, so a finished build or a crashed download does not wait for the
+  next poll (`THEGAN_JOB_NOTIFY=off` mutes it; jobs that ended before the
+  service started are never replayed). Delivery is at-least-once: the job is
+  marked as reported only after the notice is queued, so a crash in between
+  can repeat a notice but cannot lose one. A job whose wrapper exited while
+  background children are still alive is reported with that caveat. On macOS
+  jobs run, but leftover session members cannot be detected; on Windows
+  `spawn` is unavailable. `contrib/thegan.service` uses `KillMode=process`, so
+  jobs survive a service restart; a plain `systemctl stop` therefore leaves
+  them running — stop them with `spawn action=stop`. The installer never
+  overwrites an existing unit, so on a host installed before this change add
+  `KillMode=process` to `~/.config/systemd/user/thegan.service` manually and
+  run `systemctl --user daemon-reload`.
 - **Web access.** `web_fetch` downloads any http(s) URL and returns its
   readable text (HTML stripped of tags and scripts). `web_search` tries a
   configurable ordered list of backends (`THEGAN_SEARCH_BACKENDS`, default

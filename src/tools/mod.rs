@@ -42,11 +42,15 @@ pub(crate) fn check_regular_file(path: &str) -> Result<(), String> {
     Ok(())
 }
 
-pub struct ToolRegistry;
+pub struct ToolRegistry {
+    /// `<memory dir>/jobs`; passed to the spawn tool so it follows the loaded
+    /// configuration instead of re-reading `THEGAN_MEMORY_DIR`.
+    jobs_root: std::path::PathBuf,
+}
 
 impl ToolRegistry {
-    pub fn new() -> Self {
-        ToolRegistry
+    pub fn new(jobs_root: std::path::PathBuf) -> Self {
+        ToolRegistry { jobs_root }
     }
 
     /// JSON schemas advertised to the model.
@@ -68,7 +72,7 @@ impl ToolRegistry {
                 "type": "function",
                 "function": {
                     "name": "spawn",
-                    "description": "Manage detached background jobs that survive the bash timeout and turn limits. action=start runs 'command' via sh in a new session, logging to <memory dir>/jobs/<name>/log, and returns immediately; the exit code lands in that dir's 'exit' file. action=list shows all jobs with status and log tail. action=stop kills a running job by name. Use this for anything expected to run longer than the bash timeout (builds, benchmarks, downloads); poll with action=list in later turns. You do not have to poll for the finish: when a job stops running, the service posts a notice into this chat on its own.",
+                    "description": "Unix only. Manage detached background jobs that survive the bash timeout and turn limits. action=start runs 'command' via sh in a new session, logging to <memory dir>/jobs/<name>/log, and returns immediately; the exit code lands in that dir's 'exit' file. action=list shows all jobs with status and log tail. action=stop kills a running job by name. Use this for anything expected to run longer than the bash timeout (builds, benchmarks, downloads); poll with action=list in later turns. You do not have to poll for the finish: when a job stops running, the service posts a notice into this chat on its own. On macOS a running job is recognized, but leftover processes in a finished job's session cannot be detected.",
                     "parameters": {
                         "type": "object",
                         "properties": {
@@ -188,7 +192,7 @@ impl ToolRegistry {
         };
         let raw = match name {
             "bash" => bash::run(&value, cancel),
-            "spawn" => spawn::run(&value),
+            "spawn" => spawn::run(&value, &self.jobs_root),
             "read" => read::run(&value),
             "write" => write::run(&value),
             "edit" => edit::run(&value),
@@ -252,7 +256,7 @@ pub(crate) fn arg<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
 
 impl Default for ToolRegistry {
     fn default() -> Self {
-        Self::new()
+        Self::new(crate::config::data_dir().join("thegan").join("jobs"))
     }
 }
 
@@ -281,7 +285,6 @@ mod tests {
         assert!(out.starts_with("1\n"));
         assert!(out.contains("output truncated"));
     }
-
 
     #[test]
     fn passes_small_through() {

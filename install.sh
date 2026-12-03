@@ -57,6 +57,13 @@ WorkingDirectory=%h
 ExecStart=$dir/thegan --serve
 Restart=always
 RestartSec=3
+# spawn jobs call setsid() and live in their own session, but they stay in
+# this unit's control group. The default KillMode=control-group would kill
+# them on every stop/restart, so a deploy would abort a running build or
+# download. KillMode=process stops only the main PID and lets the jobs
+# finish. Trade-off: `systemctl --user stop thegan` no longer stops jobs;
+# use `spawn action=stop` (or kill the process group) for that.
+KillMode=process
 
 [Install]
 WantedBy=default.target
