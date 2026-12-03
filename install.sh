@@ -58,7 +58,6 @@ if [ "$os" = Linux ] && command -v systemctl >/dev/null 2>&1; then
   if [ ! -e "$unitdir/thegan.service" ]; then
     mkdir -p "$unitdir"
     # Quoted heredoc: nothing in the unit may be evaluated by the installer.
-    # @INSTALL_DIR@ is substituted below so paths with spaces stay intact.
     cat > "$unitdir/thegan.service" <<'EOF'
 [Unit]
 Description=Thegan — minimal Telegram agent
