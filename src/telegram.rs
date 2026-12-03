@@ -1458,7 +1458,7 @@ async fn run_turn(
     let use_summary = !cfg.utility_model.is_empty();
     let pending: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
     let notify = Arc::new(tokio::sync::Notify::new());
-    let _summarizer = AbortOnDrop(tokio::spawn(summary_loop(
+    let summarizer = AbortOnDrop(tokio::spawn(summary_loop(
         cfg.clone(),
         request,
         pending.clone(),
@@ -1469,7 +1469,7 @@ async fn run_turn(
         use_summary,
     )));
     // Keeps the status clock ticking between tool calls.
-    let _ticker = AbortOnDrop(tokio::spawn(ticker_loop(draft.clone(), tx.clone())));
+    let ticker = AbortOnDrop(tokio::spawn(ticker_loop(draft.clone(), tx.clone())));
     drop(tx);
     let pending_cb = pending.clone();
     let notify_cb = notify.clone();
@@ -1531,7 +1531,12 @@ async fn run_turn(
     // once every sender is gone. Dropping them at the end of the function (as
     // the borrows would otherwise do) deadlocks here forever.
     drop(tx_tool);
-    drop(_summarizer); // holds a sender; abort before waiting for the editor
+    // Both helper tasks own a sender. Aborting their guards drops those
+    // senders, which is what lets edit_loop observe the closed channel and
+    // exit. Dropping only `tx_tool` leaves the ticker alive until the end of
+    // the function, so the editor always waits out the 10 s timeout.
+    drop(summarizer);
+    drop(ticker);
 
     if let Some(ed) = editor.as_mut() {
         if tokio::time::timeout(Duration::from_secs(10), &mut *ed)
