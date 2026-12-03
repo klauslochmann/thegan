@@ -185,7 +185,7 @@ def home():
 <div><h2 id="demo">Chat in. Work done.</h2>
 <p class="sub" style="margin-bottom:0">Message your own server like a colleague. Thegan streams its answer into the Telegram message as it is written, shows a live plain-language status while tools run, and ends every turn with the exact cost.</p>
 <ul class="chk"><li><b>Streaming replies</b> edited into one message, Markdown converted to Telegram HTML.</li><li><b>Live status</b> from a cheap utility model while tools are running.</li><li><b>Never blocked</b> — <code>/stop</code> works even mid-turn; extra messages are queued.</li><li><b>Full cost transparency</b> — background model calls (status summaries, memory distillation, one-shot jobs) are reported in the chat too.</li></ul></div>
-<figure style="margin:0"><img src="/assets/demo.gif" width="960" height="540" alt="Thegan answering a Telegram request on an OpenWrt router, with a shell tool call and its cost" style="display:block;width:100%;height:auto;border:1px solid var(--line);border-radius:16px;background:#05070d"><figcaption style="margin-top:10px;color:var(--mut);font-size:14px">Reconstructed from a real OpenWrt run: one shell call, 1.8 s, $0.002646. The terminal presentation is rendered, not a phone recording.</figcaption></figure></div></section>
+<figure style="margin:0"><img src="/assets/demo.svg" width="960" height="540" alt="Thegan answering a Telegram request on an OpenWrt router, with a shell tool call and its cost" style="display:block;width:100%;height:auto;border:1px solid var(--line);border-radius:16px;background:#05070d"><figcaption style="margin-top:10px;color:var(--mut);font-size:14px">Reconstructed from a real OpenWrt run: one shell call, 1.8 s, $0.002646. The terminal presentation is rendered, not a phone recording.</figcaption></figure></div></section>
 
 <section id="raspberry-pi" aria-labelledby="pi"><div class="wrap two">
 <div><h2 id="pi">Made for the Pi in your drawer</h2>
@@ -547,10 +547,16 @@ d.text((106,514),"Ask from your phone. Work happens on your Pi.",font=ImageFont.
 d.text((84,566),"thegan.klauslochmann.com",font=ImageFont.truetype(FM,21),fill=(147,160,192))
 im.save(os.path.join(OUT,"og.png"),optimize=True)
 
-# Demo asset used by the README (raw GitHub URL); keep the generated copy in
-# sync with the site build.
-_assets=os.path.join(os.path.dirname(os.path.abspath(__file__)),"assets")
-if os.path.isdir(_assets):
+# The site copy is SVG: API Gateway's catch-all route treats GIF as UTF-8
+# and corrupts it. The README uses the GIF from raw.githubusercontent.com,
+# which serves binary correctly.
+_svg=os.path.join(os.path.dirname(os.path.abspath(__file__)),"assets","demo.svg")
+if os.path.isfile(_svg):
     import shutil
-    shutil.copytree(_assets, os.path.join(OUT,"assets"), dirs_exist_ok=True)
+    os.makedirs(os.path.join(OUT,"assets"), exist_ok=True)
+    shutil.copy2(_svg, os.path.join(OUT,"assets","demo.svg"))
+    _stale=os.path.join(OUT,"assets","demo.gif")
+    if os.path.exists(_stale): os.remove(_stale)
+    _stale=os.path.join(OUT,"assets","demo-poster.png")
+    if os.path.exists(_stale): os.remove(_stale)
 print("built",os.listdir(OUT))
