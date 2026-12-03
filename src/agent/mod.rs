@@ -436,15 +436,15 @@ impl Agent {
     }
 
     /// Best-effort distillation before the process exits (SIGTERM/SIGINT).
-    pub async fn distill_on_shutdown(&mut self) {
+    pub async fn distill_on_shutdown(
+        &mut self,
+    ) -> Option<Result<(usize, provider::Usage), String>> {
         if !self.cfg.memory.distill_on_shutdown || !self.memory.enabled() {
-            return;
+            return None;
         }
         let head = self.head_len();
         let tail: Vec<Message> = self.history[head.min(self.history.len())..].to_vec();
-        if let Err(e) = self.memory.distill(&self.provider, &tail).await {
-            crate::error!("memory distill on shutdown failed: {e}");
-        }
+        Some(self.memory.distill(&self.provider, &tail).await)
     }
 
     /// Force a compaction now, outside the token threshold. Backs `/compact`.

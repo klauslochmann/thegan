@@ -735,8 +735,8 @@ pub async fn serve(cfg: &Config, agent: Agent) -> Result<(), String> {
 
         let url = format!("{}/getUpdates", base(cfg));
         let response = tokio::select! {
-            _ = sigterm.recv() => return shutdown(&client, &agent, &mut current, &mut stopping).await,
-            _ = sigint.recv() => return shutdown(&client, &agent, &mut current, &mut stopping).await,
+            _ = sigterm.recv() => return shutdown(&client, cfg, &agent, &mut current, &mut stopping).await,
+            _ = sigint.recv() => return shutdown(&client, cfg, &agent, &mut current, &mut stopping).await,
             // Wake as soon as the running (or stopping) turn ends and once a
             // second to enforce the turn timeout and the stop grace period.
             _ = async {
@@ -1109,6 +1109,7 @@ fn spawn_compact(
 /// On SIGTERM/SIGINT: cancel any running turn (bounded), then distill memory.
 async fn shutdown(
     client: &reqwest::Client,
+    cfg: &Config,
     agent: &Arc<Mutex<Agent>>,
     current: &mut Option<Running>,
     stopping: &mut Option<(Running, Instant)>,
@@ -1126,11 +1127,25 @@ async fn shutdown(
     // Best effort: never let shutdown hang on a busy turn or a slow provider.
     let done = tokio::time::timeout(Duration::from_secs(20), async {
         let mut a = agent.lock().await;
-        a.distill_on_shutdown().await;
+        let provider = a.provider_label();
+        let model = a.active_model();
+        let result = a.distill_on_shutdown().await;
+        (provider, model, result)
     })
     .await;
-    if done.is_err() {
-        crate::error!("shutdown: distill skipped (still busy after 20s)");
+    match done {
+        Ok((provider, model, Some(Ok((facts, usage))))) => {
+            let message = format!(
+                "Memory distilling finished: {facts} fact(s) added.\\n{}",
+                memory_footer(&provider, &model, &usage)
+            );
+            if let Some(chat) = cfg.allowed_chat {
+                let _ = send_message_id(client, cfg, chat, &message).await;
+            }
+        }
+        Ok((_, _, Some(Err(e)))) => crate::error!("memory distill on shutdown failed: {e}"),
+        Ok(_) => {}
+        Err(_) => crate::error!("shutdown: distill skipped (still busy after 20s)"),
     }
     // Last act: leave the marker the next start reads as "exited on purpose".
     write_shutdown_marker();
