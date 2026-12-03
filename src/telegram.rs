@@ -30,7 +30,8 @@ use crate::config::Config;
 
 /// Plain-text status footer at the end of a turn: provider, model, context
 /// fill, duration and cost. The cost is the provider's own figure, or a
-/// `THEGAN_PRICE_*` fallback; when neither yields one it shows `$?` rather
+/// `THEGAN_PRICE_*` fallback; when neither yields one it shows `n/a` (nothing
+/// ran) or `unknown` (a real call with no reported price) rather
 /// than dropping the field. No emoji.
 pub(crate) fn status_footer(
     stats: &crate::agent::TurnStats,
@@ -57,7 +58,11 @@ pub(crate) fn status_footer(
         stats.calls,
         if stats.calls == 1 { "" } else { "s" }
     );
-    line.push_str(&cost_field(stats.cost_known.then_some(stats.cost)));
+    line.push_str(&cost_field(
+        stats.cost_known.then_some(stats.cost),
+        stats.prompt_tokens,
+        stats.completion_tokens,
+    ));
     Some(format!("{} {}\n{}", provider, stats.model, line))
 }
 
@@ -70,16 +75,21 @@ fn fmt_tokens(n: u64) -> String {
     }
 }
 
-/// Cost field for a footer line. Never silently dropped: a provider that
-/// reports no cost and has no `THEGAN_PRICE_*` fallback shows `$?`, so an
-/// unpriced model is visible instead of looking free. Amounts from a cent up
-/// get four decimals, sub-cent ones six.
-fn cost_field(cost: Option<f64>) -> String {
+/// Cost field for a footer line. The figure is never guessed and never
+/// silently dropped:
+///
+/// * the provider reported a cost -> `$0.0042` (a reported zero stays `$0.0000`);
+/// * a call that used no tokens at all -> `n/a` (nothing was billable);
+/// * a real call whose cost the provider did not report -> `unknown`.
+///
+/// An unpriced model can therefore never look free.
+fn cost_field(cost: Option<f64>, prompt_tokens: u64, completion_tokens: u64) -> String {
     match cost {
         Some(c) if c >= 0.01 => format!(" | ${c:.4}"),
         Some(c) if c > 0.0 => format!(" | ${c:.6}"),
         Some(_) => " | $0.0000".to_string(),
-        None => " | $?".to_string(),
+        None if prompt_tokens == 0 && completion_tokens == 0 => " | n/a".to_string(),
+        None => " | unknown".to_string(),
     }
 }
 
@@ -1521,7 +1531,11 @@ fn compact_footer(provider: &str, model: &str, usage: &crate::agent::Usage) -> S
         fmt_tokens(usage.prompt_tokens),
         fmt_tokens(usage.completion_tokens)
     );
-    line.push_str(&cost_field(usage.cost));
+    line.push_str(&cost_field(
+        usage.cost,
+        usage.prompt_tokens,
+        usage.completion_tokens,
+    ));
     line
 }
 
@@ -2065,14 +2079,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn free_calls_report_zero_not_unknown() {
+        // Nothing ran: the field does not apply — `n/a`, never `$0`.
+        assert_eq!(cost_field(None, 0, 0), " | n/a");
+        // Tokens ran but no price is known: visibly unknown, never 0.
+        assert_eq!(cost_field(None, 120, 0), " | unknown");
+        assert_eq!(cost_field(None, 0, 8), " | unknown");
+        // A reported cost is shown as-is, including a reported zero.
+        assert_eq!(cost_field(Some(0.0042), 10, 5), " | $0.004200");
+        assert_eq!(cost_field(Some(0.0), 10, 5), " | $0.0000");
+        assert_eq!(cost_field(Some(0.0177), 10, 5), " | $0.0177");
+    }
+
+    #[test]
     fn cost_field_is_never_silently_dropped() {
-        // Unpriced provider: visible as unknown, not omitted.
-        assert_eq!(cost_field(None), " | $?");
+        // Unpriced provider with real usage: visible as unknown, not omitted.
+        assert_eq!(cost_field(None, 100, 20), " | unknown");
+        // No usage at all: not applicable, and never a made-up zero.
+        assert_eq!(cost_field(None, 0, 0), " | n/a");
         // A reported zero stays a number.
-        assert_eq!(cost_field(Some(0.0)), " | $0.0000");
+        assert_eq!(cost_field(Some(0.0), 100, 20), " | $0.0000");
         // Sub-cent gets six decimals, a cent or more four.
-        assert_eq!(cost_field(Some(0.0042)), " | $0.004200");
-        assert_eq!(cost_field(Some(0.0177)), " | $0.0177");
+        assert_eq!(cost_field(Some(0.0042), 100, 20), " | $0.004200");
+        assert_eq!(cost_field(Some(0.0177), 100, 20), " | $0.0177");
     }
 
     #[test]
@@ -2082,16 +2111,23 @@ mod tests {
             model: "m".into(),
             calls: 1,
             cost_known: false,
+            prompt_tokens: 150,
             ..Default::default()
         };
         let f = status_footer(&stats, "google", &cfg).unwrap();
-        assert!(f.contains(" | $?"), "{f}");
+        assert!(f.contains(" | unknown"), "{f}");
+        assert!(!f.contains("$?"), "{f}");
         // A known cost replaces the marker.
         stats.cost = 0.0123;
         stats.cost_known = true;
         let f = status_footer(&stats, "openrouter", &cfg).unwrap();
         assert!(f.contains(" | $0.0123"), "{f}");
-        assert!(!f.contains("$?"), "{f}");
+        // A turn that ran no tokens at all is `n/a`, never a made-up zero.
+        stats.cost_known = false;
+        stats.prompt_tokens = 0;
+        let f = status_footer(&stats, "openrouter", &cfg).unwrap();
+        assert!(f.contains(" | n/a"), "{f}");
+        assert!(!f.contains("$0.0000"), "{f}");
     }
 
     #[test]
@@ -2355,7 +2391,7 @@ mod notice_tests {
 
     #[test]
     fn notices_use_real_newlines() {
-        let footer = "openrouter openai/gpt-5.6-luna t580 | 0 in / 0 out | $?";
+        let footer = "openrouter openai/gpt-5.6-luna t580 | 0 in / 0 out | n/a";
         let d = distill_notice(0, footer);
         assert!(!d.contains('\\'), "literal backslash in notice: {d}");
         assert_eq!(d.lines().count(), 2);

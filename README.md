@@ -121,7 +121,10 @@ helper.
   bar (`[####------]`), used/budget tokens, duration, model calls and the
   turn's cost in USD — from the provider's usage report (OpenRouter returns a
   cost directly; the others need `THEGAN_PRICE_IN`/`THEGAN_PRICE_OUT`), not
-  guessed. The cost field is never dropped: an unpriced provider shows `$?`. A
+  guessed. The cost field is never dropped and never faked: a call that used
+  no tokens shows `n/a`, a call whose cost the provider did not report shows
+  `unknown`, and a reported figure is shown as-is (a reported zero as
+  `$0.0000`). A
   turn's figure folds in its utility-model (status-line) calls; a distillation
   triggered by automatic compaction is billed once, in its own
   "Memory distilling finished" notice. Disable the whole block with
