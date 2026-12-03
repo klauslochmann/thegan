@@ -323,7 +323,7 @@ THEGAN_MODEL=claude-sonnet-4-6</pre>
 <p>The public search engines now sit behind JavaScript/bot walls, so Tavily or a self-hosted SearxNG is the reliable path; the two keyless backends are the fallback. <code>web_fetch</code> output is trimmed to <code>THEGAN_WEB_MAX_CHARS</code>.</p>
 <h2 id="costs">Cost transparency</h2>
 <p>Thegan reports every LLM call in your Telegram chat — no hidden spend. Each reply ends with a status footer: provider, model, host, context fill, elapsed time, call count and the turn's real cost, including the cheap utility-model calls that write the live status lines. A turn that hits the timeout still gets its footer.</p>
-<ul><li><b>Background jobs</b> — <code>thegan --once</code> replies carry the same status footer.</li><li><b>Memory distillation</b> — after automatic compaction, <code>/new</code> and shutdown, a “Memory distilling finished” notice posts its own one-line accounting: provider, model, tokens in/out and cost. Each dollar is reported exactly once.</li><li><b>Curation</b> — the hourly <code>thegan --curate</code> reports “Memory curation finished” with the same accounting line.</li><li><b>Compaction</b> — <code>/compact</code> shows the tokens and cost of the summarizing call.</li></ul>
+<ul><li><b>Background jobs</b> — <code>thegan --once</code> replies carry the same status footer.</li><li><b>Memory distillation</b> — after automatic compaction, <code>/new</code> and shutdown, a “Memory distilling finished” notice posts its own one-line accounting: provider, model, tokens in/out and cost. Each dollar is reported exactly once.</li><li><b>Curation</b> — the service’s daily curation (and a manual <code>thegan --curate</code>) reports “Memory curation finished” with the same accounting line.</li><li><b>Compaction</b> — <code>/compact</code> shows the tokens and cost of the summarizing call.</li></ul>
 <p>Costs are exact for OpenRouter, which reports them per request. For OpenAI, Anthropic and Google, set <code>THEGAN_PRICE_IN</code>/<code>THEGAN_PRICE_OUT</code> to derive the figure from token counts; without prices the footer shows <code>$?</code>, so an unpriced model is visible instead of looking free. <code>THEGAN_STATUS=off</code> hides the turn footer.</p>
 <h2 id="raspberry-pi">Raspberry Pi</h2>
 <p>Thegan is designed for small ARM boards. The installer picks the matching prebuilt binary: <code>armv7</code> for 32-bit Raspberry Pi OS, <code>aarch64</code> for 64-bit. Supported: Pi 2, 3, 4, 5, Zero 2 W and 400.</p>
@@ -333,7 +333,7 @@ loginctl enable-linger $USER      # start at boot without a login
 systemctl --user enable --now thegan</pre>
 <p>No inbound port or public IP is needed: Thegan polls Telegram outbound. Measured on a Raspberry Pi 3 Model B (Debian 13): ~2 MB resident memory, 1.9 MB binary.</p>
 <h2 id="windows">Windows</h2>
-<p>Thegan also ships a prebuilt <code>x86_64-pc-windows-msvc</code> binary. There is no systemd on Windows, so background work — memory curation and scheduled jobs — runs through Task Scheduler calling <code>thegan --curate</code> or <code>thegan --once</code> instead of a timer.</p>
+<p>Thegan also ships a prebuilt <code>x86_64-pc-windows-msvc</code> binary. There is no systemd on Windows, so scheduled jobs run through Task Scheduler calling <code>thegan --once</code> instead of a timer; memory curation is built into the service (<code>thegan --curate</code> stays available for a manual run).</p>
 <pre># PowerShell
 irm https://thegan.klauslochmann.com/install.ps1 | iex
 
@@ -349,7 +349,7 @@ thegan --serve</pre>
 EnvironmentFile=%h/.config/thegan/env
 ExecStart=%h/.local/bin/thegan --serve
 Restart=always</pre>
-<p>Scheduled jobs are plain systemd timers calling <code>thegan --once</code>. An hourly <code>thegan --curate</code> timer keeps the memory profile tidy; it exits before any model call unless something has been staged.</p>
+<p>Scheduled jobs are plain systemd timers calling <code>thegan --once</code>. Memory curation needs no timer: the running service folds the profile itself every 24 h — and only when something has been staged, so it exits before any model call while there is nothing to fold.</p>
 <h2 id="security">Security model</h2>
 <p>There is no tool permission layer: every tool is always enabled. Safety comes from the single allowed chat, dropping stale messages, capped tool output, and a system prompt that requires confirmation before state changes. Run Thegan on a machine you trust and do not expose it.</p>
 <p><a href="/memory.html">Read how memory works →</a></p>
@@ -373,7 +373,7 @@ def memory():
 <p>The conversation lives in RAM and dies with the process, so there are exactly three moments where it can still be mined:</p>
 <ul><li><b>Compaction</b> — when the token threshold is crossed, the replaced span is distilled.</li><li><b><code>/new</code></b> — the dropped history is distilled in the background, so the reply is instant. <code>/new forget</code> leaves no trace.</li><li><b>Shutdown</b> — on SIGTERM or SIGINT the current history is distilled before exit.</li></ul>
 <h2 id="curation">Curation keeps the core small</h2>
-<p>The core is never rewritten inline. Distillation and <code>/promote</code> stage suggestions in <code>core.proposed.md</code>; an hourly systemd timer runs <code>thegan --curate</code>, which makes one model call to produce a fresh, deduplicated profile under the byte budget and writes it atomically. When nothing is staged it exits before any model call, so it costs nothing.</p>
+<p>The core is never rewritten inline. Distillation and <code>/promote</code> stage suggestions in <code>core.proposed.md</code>; the running service folds them back — once every 24 h, and only when something has been staged — making one model call to produce a fresh, deduplicated profile under the byte budget and writing it atomically. When nothing is staged it exits before any model call, so it costs nothing. <code>thegan --curate</code> runs the same fold on demand.</p>
 <h2 id="safety">Bounds and failure modes</h2>
 <ul><li>Oversized profiles are truncated with a visible marker; a turn never fails because of it.</li><li>The log rotates into <code>log.1.jsonl</code>; pinned entries are kept.</li><li>Missing or corrupt files are treated as empty or skipped.</li><li>All read-modify-write access runs under an exclusive file lock with atomic replace.</li><li>Model-written memory is fenced as <em>data, not instructions</em>. Set <code>THEGAN_CURATE_AUTO=0</code> to add an <code>/approve</code> checkpoint.</li></ul>
 <h2 id="why">Why not embeddings?</h2>
@@ -437,8 +437,8 @@ start_service() {{
 }}</pre>
 <p>Then <code>/etc/init.d/thegan enable</code> starts it at boot and <code>respawn</code> restarts it on failure — the same behaviour as the systemd unit.</p>
 <h2 id="cron">4 · Scheduling with cron</h2>
-<p>Background work, which on systemd was a timer, is a plain crontab line here: an hourly memory curation that does nothing — and costs nothing — when there is nothing to fold.</p>
-<pre>7 * * * * set -a; . /etc/thegan/env; export HOME=/root; \
+<p>Memory curation is built into the service, so it needs no cron job — the running process folds the profile itself every 24 h, and only when something has been staged. For any other recurring job a plain crontab line is enough; the example below runs the same fold on demand.</p>
+<pre>7 4 * * * set -a; . /etc/thegan/env; export HOME=/root; \
     /usr/sbin/thegan --curate &gt;/dev/null 2&gt;&amp;1</pre>
 <h2 id="result">The result</h2>
 <div class="tblwrap"><table><thead><tr><th>Metric</th><th>On the router</th></tr></thead><tbody>

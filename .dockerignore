@@ -1,0 +1,8 @@
+# Keep the Docker build context tiny: the image only needs the manifest and
+# src/. Excluding target/ alone drops ~2.9 GB (and .git/, site/, docs/ etc.).
+# Everything is ignored, then the three inputs the Dockerfile COPYs are
+# re-included.
+*
+!Cargo.toml
+!Cargo.lock
+!src

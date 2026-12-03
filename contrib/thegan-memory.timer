@@ -2,9 +2,13 @@
 Description=Curate Thegan's memory profile on a schedule
 
 [Timer]
-# Hourly, but the job exits before any model call unless something has been
-# staged in core.proposed.md — so this is near-free until there are candidates.
-OnCalendar=hourly
+# Optional. The running service (`thegan --serve`) already curates the profile
+# itself once every 24 h — and only when something has been staged in
+# core.proposed.md, so it spends no model call while there is nothing to fold.
+# Install this timer only on a host that does not keep the service running; it
+# does the same via `thegan --curate` (contrib/thegan-memory.service). Do not
+# run it alongside a running service, or curation happens twice.
+OnCalendar=*-*-* 04:00:00
 Persistent=true
 RandomizedDelaySec=10min
 

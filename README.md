@@ -96,8 +96,10 @@ helper.
   log (`log.jsonl`) on compaction, `/new` and shutdown. Plain files, no
   database. See [docs/memory-design.md](docs/memory-design.md).
 - **No sub-agents.**
-- **Background work via systemd.** There is no built-in scheduler. Timers call
-  the binary in one-shot mode (`thegan --once "<prompt>"`, `thegan --curate`).
+- **Background work via systemd.** There is no built-in scheduler for arbitrary
+  jobs; timers call the binary in one-shot mode (`thegan --once "<prompt>"`).
+  The one exception is memory curation, which the running service performs
+  itself (see [Memory](#memory)).
 - **Replies stream.** The model's text is edited into the Telegram message as
   it arrives, throttled to about one edit per second; the final answer is
   written in one last edit, converted from Markdown to Telegram HTML (bold, italic, code, links, lists, quotes; tables become monospace blocks; plain text if Telegram rejects it). A "typing…" indicator is refreshed for as long as
@@ -169,7 +171,7 @@ same for all four. Endpoints can be pointed at a proxy or a mock with
 | `THEGAN_CHAT` | yes (unless `THEGAN_ALLOW_ANY=1`) | — (a malformed value is a startup error) |
 | `THEGAN_ALLOW_ANY` | no | `0` (`1` lets any chat use the bot — dangerous) |
 | `THEGAN_MAX_AGE` | no | `600` (seconds; older Telegram messages are dropped) |
-| `THEGAN_CURATE_AUTO` | no | `1` (`--curate` updates `core.md` fully automatically; `0` stages `core.candidate.md` for `/approve`) |
+| `THEGAN_CURATE_AUTO` | no | `1` (curation updates `core.md` fully automatically; `0` stages `core.candidate.md` for `/approve`) |
 | `THEGAN_PROMPT` | no | built-in |
 | `THEGAN_MAX_TURNS` | no | `50` |
 | `THEGAN_COMPACT_AT` | no | `100000` |
@@ -224,8 +226,9 @@ thegan --once "summarize the last backup log"
 # send a message into the history of the running --serve agent
 thegan --send "continue with the previous task"
 
-# fold the log + staged proposals into a fresh core profile (systemd timer);
-# exits without a model call when nothing is staged, unless --force is given
+# fold the log + staged proposals into a fresh core profile; the running
+# service already does this, so this is for a manual run or a host without
+# --serve. Exits without a model call when nothing is staged, unless --force.
 thegan --curate
 
 # show the command line help
@@ -248,15 +251,17 @@ Two files under `$THEGAN_MEMORY_DIR` (default `~/.local/share/thegan/`):
   `pinned`), searchable on demand.
 The agent reaches the log through the `memory` tool (`search`, `add`, `list`,
 `pin`, `forget`, `promote`; `forget` takes an exact id). Distillation and `/new`
-stage suggestions into `core.proposed.md`; `thegan --curate` (hourly systemd
-timer) folds them, plus pinned and recent log entries, into a fresh `core.md`.
+stage suggestions into `core.proposed.md`. The running service folds them,
+plus pinned and recent log entries, into a fresh `core.md` — **once every
+24 h**, and only when something has been staged, so it spends no model call
+while there is nothing to fold. `thegan --curate [--force]` runs the same fold
+on demand.
 **This is fully automatic** — no approval step. Set `THEGAN_CURATE_AUTO=0` if
-you prefer review: `--curate` then writes `core.candidate.md` and `/approve`
-(or `/reject`) decides. `--curate` exits before any model call when nothing has
-been staged, so the timer costs almost nothing; pass `--force` to run
-regardless. All read-modify-write access to the memory files is serialised with
-a file lock, and proposals are taken atomically, so the service, the curate job
-and background distillation cannot lose each other's writes. When the log
+you prefer review: curation then writes `core.candidate.md` and `/approve`
+(or `/reject`) decides. All read-modify-write access to the memory files is
+serialised with a file lock, and proposals are taken atomically, so the service,
+the curate job and background distillation cannot lose each other's writes. When
+the log
 exceeds `THEGAN_LOG_MAX` lines, the oldest non-pinned entries are rotated into
 `log.1.jsonl`.
 
@@ -338,9 +343,10 @@ automatically without the images. Attachments larger than `THEGAN_MAX_UPLOAD_MB`
 
 ## systemd
 
-See `contrib/thegan.service` for a user unit, `contrib/thegan-memory.timer`
-for the scheduled `--curate` job, and `contrib/thegan-backup.timer` for an
-example one-shot job.
+See `contrib/thegan.service` for a user unit and `contrib/thegan-backup.timer`
+for an example one-shot job. Memory curation is built in — the service folds the
+profile itself — so `contrib/thegan-memory.timer` is only needed on a host that
+does not keep `--serve` running.
 
 ## License
 

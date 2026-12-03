@@ -24,7 +24,8 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, watch, Mutex};
 use tokio::task::JoinHandle;
 
-use crate::agent::{Agent, Message, Part};
+use crate::agent::{Agent, Message, Part, Provider};
+use crate::memory::Memory;
 use crate::config::Config;
 
 /// Plain-text status footer at the end of a turn: provider, model, context
@@ -717,6 +718,30 @@ pub async fn serve(cfg: &Config, agent: Agent) -> Result<(), String> {
     }
 
     let agent = Arc::new(Mutex::new(agent));
+    if cfg.memory.curate_auto {
+        let curate_cfg = cfg.clone();
+        tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(24 * 60 * 60));
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                let mem = Memory::new(curate_cfg.memory.clone());
+                if !mem.needs_curation() {
+                    crate::info!("memory: no staged proposals; skipping daily curation");
+                    continue;
+                }
+                let provider = Provider::new(curate_cfg.api, &curate_cfg.api_key, &curate_cfg.model);
+                match mem.curate(&provider).await {
+                    Ok((report, usage)) => {
+                        crate::info!("memory: daily curation: {report}");
+                        let footer = memory_footer(provider.label(), &curate_cfg.model, &usage);
+                        let _ = send_message(&curate_cfg, &format!("Memory curation finished: {report}\\n{footer}")).await;
+                    }
+                    Err(e) => crate::error!("memory: daily curation failed: {e}"),
+                }
+            }
+        });
+    }
     let (send_tx, mut send_rx) = mpsc::channel::<String>(MAX_QUEUE);
     let _socket_task = tokio::spawn(socket_listener(send_tx));
     let mut current: Option<Running> = None;
