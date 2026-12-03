@@ -285,7 +285,10 @@ impl Memory {
     /// replaces `core.md` after `/approve` — unless `THEGAN_CURATE_AUTO` is
     /// set. The proposals are taken atomically up front, so nothing appended
     /// during the model call is lost, and they are restored if curation fails.
-    pub async fn curate(&self, provider: &Provider) -> Result<String, String> {
+    pub async fn curate(
+        &self,
+        provider: &Provider,
+    ) -> Result<(String, crate::agent::Usage), String> {
         if !self.cfg.enabled {
             return Err("memory is disabled".into());
         }
@@ -293,12 +296,12 @@ impl Memory {
         let proposals = store::take_proposed(dir)?;
         let entries = store::read_log(dir);
         if entries.is_empty() && proposals.trim().is_empty() {
-            return Ok("nothing to curate".into());
+            return Ok(("nothing to curate".into(), crate::agent::Usage::default()));
         }
         match self.curate_inner(provider, &entries, &proposals).await {
-            Ok(report) => {
+            Ok((report, usage)) => {
                 store::finish_taken(dir);
-                Ok(report)
+                Ok((report, usage))
             }
             Err(e) => {
                 if let Err(r) = store::restore_taken(dir) {
@@ -314,7 +317,7 @@ impl Memory {
         provider: &Provider,
         entries: &[Entry],
         proposals: &str,
-    ) -> Result<String, String> {
+    ) -> Result<(String, crate::agent::Usage), String> {
         let dir = &self.cfg.dir;
         // Build on a still-pending candidate so a second run does not discard it.
         let base = store::read_candidate(dir).unwrap_or_else(|| store::read_core(dir));
@@ -346,7 +349,7 @@ impl Memory {
             Message::system("You curate a long-term memory profile."),
             Message::user(&prompt),
         ];
-        let (msg, _) = provider.complete(&request, &[]).await?;
+        let (msg, usage) = provider.complete(&request, &[]).await?;
         let raw = msg.text_content();
         let mut new_core = strip_fences(&raw);
         if new_core.is_empty() {
@@ -361,17 +364,17 @@ impl Memory {
         if self.cfg.curate_auto {
             store::with_lock(dir, || store::write_core(dir, &new_core))?;
             let _ = store::reject_candidate(dir);
-            Ok(format!(
+            Ok((format!(
                 "core.md rewritten ({} B) from {n_log} log entries + {n_props} proposals",
                 new_core.len()
-            ))
+            ), usage))
         } else {
             store::with_lock(dir, || store::write_candidate(dir, &new_core))?;
-            Ok(format!(
+            Ok((format!(
                 "candidate profile written ({} B) from {n_log} log entries + {n_props} proposals; \
                  review core.candidate.md and /approve it",
                 new_core.len()
-            ))
+            ), usage))
         }
     }
 

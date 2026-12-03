@@ -113,8 +113,11 @@ async fn run() -> Result<(), String> {
                 return Ok(());
             }
             let provider = agent::Provider::new(cfg.api, &cfg.api_key, &cfg.model);
-            let report = mem.curate(&provider).await?;
+            let (report, usage) = mem.curate(&provider).await?;
             crate::info!("memory: {report}");
+            let footer = telegram::memory_footer(&provider.label(), &cfg.model, &usage);
+            let message = format!("Memory curation finished: {report}\\n{footer}");
+            telegram::send_message(&cfg, &message).await?;
         }
         // The service is the default; `--serve` and a bare invocation run it.
         // Help and unknown arguments were handled above, before any config.

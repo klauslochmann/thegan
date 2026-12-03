@@ -1210,12 +1210,14 @@ async fn run_turn(
     let use_summary = !cfg.utility_model.is_empty();
     let pending: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
     let notify = Arc::new(tokio::sync::Notify::new());
+    let utility_cost = Arc::new(std::sync::Mutex::new(0.0));
     let _summarizer = AbortOnDrop(tokio::spawn(summary_loop(
         cfg.clone(),
         request,
         pending.clone(),
         notify.clone(),
         draft.clone(),
+        utility_cost.clone(),
         tx.clone(),
         use_summary,
     )));
@@ -1263,10 +1265,17 @@ async fn run_turn(
         ) => Some(r),
         _ = stop.changed() => None,
     };
-    let stats = a.last_stats().cloned();
+    let mut stats = a.last_stats().cloned();
+    if let Some(ref mut stats) = stats {
+        if let Ok(cost) = utility_cost.lock() {
+            stats.cost += *cost;
+        }
+    }
+    let distillations = a.take_completed_distillations();
     // The live provider label, not the startup config: `/model` may have moved
     // this session to another backend mid-conversation.
     let provider = a.provider_label();
+    let model = a.active_model();
     drop(a);
     // Close the update channel *before* waiting for the editor: it exits only
     // once every sender is gone. Dropping them at the end of the function (as
@@ -1313,6 +1322,13 @@ async fn run_turn(
     if let Err(e) = finalize(&client, &cfg, chat_id, msg_id, &reply).await {
         crate::error!("could not finalize reply: {e}");
     }
+    for (facts, usage) in distillations {
+        let message = format!(
+            "Memory distilling finished: {facts} fact(s) added.\\n{}",
+            memory_footer(&provider, &model, &usage)
+        );
+        let _ = send_message_id(&client, &cfg, chat_id, &message).await;
+    }
 }
 
 /// `/compact` in the background (it makes a model call), cancellable via `stop`.
@@ -1355,7 +1371,7 @@ async fn run_compact(
 }
 
 /// One-line accounting for a memory distillation call.
-fn memory_footer(provider: &str, model: &str, usage: &crate::agent::Usage) -> String {
+pub(crate) fn memory_footer(provider: &str, model: &str, usage: &crate::agent::Usage) -> String {
     compact_footer(provider, model, usage)
 }
 
@@ -1627,6 +1643,7 @@ async fn summary_loop(
     pending: Arc<std::sync::Mutex<Vec<String>>>,
     notify: Arc<tokio::sync::Notify>,
     draft: Arc<std::sync::Mutex<Draft>>,
+    utility_cost: Arc<std::sync::Mutex<f64>>,
     tx: mpsc::Sender<String>,
     enabled: bool,
 ) {
@@ -1691,7 +1708,12 @@ Beispiel: 'Ich lese die Konfiguration und starte den Dienst neu.'",
         )
         .await
         {
-            Ok(Ok((m, _))) => m.text_content().trim().replace('\n', " "),
+            Ok(Ok((m, usage))) => {
+                if let Ok(mut cost) = utility_cost.lock() {
+                    *cost += usage.cost;
+                }
+                m.text_content().trim().replace('\n', " ")
+            }
             _ => String::new(),
         };
         let line = if line.is_empty() {

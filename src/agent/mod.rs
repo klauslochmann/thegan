@@ -42,6 +42,8 @@ pub struct Agent {
     memory_index: Option<usize>,
     /// Stats of the most recent turn, for the status footer.
     last: Option<TurnStats>,
+    /// Distillations completed during the current turn, for Telegram notices.
+    completed_distillations: Vec<(usize, provider::Usage)>,
     /// Provider the process started with. A `THEGAN_MODELS` entry without a
     /// `provider:` prefix means this one, and a `/model` switch must not
     /// change what the other entries point at.
@@ -83,6 +85,7 @@ impl Agent {
             history,
             memory_index,
             last: None,
+            completed_distillations: Vec::new(),
             base_api,
         }
     }
@@ -90,6 +93,11 @@ impl Agent {
     /// Stats of the last completed turn (None before the first one).
     pub fn last_stats(&self) -> Option<&TurnStats> {
         self.last.as_ref()
+    }
+
+    /// Distillations completed by automatic compaction during the last turn.
+    pub fn take_completed_distillations(&mut self) -> Vec<(usize, provider::Usage)> {
+        std::mem::take(&mut self.completed_distillations)
     }
 
     /// Number of leading messages that are never compacted away (system prompt
@@ -220,6 +228,7 @@ impl Agent {
     ) -> Result<String, String> {
         self.refresh_memory();
         self.last = None;
+        self.completed_distillations.clear();
         self.history.push(user);
         let specs = self.specs();
         let started = Instant::now();
@@ -370,9 +379,10 @@ impl Agent {
         // The dropped span is the last chance to salvage durable facts.
         if !dropped.is_empty() {
             match self.memory.distill(&self.provider, &dropped).await {
-                Ok((_, usage)) => {
-                    self.log_usage(0, usage);
-                    Self::add_usage(stats, usage);
+                Ok((facts, usage)) => {
+                    self.log_usage(0, usage.clone());
+                    Self::add_usage(stats, usage.clone());
+                    self.completed_distillations.push((facts, usage));
                 }
                 Err(e) => crate::error!("memory distill after compaction failed: {e}"),
             }
