@@ -5,7 +5,10 @@ from PIL import Image, ImageDraw, ImageFont
 
 BASE = "https://thegan.klauslochmann.com"
 REPO = "https://github.com/klauslochmann/thegan"
-VERSION = "0.5.3"
+# Single source of truth: the package version in Cargo.toml.
+import re
+_cargo = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "Cargo.toml"), encoding="utf-8").read()
+VERSION = re.search(r'^version\s*=\s*"([^"]+)"', _cargo, re.M).group(1)
 TODAY = datetime.date.today().isoformat()
 # sitemap/JSON-LD dates must reflect real content changes, not the build day.
 try:
@@ -182,20 +185,7 @@ def home():
 <div><h2 id="demo">Chat in. Work done.</h2>
 <p class="sub" style="margin-bottom:0">Message your own server like a colleague. Thegan streams its answer into the Telegram message as it is written, shows a live plain-language status while tools run, and ends every turn with the exact cost.</p>
 <ul class="chk"><li><b>Streaming replies</b> edited into one message, Markdown converted to Telegram HTML.</li><li><b>Live status</b> from a cheap utility model while tools are running.</li><li><b>Never blocked</b> — <code>/stop</code> works even mid-turn; extra messages are queued.</li><li><b>Full cost transparency</b> — background model calls (status summaries, memory distillation, one-shot jobs) are reported in the chat too.</li></ul></div>
-<div class="term" role="img" aria-label="Example Telegram conversation with Thegan"><div class="bar"><i></i><i></i><i></i></div><pre><span class="b">you ›</span> why is the backup job red?
-
-<span class="w">⚙ Checking the backup log …</span>
-
-<span class="g">thegan ›</span> The nightly job failed at 03:12: the
-target disk is 98% full. I can prune
-snapshots older than 30 days — shall I?
-
-<span class="b">you ›</span> yes
-
-<span class="g">thegan ›</span> Done. 14 GB freed, rerun succeeded.
-
-<span class="c">anthropic/… · t580 · [#-------] 5.1k/100k
- 11 s · 3 calls · $0.0042</span></pre></div></div></section>
+<figure style="margin:0"><img src="/assets/demo.gif" width="960" height="540" alt="Thegan answering a Telegram request on an OpenWrt router, with a shell tool call and its cost" style="display:block;width:100%;height:auto;border:1px solid var(--line);border-radius:16px;background:#05070d"><figcaption style="margin-top:10px;color:var(--mut);font-size:14px">Reconstructed from a real OpenWrt run: one shell call, 1.8 s, $0.002646. The terminal presentation is rendered, not a phone recording.</figcaption></figure></div></section>
 
 <section id="raspberry-pi" aria-labelledby="pi"><div class="wrap two">
 <div><h2 id="pi">Made for the Pi in your drawer</h2>
@@ -538,23 +528,29 @@ icon(180,"apple-touch-icon.png"); icon(32,"favicon-32.png"); icon(512,"icon-512.
 
 w("favicon.svg",'''<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#7c9cff"/><stop offset="1" stop-color="#4ee0c0"/></linearGradient></defs><g id="i"><rect width="64" height="64" rx="15" fill="#0d1220"/><rect x="1.5" y="1.5" width="61" height="61" rx="13.5" fill="none" stroke="url(#g)" stroke-width="3"/><path d="M18 20h28M32 20v26" stroke="url(#g)" stroke-width="7" stroke-linecap="round" fill="none"/></g></svg>''')
 
-# og.png
+# og.png — deliberately large type: this is also GitHub's small social card.
 W,H=1200,630
 im=Image.new("RGB",(W,H),(7,9,15)); d=ImageDraw.Draw(im)
 for y in range(H):
-    for x in range(0,W,4):
-        pass
-glow=Image.new("RGB",(W,H),(7,9,15)); g=ImageDraw.Draw(glow)
-g.ellipse((-200,-250,650,350),fill=(40,56,120)); g.ellipse((600,-200,1350,300),fill=(20,95,90))
-from PIL import ImageFilter
-im=Image.blend(im,glow.filter(ImageFilter.GaussianBlur(140)),0.9); d=ImageDraw.Draw(im)
+    t=y/(H-1)
+    d.line((0,y,W,y), fill=(int(10+8*t),int(14+10*t),int(26+18*t)))
+d.rounded_rectangle((64,56,1136,574),36,outline=(45,62,105),width=2)
 F="/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"; FR="/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"; FM="/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf"
-d.rounded_rectangle((80,80,170,170),22,fill=(13,18,32),outline=(124,156,255),width=4)
-d.line((103,108,147,108),fill=(124,156,255),width=11); d.line((125,108,125,148),fill=(78,224,192),width=11)
-d.text((190,100),"thegan",font=ImageFont.truetype(F,64),fill=(231,236,248))
-d.text((80,250),"A tiny agent.",font=ImageFont.truetype(F,96),fill=(231,236,248))
-d.text((80,365),"Loyal. Fast. Yours.",font=ImageFont.truetype(F,96),fill=(124,156,255))
-d.text((84,500),"Built for Raspberry Pi · Rust · 1.9 MB binary · ~2 MB RAM",font=ImageFont.truetype(FR,32),fill=(147,160,192))
-d.text((84,552),"thegan.klauslochmann.com",font=ImageFont.truetype(FM,28),fill=(78,224,192))
+d.rounded_rectangle((84,84,172,172),22,fill=(13,18,32),outline=(124,156,255),width=4)
+d.line((106,111,150,111),fill=(124,156,255),width=11); d.line((128,111,128,151),fill=(78,224,192),width=11)
+d.text((196,92),"thegan",font=ImageFont.truetype(F,58),fill=(231,236,248))
+d.text((84,222),"A 2 MB AI agent",font=ImageFont.truetype(F,82),fill=(231,236,248))
+d.text((84,320),"in your Telegram.",font=ImageFont.truetype(F,82),fill=(124,156,255))
+d.text((88,442),"Raspberry Pi · Rust · No Docker · No inbound ports",font=ImageFont.truetype(FR,31),fill=(196,208,232))
+d.rounded_rectangle((84,502,690,552),14,fill=(16,30,46))
+d.text((106,514),"Ask from your phone. Work happens on your Pi.",font=ImageFont.truetype(FM,23),fill=(78,224,192))
+d.text((84,566),"thegan.klauslochmann.com",font=ImageFont.truetype(FM,21),fill=(147,160,192))
 im.save(os.path.join(OUT,"og.png"),optimize=True)
+
+# Demo asset used by the README (raw GitHub URL); keep the generated copy in
+# sync with the site build.
+_assets=os.path.join(os.path.dirname(os.path.abspath(__file__)),"assets")
+if os.path.isdir(_assets):
+    import shutil
+    shutil.copytree(_assets, os.path.join(OUT,"assets"), dirs_exist_ok=True)
 print("built",os.listdir(OUT))

@@ -29,10 +29,14 @@ try {
     try { $sumText = (Invoke-WebRequest -UseBasicParsing "$base/$name.tar.gz.sha256").Content } catch { }
     if ($sumText) {
         $want = ($sumText -split "\s+")[0].ToLower()
+        if ($want -notmatch '^[0-9a-f]{64}$') { throw "thegan: malformed checksum file" }
         $got = (Get-FileHash $tgz -Algorithm SHA256).Hash.ToLower()
         if ($want -ne $got) { throw "thegan: checksum mismatch" }
+        Write-Host "thegan: checksum verified"
+    } elseif ($env:THEGAN_ALLOW_UNVERIFIED -eq "1") {
+        Write-Host "thegan: WARNING: checksum unavailable, installing unverified (THEGAN_ALLOW_UNVERIFIED=1)"
     } else {
-        Write-Host "thegan: checksum file unavailable, skipping verification"
+        throw "thegan: checksum file unavailable, refusing to install (set THEGAN_ALLOW_UNVERIFIED=1 to override)"
     }
 
     tar xzf $tgz -C $tmp

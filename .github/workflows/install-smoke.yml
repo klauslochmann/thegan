@@ -1,0 +1,53 @@
+name: install-smoke
+on:
+  push:
+    branches: [main]
+    paths:
+      - install.sh
+      - install.ps1
+      - .github/workflows/install-smoke.yml
+  pull_request:
+    paths:
+      - install.sh
+      - install.ps1
+      - .github/workflows/install-smoke.yml
+  workflow_dispatch:
+  schedule:
+    - cron: "17 5 * * 1"
+permissions:
+  contents: read
+jobs:
+  shell-installer:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: POSIX shell syntax
+        run: sh -n install.sh
+      - name: Fresh install from latest release
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/thegan smoke"
+          mkdir -p "$root/home"
+          HOME="$root/home" THEGAN_INSTALL_DIR="$root/bin with spaces" \
+            sh ./install.sh > "$root/install.log" 2>&1
+          cat "$root/install.log"
+          "$root/bin with spaces/thegan" --version
+          grep -q 'checksum verified' "$root/install.log"
+          if grep -q 'not found' "$root/install.log"; then
+            echo 'installer emitted a command-not-found error' >&2
+            exit 1
+          fi
+      - name: Generated unit points at the install directory
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/thegan smoke"
+          unit="$root/home/.config/systemd/user/thegan.service"
+          grep -F "ExecStart=\"$root/bin with spaces/thegan\" --serve" "$unit"
+          ! grep -F '@INSTALL_DIR@' "$unit"

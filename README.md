@@ -2,6 +2,12 @@
 
 Your own AI agent on a Raspberry Pi, controlled through Telegram.
 
+![Thegan running on an OpenWrt router: a Telegram request, one shell tool call and a cost footer](https://raw.githubusercontent.com/klauslochmann/thegan/main/site/assets/demo.gif)
+
+*Reconstructed from a real end-to-end run on an OpenWrt router (aarch64,
+2.2 MB static binary, 1.8 s, $0.002646); the terminal presentation is
+rendered, not a phone recording.*
+
 Thegan is a self-hosted agent for people who want an assistant that can
 inspect files, logs and services on their own machine — without Docker, a web
 dashboard or a large runtime. It is a single static Rust binary that runs

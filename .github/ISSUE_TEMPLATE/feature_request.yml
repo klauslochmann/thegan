@@ -1,0 +1,39 @@
+name: Feature request
+description: Suggest a focused improvement
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thegan intentionally stays small. A concrete use case is more useful
+        than a broad feature list; please describe the problem before the
+        proposed implementation.
+  - type: textarea
+    id: problem
+    attributes:
+      label: What problem are you trying to solve?
+      description: What are you doing today, and where does it fall short?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What would you like to happen?
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered
+      description: Existing commands, environment settings or external tools.
+  - type: dropdown
+    id: scope
+    attributes:
+      label: Does this fit the project's scope?
+      options:
+        - Yes — it preserves the single-binary, Telegram-only design
+        - I am not sure
+        - No — it needs a broader platform, but I want to discuss it
+    validations:
+      required: true

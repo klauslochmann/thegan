@@ -1,0 +1,84 @@
+name: Bug report
+description: Something is broken or behaves unexpectedly
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug. Please remove tokens, API keys, chat ids
+        and personal data from configuration and logs before submitting.
+  - type: input
+    id: version
+    attributes:
+      label: Thegan version
+      description: Output of `thegan --version`
+      placeholder: thegan 0.5.4
+    validations:
+      required: true
+  - type: dropdown
+    id: install
+    attributes:
+      label: Installation method
+      options:
+        - install.sh (Linux/macOS)
+        - install.ps1 (Windows)
+        - cargo install --git
+        - Built from source
+        - Other
+    validations:
+      required: true
+  - type: input
+    id: platform
+    attributes:
+      label: OS and hardware
+      description: Include architecture and, for a Pi, the model and 32/64-bit OS.
+      placeholder: Raspberry Pi 3, Raspberry Pi OS 32-bit (armv7l)
+    validations:
+      required: true
+  - type: input
+    id: provider
+    attributes:
+      label: Provider and model
+      placeholder: openrouter / deepseek/deepseek-v4.1-flash
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: actual
+    attributes:
+      label: What happened instead?
+    validations:
+      required: true
+  - type: textarea
+    id: reproduce
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Install ...
+        2. Configure ...
+        3. Send ...
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant logs or output
+      description: >-
+        For a service, use `journalctl --user -u thegan -n 100 --no-pager`.
+        Remove all secrets and personal data.
+      render: shell
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before submitting
+      options:
+        - label: I reproduced this with the latest release.
+          required: true
+        - label: I searched existing issues and removed secrets from this report.
+          required: true
