@@ -25,7 +25,7 @@ os.makedirs(OUT, exist_ok=True)
 CSS = """
 :root{--bg:#07090f;--bg2:#0d1220;--card:#10172a;--line:#1f2a47;--fg:#e7ecf8;--mut:#93a0c0;--acc:#7c9cff;--acc2:#4ee0c0;--warm:#ffb86b}
 *{box-sizing:border-box}html{scroll-behavior:smooth}
-body{margin:0;background:var(--bg);color:var(--fg);font:17px/1.65 -apple-system,BlinkMacSystemFont,"Segoe UI",Inter,Roboto,Helvetica,Arial,sans-serif;-webkit-font-smoothing:antialiased}
+html,body{margin:0;max-width:100%;overflow-x:hidden;background:var(--bg);color:var(--fg);font:17px/1.65 -apple-system,BlinkMacSystemFont,"Segoe UI",Inter,Roboto,Helvetica,Arial,sans-serif;-webkit-font-smoothing:antialiased}
 a{color:var(--acc);text-decoration:none}a:hover{text-decoration:underline}
 code,pre,kbd{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,"DejaVu Sans Mono",monospace}
 .wrap{max-width:1080px;margin:0 auto;padding:0 24px}
@@ -71,7 +71,7 @@ table{width:100%;border-collapse:collapse;font-size:15px;background:var(--card);
 th,td{text-align:left;padding:12px 16px;border-bottom:1px solid var(--line);vertical-align:top}
 th{background:#0b1020;color:var(--mut);font-weight:600;font-size:13px;text-transform:uppercase;letter-spacing:.6px}
 tr:last-child td{border-bottom:0}td code,p code,li code{background:#0b1020;border:1px solid var(--line);padding:1px 6px;border-radius:6px;font-size:.88em;color:#cfe0ff}
-.tblwrap{overflow-x:auto}
+.tblwrap{display:block;width:100%;max-width:100%;min-width:0;overflow-x:auto;-webkit-overflow-scrolling:touch}.wrap,.two,.grid,.card,.term,.cpw,.steps{min-width:0;max-width:100%}.two>*,.grid>*,.steps>*{min-width:0;max-width:100%}
 table.cfg{table-layout:fixed}table.cfg th:nth-child(1){width:29%}table.cfg th:nth-child(2){width:8%}table.cfg th:nth-child(3){width:27%}table.cfg th:nth-child(4){width:36%}table.cfg code{white-space:normal;overflow-wrap:anywhere}
 details{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:18px 22px;margin:12px 0}
 summary{cursor:pointer;font-weight:600;font-size:18px}details p{color:var(--mut);margin:12px 0 0}
@@ -85,8 +85,8 @@ article pre{background:#05070d;border:1px solid var(--line);border-radius:12px;p
 .cpw{position:relative}.cpw>pre{padding-right:96px!important}
 .cpb{position:absolute;top:10px;right:10px;background:#1a2342;color:var(--fg);border:1px solid var(--line);border-radius:8px;padding:6px 12px;font:600 13px/1 -apple-system,"Segoe UI",sans-serif;cursor:pointer}
 .cpb:hover{background:#243059}.cpb.ok{color:var(--acc2);border-color:var(--acc2)}
-@media(max-width:860px){.grid{grid-template-columns:1fr}.two{grid-template-columns:1fr}.stats{grid-template-columns:repeat(2,1fr)}nav a:not(.gh):not(.keep){display:none}.hero{padding:64px 0 48px}.cpw{padding-top:36px}.cpw .cpb{top:6px;right:6px;padding:5px 10px;font-size:12px}.cpw>pre{padding:12px 14px!important;white-space:pre-wrap;overflow-wrap:break-word;word-break:normal}}
-@media(max-width:520px){.hero .cpw>pre{font-size:13px}.wrap{padding:0 16px}.cpw{padding-top:34px}}
+@media(max-width:860px){.grid{grid-template-columns:1fr}.two{grid-template-columns:1fr}.stats{grid-template-columns:repeat(2,1fr)}nav a:not(.gh):not(.keep){display:none}.hero{padding:64px 0 48px}.cpw{padding-top:36px}.cpw .cpb{top:6px;right:6px;padding:5px 10px;font-size:12px}.cpw>pre{padding:12px 14px!important;white-space:pre-wrap;overflow-wrap:anywhere;word-break:normal}.term pre{white-space:pre-wrap;overflow-wrap:anywhere;overflow-x:hidden}.steps .card{padding-left:68px}.steps .card:before{left:20px}}
+@media(max-width:520px){.hero .cpw>pre{font-size:13px}.wrap{padding:0 16px}.cpw{padding-top:34px}.card{padding:22px 18px}.steps .card{padding:20px 18px 20px 64px}.steps .card:before{left:16px;top:20px;width:30px;height:30px}h2{font-size:28px}article{padding:40px 18px 32px}article h2{font-size:26px}.toc{padding:12px 14px;font-size:13px}.term pre{font-size:13px;line-height:1.6}}
 @media(max-width:400px){.hero .cpw>pre{font-size:12px}}
 .toc{display:flex;flex-wrap:wrap;gap:8px 16px;background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px 18px;margin:18px 0;font-size:14px}.toc a{color:var(--mut)}.toc a:hover{color:var(--fg)}
 @media(prefers-reduced-motion:no-preference){.btn{transition:transform .15s}}
