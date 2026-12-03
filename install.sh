@@ -32,10 +32,55 @@ if curl -fsSL "$base/$name.tar.gz.sha256" -o "$tmp/sum" 2>/dev/null; then
   if command -v sha256sum >/dev/null 2>&1; then got=$(sha256sum "$tmp/$name.tar.gz" | cut -d' ' -f1)
   else got=$(shasum -a 256 "$tmp/$name.tar.gz" | cut -d' ' -f1); fi
   [ "$want" = "$got" ] || { echo "thegan: checksum mismatch" >&2; exit 1; }
+else
+  echo "thegan: checksum file unavailable, skipping verification" >&2
 fi
 tar xzf "$tmp/$name.tar.gz" -C "$tmp"
 mkdir -p "$dir"
 install -m 755 "$tmp/$name/thegan" "$dir/thegan"
 echo "thegan: installed to $dir/thegan"
+# On systemd hosts place the user unit and an env template so the documented
+# quickstart works end to end. Existing units and env files are never touched.
+if [ "$os" = Linux ] && command -v systemctl >/dev/null 2>&1; then
+  unitdir="$HOME/.config/systemd/user"
+  if [ ! -e "$unitdir/thegan.service" ]; then
+    mkdir -p "$unitdir"
+    cat > "$unitdir/thegan.service" <<EOF
+[Unit]
+Description=Thegan — minimal Telegram agent
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+EnvironmentFile=%h/.config/thegan/env
+WorkingDirectory=%h
+ExecStart=$dir/thegan --serve
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=default.target
+EOF
+    echo "thegan: systemd user unit installed ($unitdir/thegan.service)"
+    echo "thegan: enable it with: systemctl --user daemon-reload && loginctl enable-linger \$USER && systemctl --user enable --now thegan"
+  fi
+  cfgdir="$HOME/.config/thegan"
+  if [ ! -e "$cfgdir/env" ] && [ ! -e "$cfgdir/env.example" ]; then
+    mkdir -p "$cfgdir"
+    cat > "$cfgdir/env.example" <<'EOF'
+# Thegan configuration — copy to env in this directory, fill in, chmod 600.
+# Full reference: https://thegan.klauslochmann.com/docs.html
+TELEGRAM_TOKEN=
+OPENROUTER_API_KEY=
+# Your own Telegram chat id: message @userinfobot in Telegram; it replies with your id.
+THEGAN_CHAT=
+EOF
+    chmod 600 "$cfgdir/env.example"
+    echo "thegan: env template written to $cfgdir/env.example"
+  fi
+  if systemctl --user is-active --quiet thegan 2>/dev/null; then
+    echo "thegan: a service is running with the old binary — apply the update with: systemctl --user restart thegan"
+  fi
+fi
 case ":$PATH:" in *":$dir:"*) ;; *) echo "thegan: add $dir to your PATH" ;; esac
-echo "thegan: next — create ~/.config/thegan/env (see https://thegan.klauslochmann.com/docs.html) and run: thegan --serve"
+echo "thegan: next — fill ~/.config/thegan/env (template: env.example, see https://thegan.klauslochmann.com/docs.html) and run: thegan --serve"

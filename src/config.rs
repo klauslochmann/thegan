@@ -132,10 +132,24 @@ pub struct MemoryConfig {
 
 impl Config {
     pub fn from_env() -> Result<Self, String> {
-        let telegram_token =
-            env::var("TELEGRAM_TOKEN").map_err(|_| "TELEGRAM_TOKEN is not set".to_string())?;
+        // Collect every missing required setting into one error, so a fresh
+        // install learns about all of them at once instead of one per start.
+        let mut problems: Vec<String> = Vec::new();
+        let telegram_token = match env::var("TELEGRAM_TOKEN") {
+            Ok(v) if !v.trim().is_empty() => v,
+            _ => {
+                problems.push("TELEGRAM_TOKEN is not set".to_string());
+                String::new()
+            }
+        };
         let env_api = crate::agent::Api::from_env()?;
-        let env_key = env_api.api_key()?;
+        let env_key = match env_api.api_key() {
+            Ok(k) => k,
+            Err(e) => {
+                problems.push(e);
+                String::new()
+            }
+        };
         let env_model = env::var("THEGAN_MODEL").unwrap_or_else(|_| DEFAULT_MODEL.to_string());
         // A `/model` choice persists across restarts; the environment is the
         // fallback. A stale entry (unknown provider, missing key) is logged and
@@ -183,13 +197,29 @@ impl Config {
             models.push(format!("{}:{model}", api.label()));
         }
 
+        let allowed_chat = match allowed_chat() {
+            Ok(c) => c,
+            Err(e) => {
+                problems.push(e);
+                None
+            }
+        };
+        if !problems.is_empty() {
+            return Err(format!(
+                "incomplete configuration:\n  - {}\n\
+                 Copy contrib/env.example to ~/.config/thegan/env (chmod 600) and fill it in; \
+                 reference: https://thegan.klauslochmann.com/docs.html",
+                problems.join("\n  - ")
+            ));
+        }
+
         Ok(Self {
             telegram_token,
             api,
             api_key,
             model,
             models,
-            allowed_chat: allowed_chat()?,
+            allowed_chat,
             system_prompt: env::var("THEGAN_PROMPT")
                 .unwrap_or_else(|_| DEFAULT_SYSTEM_PROMPT.to_string()),
             max_turns: (env_usize("THEGAN_MAX_TURNS", 50) as u32).max(1),
@@ -197,7 +227,7 @@ impl Config {
             utility_model: env::var("THEGAN_UTILITY_MODEL")
                 .unwrap_or_else(|_| "google/gemma-4-26b-a4b-it".to_string()),
             summary_interval: env_usize("THEGAN_SUMMARY_INTERVAL", 15).max(5) as u64,
-            summary_first: env_usize("THEGAN_SUMMARY_FIRST", 5).max(3) as u64,
+            summary_first: env_usize("THEGAN_SUMMARY_FIRST", 10).max(3) as u64,
             upload_dir: env::var("THEGAN_UPLOAD_DIR")
                 .map(PathBuf::from)
                 .unwrap_or_else(|_| data_dir().join("thegan").join("uploads")),

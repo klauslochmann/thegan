@@ -28,8 +28,18 @@ irm https://thegan.klauslochmann.com/install.ps1 | iex
 ```
 
 Then create a Telegram bot with [@BotFather](https://t.me/BotFather), configure
-your bot token, model-provider key and chat ID, and run `thegan --serve`. The
-complete setup is documented in the [installation guide](https://thegan.klauslochmann.com/docs.html).
+your bot token, model-provider key and chat ID, and run `thegan --serve`. Your
+chat ID: message [@userinfobot](https://t.me/userinfobot) in Telegram — it
+replies with your numeric id. On Linux the installer also places the systemd
+user unit and an `env.example` template (never overwriting existing files):
+
+```sh
+systemctl --user daemon-reload
+loginctl enable-linger $USER
+systemctl --user enable --now thegan
+```
+
+The complete setup is documented in the [installation guide](https://thegan.klauslochmann.com/docs.html).
 
 ## What can it do?
 
@@ -233,9 +243,16 @@ thegan --curate
 
 # show the command line help
 thegan --help
+
+# validate the configuration without any network call
+thegan --check
+
+# print the version
+thegan --version
 ```
 
-Unrecognised arguments are rejected with the usage text. A stray flag never
+Every argument is validated: unknown or surplus flags are rejected with the
+usage text. A stray flag never
 starts a second listener — running two `--serve` processes against one bot
 token makes Telegram answer `409 Conflict` and both instances starve for
 updates.
@@ -347,6 +364,19 @@ See `contrib/thegan.service` for a user unit and `contrib/thegan-backup.timer`
 for an example one-shot job. Memory curation is built in — the service folds the
 profile itself — so `contrib/thegan-memory.timer` is only needed on a host that
 does not keep `--serve` running.
+
+## Upgrade and uninstall
+
+Re-run the installer to upgrade; it replaces the binary and leaves the unit,
+env and state untouched. A running service keeps the old binary in memory
+until restarted: `systemctl --user restart thegan`.
+
+Uninstall: `systemctl --user disable --now thegan`, remove
+`~/.config/systemd/user/thegan.service` and `~/.local/bin/thegan`, then
+`systemctl --user daemon-reload`. Config and durable state
+(`~/.config/thegan`, `~/.local/share/thegan`) are optional to remove. On
+Windows delete `%LOCALAPPDATA%\Programs\thegan` and the user environment
+variables.
 
 ## License
 

@@ -1,12 +1,21 @@
 #!/usr/bin/env python3
 """Static site generator for thegan.klauslochmann.com -> ./dist"""
-import os, html, datetime
+import os, html, datetime, subprocess
 from PIL import Image, ImageDraw, ImageFont
 
 BASE = "https://thegan.klauslochmann.com"
 REPO = "https://github.com/klauslochmann/thegan"
-VERSION = "0.4.5"
+VERSION = "0.5.0"
 TODAY = datetime.date.today().isoformat()
+# sitemap/JSON-LD dates must reflect real content changes, not the build day.
+try:
+    LASTMOD = subprocess.check_output(
+        ["git", "log", "-1", "--format=%cs", "--", "site/build.py"],
+        cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+        text=True,
+    ).strip() or TODAY
+except Exception:
+    LASTMOD = TODAY
 OUT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "dist")
 os.makedirs(OUT, exist_ok=True)
 
@@ -60,6 +69,7 @@ th,td{text-align:left;padding:12px 16px;border-bottom:1px solid var(--line);vert
 th{background:#0b1020;color:var(--mut);font-weight:600;font-size:13px;text-transform:uppercase;letter-spacing:.6px}
 tr:last-child td{border-bottom:0}td code,p code,li code{background:#0b1020;border:1px solid var(--line);padding:1px 6px;border-radius:6px;font-size:.88em;color:#cfe0ff}
 .tblwrap{overflow-x:auto}
+table.cfg{table-layout:fixed}table.cfg th:nth-child(1){width:29%}table.cfg th:nth-child(2){width:8%}table.cfg th:nth-child(3){width:27%}table.cfg th:nth-child(4){width:36%}table.cfg code{white-space:normal;overflow-wrap:anywhere}
 details{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:18px 22px;margin:12px 0}
 summary{cursor:pointer;font-weight:600;font-size:18px}details p{color:var(--mut);margin:12px 0 0}
 .steps{counter-reset:s;display:grid;gap:18px}.steps .card{position:relative;padding-left:76px}
@@ -72,12 +82,13 @@ article pre{background:#05070d;border:1px solid var(--line);border-radius:12px;p
 .cpw{position:relative}.cpw>pre{padding-right:96px!important}
 .cpb{position:absolute;top:10px;right:10px;background:#1a2342;color:var(--fg);border:1px solid var(--line);border-radius:8px;padding:6px 12px;font:600 13px/1 -apple-system,"Segoe UI",sans-serif;cursor:pointer}
 .cpb:hover{background:#243059}.cpb.ok{color:var(--acc2);border-color:var(--acc2)}
-@media(max-width:860px){.grid{grid-template-columns:1fr}.two{grid-template-columns:1fr}.stats{grid-template-columns:repeat(2,1fr)}nav a:not(.gh){display:none}.hero{padding:64px 0 48px}}
+@media(max-width:860px){.grid{grid-template-columns:1fr}.two{grid-template-columns:1fr}.stats{grid-template-columns:repeat(2,1fr)}nav a:not(.gh):not(.keep){display:none}.hero{padding:64px 0 48px}.cpw{padding-top:42px}.cpw .cpb{top:8px;right:8px}.cpw>pre{padding-right:22px!important;white-space:pre-wrap;overflow-wrap:anywhere}}
+.toc{display:flex;flex-wrap:wrap;gap:8px 16px;background:var(--card);border:1px solid var(--line);border-radius:12px;padding:14px 18px;margin:18px 0;font-size:14px}.toc a{color:var(--mut)}.toc a:hover{color:var(--fg)}
 @media(prefers-reduced-motion:no-preference){.btn{transition:transform .15s}}
 """
 
 NAV = f"""<header class="nav"><div class="wrap"><a class="brand" href="/" aria-label="Thegan home"><svg width="30" height="30" viewBox="0 0 64 64" aria-hidden="true"><defs><linearGradient id="bmg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#7c9cff"/><stop offset="1" stop-color="#4ee0c0"/></linearGradient></defs><rect width="64" height="64" rx="15" fill="#0d1220"/><rect x="1.5" y="1.5" width="61" height="61" rx="13.5" fill="none" stroke="url(#bmg)" stroke-width="3"/><path d="M18 20h28M32 20v26" stroke="url(#bmg)" stroke-width="7" stroke-linecap="round" fill="none"/></svg>thegan</a>
-<nav aria-label="Main"><a href="/#features">Features</a><a href="/#providers">Providers</a><a href="/#install">Install</a><a href="/docs.html">Docs</a><a href="/memory.html">Memory</a><a href="/case.html">Case</a><a class="gh" href="{REPO}" rel="noopener">GitHub ↗</a></nav></div></header>"""
+<nav aria-label="Main"><a href="/#features">Features</a><a href="/#providers">Providers</a><a class="keep" href="/#install">Install</a><a class="keep" href="/docs.html">Docs</a><a href="/memory.html">Memory</a><a href="/case.html">Case</a><a class="gh" href="{REPO}" rel="noopener">GitHub ↗</a></nav></div></header>"""
 
 FOOT = f"""<footer><div class="wrap"><div><b style="color:var(--fg)">thegan</b> — a minimal, Telegram-only AI agent in Rust.<br>Dual-licensed MIT OR Apache-2.0 · © Klaus Lochmann</div>
 <div><a href="/">Home</a><a href="/docs.html">Docs</a><a href="/memory.html">Memory design</a><a href="/case.html">Router case</a><a href="{REPO}" rel="noopener">Source</a><a href="{REPO}/issues" rel="noopener">Issues</a></div></div></footer>"""
@@ -123,6 +134,7 @@ FAQ = [
  ("How does Thegan remember things?","Memory is two plain files: a small curated profile (core.md) that is injected into every turn, and an append-only searchable log (log.jsonl). Facts are distilled on compaction, on /new and on shutdown. There is no database and no vector store."),
  ("Does Thegan have a scheduler or sub-agents?","No. Background work is delegated to systemd: timers call the binary in one-shot mode with thegan --once \"<prompt>\". There are no sub-agents by design."),
  ("What does it cost to run?","The binary itself is free and open source. You pay only for the model usage of the provider you pick — and Thegan gives full cost transparency: every LLM call is reported in your Telegram chat. Each reply ends with a status footer showing the turn's cost (including the live status summaries), and background work — one-shot jobs, memory distillation and curation — posts its own usage line with tokens and cost. Exact for OpenRouter, which reports it, and derived from your configured prices for the others; an unpriced model shows $? rather than looking free."),
+ ("How do I find my Telegram chat id?","Message @userinfobot in Telegram — it replies with your numeric user id, which is what THEGAN_CHAT expects for a private chat. Put it in ~/.config/thegan/env next to the bot token and the provider key. The installer writes an env template with this hint included."),
  ("What license is Thegan under?","Thegan is dual-licensed under MIT or Apache-2.0, at your option."),
 ]
 
@@ -190,7 +202,10 @@ snapshots older than 30 days — shall I?
 <div class="term" role="img" aria-label="Installing Thegan on a Raspberry Pi"><div class="bar"><i></i><i></i><i></i></div><pre><span class="c">pi@raspberrypi:~$</span> curl -fsSL https://thegan.klauslochmann.com/install.sh | sh
 thegan: downloading thegan-armv7-unknown-linux-musleabihf ...
 thegan: installed to ~/.local/bin/thegan
+thegan: systemd user unit installed (~/.config/systemd/user/thegan.service)
+thegan: env template written to ~/.config/thegan/env.example
 
+<span class="c">pi@raspberrypi:~$</span> systemctl --user daemon-reload
 <span class="c">pi@raspberrypi:~$</span> systemctl --user enable --now thegan
 <span class="c">pi@raspberrypi:~$</span> ps -o rss,cmd -C thegan
 <span class="g">  RSS CMD</span>
@@ -224,14 +239,16 @@ thegan: installed to ~/.local/bin/thegan
 <p class="sub">On a Raspberry Pi or any Linux box. You need a Telegram bot token and a model API key — OpenAI, Anthropic, Google or OpenRouter. No Rust toolchain required.</p>
 <div class="steps">
 <div class="card"><h3>Install</h3><p>One line, prebuilt static binary for Linux, macOS and Windows (checksum-verified):</p><div class="term" style="margin-top:14px"><pre class="cp">curl -fsSL https://thegan.klauslochmann.com/install.sh | sh</pre></div><p style="margin-top:10px;color:var(--mut)">Windows (PowerShell):</p><div class="term"><pre class="cp">irm https://thegan.klauslochmann.com/install.ps1 | iex</pre></div><p style="margin-top:14px">Prefer to build it yourself? <code>cargo install --git {REPO}</code> works too. Binaries are also on the <a href="{REPO}/releases/latest" rel="noopener">releases page</a>.</p></div>
-<div class="card"><h3>Configure</h3><p>Create a bot with <a href="https://t.me/BotFather" rel="noopener nofollow">@BotFather</a>, then put the two secrets and your chat ID into <code>~/.config/thegan/env</code>.</p><div class="term" style="margin-top:14px"><pre class="cp">TELEGRAM_TOKEN=123456:ABC…
+<div class="card"><h3>Configure</h3><p>Create a bot with <a href="https://t.me/BotFather" rel="noopener nofollow">@BotFather</a>, then put the two secrets and your chat ID into <code>~/.config/thegan/env</code> (the installer leaves a template at <code>env.example</code>).</p><p style="margin-top:10px;color:var(--mut)">Your chat ID: message <a href="https://t.me/userinfobot" rel="noopener nofollow">@userinfobot</a> in Telegram — it replies with your numeric id.</p><div class="term" style="margin-top:14px"><pre class="cp">TELEGRAM_TOKEN=123456:ABC…
 OPENROUTER_API_KEY=sk-or-…   # or OPENAI_API_KEY / ANTHROPIC_API_KEY / GOOGLE_API_KEY
 THEGAN_CHAT=&lt;your chat id&gt;</pre></div></div>
-<div class="card"><h3>Run</h3><p>Start the listener — or install the provided systemd user unit to keep it running.</p><div class="term" style="margin-top:14px"><pre class="cp">thegan --serve
+<div class="card"><h3>Run</h3><p>Start the listener — or let the systemd user unit keep it running across reboots. On Linux, <code>install.sh</code> already placed the unit and an env template.</p><div class="term" style="margin-top:14px"><pre class="cp">thegan --serve
 <span class="c"># background job, result pushed to your chat</span>
 thegan --once "summarize the last backup log"
 <span class="c"># message into the running agent</span>
-thegan --send "continue with the previous task"</pre></div></div>
+thegan --send "continue with the previous task"</pre></div><p style="margin-top:14px;color:var(--mut)">Keep it running:</p><div class="term"><pre class="cp">systemctl --user daemon-reload
+loginctl enable-linger $USER
+systemctl --user enable --now thegan</pre></div></div>
 </div><p style="margin-top:26px;color:var(--mut)">All settings are listed in the <a href="/docs.html">documentation</a>.</p></div></section>
 
 <section aria-labelledby="w"><div class="wrap"><h2 id="w">How it compares</h2>
@@ -261,6 +278,9 @@ ENV = [
 ("THEGAN_CHAT","yes*","—","The one chat allowed to use the bot (*unless THEGAN_ALLOW_ANY=1)."),
 ("THEGAN_ALLOW_ANY","no","0","1 lets any chat use the bot — dangerous; skips the THEGAN_CHAT check."),
 ("THEGAN_MODEL","no","deepseek/deepseek-v4.1-flash","Main model for the agent loop."),
+("THEGAN_MODELS","no","—","Comma-separated [provider:]model entries offered by /model; unset means just THEGAN_MODEL."),
+("THEGAN_SUMMARY_FIRST","no","10","Seconds before the first live status summary of a turn."),
+("THEGAN_SUMMARY_INTERVAL","no","15","Seconds between further live status summaries."),
 ("THEGAN_MAX_TOKENS","no","4096","Token cap; Anthropic requires it, Gemini uses it when set."),
 ("THEGAN_UTILITY_MODEL","no","google/gemma-4-26b-a4b-it","Cheap model for live status summaries; empty disables them."),
 ("THEGAN_MAX_TURNS","no","50","Hard cap on tool-call turns per message."),
@@ -284,7 +304,7 @@ ENV = [
 ("THEGAN_MEMORY_DIR","no","$XDG_DATA_HOME/thegan","Where core.md and log.jsonl live."),
 ("THEGAN_CURATE_AUTO","no","1","0 stages core.candidate.md for /approve."),
 ]
-CMDS = [("/stop","Cancel the running turn immediately, even mid-turn."),("/new","Start a fresh session; durable facts are distilled in the background first. /new forget skips that."),("/compact","Compress the history into a summary now."),("/memory","Show the curated profile and log statistics."),("/remember &lt;text&gt;","Append a durable fact to the log."),("/forget &lt;id|text&gt;","Remove matching log entries."),("/promote &lt;id&gt;","Stage a log entry for the curated profile."),("/approve · /reject","Apply or discard the candidate profile (only with THEGAN_CURATE_AUTO=0).")]
+CMDS = [("/stop","Cancel the running turn immediately, even mid-turn."),("/new","Start a fresh session; durable facts are distilled in the background first. /new forget skips that."),("/compact","Compress the history into a summary now."),("/model","List the models in THEGAN_MODELS and switch (/model 2 or /model provider:model); the choice persists across restarts."),("/memory","Show the curated profile and log statistics."),("/remember &lt;text&gt;","Append a durable fact to the log."),("/forget &lt;id|text&gt;","Remove matching log entries."),("/promote &lt;id&gt;","Stage a log entry for the curated profile."),("/approve · /reject","Apply or discard the candidate profile (only with THEGAN_CURATE_AUTO=0).")]
 
 def docs():
     rows = "".join(f"<tr><td><code>{a}</code></td><td>{b}</td><td><code>{html.escape(c)}</code></td><td>{html.escape(d)}</td></tr>" for a,b,c,d in ENV)
@@ -292,16 +312,20 @@ def docs():
     bc = {"@context":"https://schema.org","@type":"BreadcrumbList","itemListElement":[
       {"@type":"ListItem","position":1,"name":"Thegan","item":BASE+"/"},
       {"@type":"ListItem","position":2,"name":"Documentation","item":BASE+"/docs.html"}]}
-    art = {"@context":"https://schema.org","@type":"TechArticle","headline":"Thegan documentation","url":BASE+"/docs.html","inLanguage":"en","dateModified":TODAY,"author":{"@type":"Person","name":"Klaus Lochmann"}}
+    art = {"@context":"https://schema.org","@type":"TechArticle","headline":"Thegan documentation","url":BASE+"/docs.html","inLanguage":"en","dateModified":LASTMOD,"author":{"@type":"Person","name":"Klaus Lochmann"}}
+    toc = """<nav class="toc" aria-label="Sections"><a href="#usage">Usage</a><a href="#providers">Providers</a><a href="#config">Configuration</a><a href="#commands">Chat commands</a><a href="#tools">Tools</a><a href="#attachments">Attachments</a><a href="#web">Web search</a><a href="#costs">Costs</a><a href="#raspberry-pi">Raspberry Pi</a><a href="#windows">Windows</a><a href="#systemd">systemd</a><a href="#upgrade">Upgrade &amp; uninstall</a><a href="#security">Security</a></nav>"""
     return head("Thegan documentation — configuration, commands and systemd","Install, configure and operate Thegan: environment variables, Telegram chat commands, one-shot mode and systemd units.","/docs.html",ld(bc)+ld(art),"article")+f"""
 <main id="main"><article><div class="crumbs"><a href="/">Thegan</a> › Documentation</div>
 <h1>Documentation</h1>
+{toc}
 <p>Thegan is a single binary with four modes. Everything is configured through environment variables; the full reference lives in the <a href="{REPO}#readme" rel="noopener">README</a>.</p>
 <h2 id="usage">Usage</h2>
 <pre>thegan --serve                       # long-running Telegram listener
 thegan --once "summarize the log"   # one turn, result pushed to THEGAN_CHAT
 thegan --send "continue the task"   # message into the running agent
-thegan --curate                      # fold staged memory into core.md</pre>
+thegan --curate                      # fold staged memory into core.md
+thegan --check                       # validate config, print summary, no network
+thegan --version                     # print the version</pre>
 <h2 id="providers">Model providers</h2>
 <p>Thegan talks to four vendors through one internal message format. Choose with <code>THEGAN_PROVIDER</code> (<code>openrouter</code> — the default — <code>openai</code>, <code>anthropic</code> or <code>google</code>) and set that vendor's API key. Tool calling, streaming replies and the status footer work identically for all four; the agent loop never has to know which vendor it is talking to.</p>
 <pre>THEGAN_PROVIDER=anthropic
@@ -309,7 +333,7 @@ ANTHROPIC_API_KEY=sk-ant-…
 THEGAN_MODEL=claude-sonnet-4-6</pre>
 <p>Use the vendor's own model id in <code>THEGAN_MODEL</code>. Anthropic requires a token cap — <code>THEGAN_MAX_TOKENS</code>, default 4096. Only OpenRouter reports a per-request cost; for the others, set <code>THEGAN_PRICE_IN</code>/<code>THEGAN_PRICE_OUT</code> if you want the footer's cost figure.</p>
 <h2 id="config">Configuration</h2>
-<div class="tblwrap"><table><thead><tr><th>Variable</th><th>Req.</th><th>Default</th><th>Meaning</th></tr></thead><tbody>{rows}</tbody></table></div>
+<div class="tblwrap"><table class="cfg"><thead><tr><th>Variable</th><th>Req.</th><th>Default</th><th>Meaning</th></tr></thead><tbody>{rows}</tbody></table></div>
 <p>More options (timeouts, retries, memory limits, price fallbacks) are documented in <code>contrib/env.example</code>.</p>
 <h2 id="commands">Chat commands</h2>
 <div class="tblwrap"><table><thead><tr><th>Command</th><th>What it does</th></tr></thead><tbody>{cm}</tbody></table></div>
@@ -331,18 +355,22 @@ THEGAN_MODEL=claude-sonnet-4-6</pre>
 <pre>curl -fsSL https://thegan.klauslochmann.com/install.sh | sh
 mkdir -p ~/.config/thegan &amp;&amp; $EDITOR ~/.config/thegan/env
 loginctl enable-linger $USER      # start at boot without a login
+systemctl --user daemon-reload
 systemctl --user enable --now thegan</pre>
+<p>The installer places the systemd user unit and an <code>env.example</code> template automatically on Linux when they are absent; it never overwrites an existing unit or env file. Your chat ID for <code>THEGAN_CHAT</code>: message <a href="https://t.me/userinfobot" rel="noopener nofollow">@userinfobot</a> in Telegram.</p>
 <p>No inbound port or public IP is needed: Thegan polls Telegram outbound. Measured on a Raspberry Pi 3 Model B (Debian 13): ~2 MB resident memory, 1.9 MB binary.</p>
 <h2 id="windows">Windows</h2>
 <p>Thegan also ships a prebuilt <code>x86_64-pc-windows-msvc</code> binary. There is no systemd on Windows, so scheduled jobs run through Task Scheduler calling <code>thegan --once</code> instead of a timer; memory curation is built into the service (<code>thegan --curate</code> stays available for a manual run).</p>
 <pre># PowerShell
 irm https://thegan.klauslochmann.com/install.ps1 | iex
 
-# set the environment variables, then run
-$env:TELEGRAM_TOKEN = "123456:ABC…"
-$env:OPENROUTER_API_KEY = "sk-or-…"
-$env:THEGAN_CHAT = "&lt;your chat id&gt;"
+# set the environment variables for your user (survives new shells and
+# Task Scheduler jobs), then open a new PowerShell window and run
+[Environment]::SetEnvironmentVariable("TELEGRAM_TOKEN","123456:ABC…","User")
+[Environment]::SetEnvironmentVariable("OPENROUTER_API_KEY","sk-or-…","User")
+[Environment]::SetEnvironmentVariable("THEGAN_CHAT","&lt;your chat id&gt;","User")
 thegan --serve</pre>
+<p><code>$env:NAME = …</code> only lives for the current PowerShell window — use the user-level calls above for anything permanent. Your chat ID comes from <a href="https://t.me/userinfobot" rel="noopener nofollow">@userinfobot</a>.</p>
 <p>Windows has no Unix signals or Unix-domain sockets: the service stops on Ctrl-C, and <code>thegan --send</code> reaches the running process over a loopback TCP port published in <code>%TEMP%\thegan.sock</code>. The <code>bash</code> tool runs commands through <code>cmd /C</code> and kills the process tree with <code>taskkill</code>.</p>
 <h2 id="systemd">systemd</h2>
 <p>Run Thegan as a user service with the unit in <code>contrib/thegan.service</code>:</p>
@@ -350,7 +378,24 @@ thegan --serve</pre>
 EnvironmentFile=%h/.config/thegan/env
 ExecStart=%h/.local/bin/thegan --serve
 Restart=always</pre>
+<p><code>install.sh</code> writes this unit to <code>~/.config/systemd/user/thegan.service</code> on Linux when it is absent, with <code>ExecStart</code> pointing at the actual install directory. To install or refresh it by hand:</p>
+<pre>mkdir -p ~/.config/systemd/user
+cp contrib/thegan.service ~/.config/systemd/user/
+systemctl --user daemon-reload
+systemctl --user enable --now thegan</pre>
 <p>Scheduled jobs are plain systemd timers calling <code>thegan --once</code>. Memory curation needs no timer: the running service folds the profile itself every 24 h — and only when something has been staged, so it exits before any model call while there is nothing to fold.</p>
+<h2 id="upgrade">Upgrade and uninstall</h2>
+<p>Re-run the installer to upgrade; it replaces the binary and leaves unit, env and state untouched. A running service keeps the old binary in memory until it is restarted:</p>
+<pre>curl -fsSL https://thegan.klauslochmann.com/install.sh | sh
+systemctl --user restart thegan</pre>
+<p>Uninstall removes the service, the unit and the binary; config and state are optional:</p>
+<pre>systemctl --user disable --now thegan
+rm ~/.config/systemd/user/thegan.service
+rm ~/.local/bin/thegan
+systemctl --user daemon-reload
+# optional: config and durable state
+rm -rf ~/.config/thegan ~/.local/share/thegan</pre>
+<p>On Windows: delete <code>%LOCALAPPDATA%\\Programs\\thegan</code> and the three user environment variables; scheduled tasks are removed in Task Scheduler.</p>
 <h2 id="security">Security model</h2>
 <p>There is no tool permission layer: every tool is always enabled. Safety comes from the single allowed chat, dropping stale messages, capped tool output, and a system prompt that requires confirmation before state changes. Run Thegan on a machine you trust and do not expose it.</p>
 <p><a href="/memory.html">Read how memory works →</a></p>
@@ -360,7 +405,7 @@ def memory():
     bc = {"@context":"https://schema.org","@type":"BreadcrumbList","itemListElement":[
       {"@type":"ListItem","position":1,"name":"Thegan","item":BASE+"/"},
       {"@type":"ListItem","position":2,"name":"Memory design","item":BASE+"/memory.html"}]}
-    art = {"@context":"https://schema.org","@type":"TechArticle","headline":"Thegan memory design: two files, no database","url":BASE+"/memory.html","inLanguage":"en","dateModified":TODAY,"author":{"@type":"Person","name":"Klaus Lochmann"}}
+    art = {"@context":"https://schema.org","@type":"TechArticle","headline":"Thegan memory design: two files, no database","url":BASE+"/memory.html","inLanguage":"en","dateModified":LASTMOD,"author":{"@type":"Person","name":"Klaus Lochmann"}}
     return head("Thegan memory design — two plain files instead of a database","How a minimal AI agent remembers: a curated core profile, an append-only log, three distillation points and automatic curation — no database, no vector store.","/memory.html",ld(bc)+ld(art),"article")+f"""
 <main id="main"><article><div class="crumbs"><a href="/">Thegan</a> › Memory design</div>
 <h1>Memory: two files, no database</h1>
@@ -386,7 +431,7 @@ def case():
     bc = {"@context":"https://schema.org","@type":"BreadcrumbList","itemListElement":[
       {"@type":"ListItem","position":1,"name":"Thegan","item":BASE+"/"},
       {"@type":"ListItem","position":2,"name":"Case: a home router","item":BASE+"/case.html"}]}
-    art = {"@context":"https://schema.org","@type":"TechArticle","headline":"Case: running Thegan on an OpenWrt router","url":BASE+"/case.html","inLanguage":"en","dateModified":TODAY,"author":{"@type":"Person","name":"Klaus Lochmann"}}
+    art = {"@context":"https://schema.org","@type":"TechArticle","headline":"Case: running Thegan on an OpenWrt router","url":BASE+"/case.html","inLanguage":"en","dateModified":LASTMOD,"author":{"@type":"Person","name":"Klaus Lochmann"}}
     return head("Case: Thegan on a home router — OpenWrt, procd, ~2 MB RAM",
       "Moving a 2 MB static Rust agent from a server onto an always-on OpenWrt router: the aarch64-musl build, a procd init script and cron — no systemd, no container, no inbound ports.",
       "/case.html", ld(bc)+ld(art), "article")+f"""
@@ -460,7 +505,7 @@ def w(name, content):
 
 w("index.html", home()); w("docs.html", docs()); w("memory.html", memory()); w("case.html", case())
 pages=[("/","1.0"),("/docs.html","0.8"),("/memory.html","0.7"),("/case.html","0.7")]
-w("sitemap.xml",'<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n'+"".join(f"<url><loc>{BASE}{p}</loc><lastmod>{TODAY}</lastmod><priority>{pr}</priority></url>\n" for p,pr in pages)+"</urlset>\n")
+w("sitemap.xml",'<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n'+"".join(f"<url><loc>{BASE}{p}</loc><lastmod>{LASTMOD}</lastmod><priority>{pr}</priority></url>\n" for p,pr in pages)+"</urlset>\n")
 w("robots.txt",f"User-agent: *\nAllow: /\n\nSitemap: {BASE}/sitemap.xml\n")
 w("llms.txt",f"# Thegan\n\n> A minimal, Telegram-only AI agent in Rust: own agent loop, receives files and images, file-based memory, OpenAI/Anthropic/Google/OpenRouter as providers, systemd for background work, full cost transparency — every LLM call reported in Telegram.\n\n- [Home]({BASE}/)\n- [Documentation]({BASE}/docs.html)\n- [Memory design]({BASE}/memory.html)\n- [Case: a home router]({BASE}/case.html)\n- [Source code]({REPO})\n")
 import shutil; shutil.copy(os.path.join(os.path.dirname(os.path.abspath(__file__)),"..","install.sh"),os.path.join(OUT,"install.sh"))

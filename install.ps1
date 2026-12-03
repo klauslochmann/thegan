@@ -42,7 +42,9 @@ try {
     Write-Host "thegan: installed to $dir\thegan.exe"
     $userPath = [Environment]::GetEnvironmentVariable("Path", "User")
     if ($userPath -notlike "*$dir*") { Write-Host "thegan: add $dir to your PATH" }
-    Write-Host "thegan: next — set TELEGRAM_TOKEN, OPENROUTER_API_KEY and THEGAN_CHAT, then run: thegan --serve"
+    Write-Host "thegan: next — set TELEGRAM_TOKEN, OPENROUTER_API_KEY and THEGAN_CHAT for your user, e.g."
+    Write-Host "  [Environment]::SetEnvironmentVariable('TELEGRAM_TOKEN','123456:ABC…','User')"
+    Write-Host "thegan: your chat id comes from @userinfobot in Telegram; then run: thegan --serve"
 } finally {
     Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue
 }
