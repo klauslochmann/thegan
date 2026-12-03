@@ -489,6 +489,7 @@ pub(crate) trait Backend: Send + Sync {
 pub struct Provider {
     client: reqwest::Client,
     backend: Arc<dyn Backend>,
+    model: String,
 }
 
 impl Provider {
@@ -504,6 +505,7 @@ impl Provider {
         Self {
             client,
             backend: Arc::from(api.backend(api_key, model)),
+            model: model.to_string(),
         }
     }
 
@@ -523,7 +525,10 @@ impl Provider {
         let mut last = String::new();
         for i in 1..=attempts {
             match self.complete_once(messages, tools).await {
-                Ok(v) => return Ok(v),
+                Ok((message, usage)) => {
+                    let usage = self.record_usage(usage);
+                    return Ok((message, usage));
+                }
                 Err(e) => {
                     last = e;
                     if i == attempts || !is_retryable(&last) {
@@ -534,6 +539,30 @@ impl Provider {
             }
         }
         Err(last)
+    }
+
+    fn record_usage(&self, mut usage: Usage) -> Usage {
+        if usage.cost == 0.0 {
+            let price = |key: &str| -> f64 {
+                std::env::var(key)
+                    .ok()
+                    .and_then(|v| v.parse::<f64>().ok())
+                    .unwrap_or(0.0)
+            };
+            usage.cost = (usage.prompt_tokens as f64 * price("THEGAN_PRICE_IN")
+                + usage.completion_tokens as f64 * price("THEGAN_PRICE_OUT"))
+                / 1_000_000.0;
+        }
+        crate::info!(
+            "llm_cost provider={} model={} prompt_tokens={} completion_tokens={} total_tokens={} cost_usd={:.8}",
+            self.label(),
+            self.model,
+            usage.prompt_tokens,
+            usage.completion_tokens,
+            usage.total_tokens,
+            usage.cost
+        );
+        usage
     }
 
     async fn complete_once(
@@ -581,7 +610,10 @@ impl Provider {
                 on_text(s);
             };
             match self.stream_once(messages, tools, &mut sink).await {
-                Ok(v) => return Ok(v),
+                Ok((message, usage)) => {
+                    let usage = self.record_usage(usage);
+                    return Ok((message, usage));
+                }
                 Err(e) => {
                     last = e;
                     if emitted || i == attempts || !is_retryable(&last) {

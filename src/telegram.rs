@@ -865,9 +865,13 @@ pub async fn serve(cfg: &Config, agent: Agent) -> Result<(), String> {
                         .nth(1)
                         .map(|a| a.eq_ignore_ascii_case("forget"))
                         .unwrap_or(false);
+                    let mut distill_done = None;
                     let reply = match agent.try_lock().ok().filter(|_| !is_busy(&current)) {
                         Some(mut a) => {
-                            let dropped = a.reset(!forget);
+                            let (dropped, done) = a.reset(!forget);
+                            distill_done = done.map(|rx| {
+                                (rx, a.provider_label(), a.active_model())
+                            });
                             crate::info!("/new forget={forget}: {dropped} messages dropped");
                             if forget {
                                 format!("New session. History cleared ({dropped} messages dropped, nothing remembered).")
@@ -878,6 +882,22 @@ pub async fn serve(cfg: &Config, agent: Agent) -> Result<(), String> {
                         None => busy().to_string(),
                     };
                     let _ = send_message_id(&client, cfg, chat_id, &reply).await;
+                    if let Some((rx, provider, model)) = distill_done {
+                        let client_bg = client.clone();
+                        let cfg_bg = cfg.clone();
+                        tokio::spawn(async move {
+                            let result = rx.await;
+                            let message = match result {
+                                Ok(Ok((facts, usage))) => format!(
+                                    "Memory distilling finished: {facts} fact(s) added.\n{}",
+                                    memory_footer(&provider, &model, &usage)
+                                ),
+                                Ok(Err(e)) => format!("Memory distilling failed: {e}"),
+                                Err(_) => "Memory distilling was cancelled.".to_string(),
+                            };
+                            let _ = send_message_id(&client_bg, &cfg_bg, chat_id, &message).await;
+                        });
+                    }
                     continue;
                 }
 
@@ -1332,6 +1352,11 @@ async fn run_compact(
     };
     crate::info!("/compact: {reply}");
     let _ = send_message_id(&client, &cfg, chat_id, &reply).await;
+}
+
+/// One-line accounting for a memory distillation call.
+fn memory_footer(provider: &str, model: &str, usage: &crate::agent::Usage) -> String {
+    compact_footer(provider, model, usage)
 }
 
 /// One-line accounting for a compaction call: provider, model, host, tokens

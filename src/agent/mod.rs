@@ -385,28 +385,44 @@ impl Agent {
     /// When `distill` is set, the discarded tail is mined for durable facts in
     /// the background — the same primitive compaction uses. Backs `/new`.
     /// Returns the number of messages dropped.
-    pub fn reset(&mut self, distill: bool) -> usize {
+    pub fn reset(
+        &mut self,
+        distill: bool,
+    ) -> (
+        usize,
+        Option<tokio::sync::oneshot::Receiver<Result<(usize, provider::Usage), String>>>,
+    ) {
         let head = self.head_len();
         let dropped: Vec<Message> = self.history.split_off(head);
         let n = dropped.len();
-        if distill {
-            self.spawn_distill(dropped);
-        }
-        n
+        let completion = if distill {
+            self.spawn_distill(dropped)
+        } else {
+            None
+        };
+        (n, completion)
     }
 
-    /// Fire-and-forget distillation so `/new` stays instant.
-    fn spawn_distill(&self, tail: Vec<Message>) {
+    /// Fire-and-forget distillation so `/new` stays instant. The receiver lets
+    /// Telegram report the result and provider cost when the background call ends.
+    fn spawn_distill(
+        &self,
+        tail: Vec<Message>,
+    ) -> Option<tokio::sync::oneshot::Receiver<Result<(usize, provider::Usage), String>>> {
         if !self.memory.enabled() || !self.cfg.memory.distill_on_new || tail.is_empty() {
-            return;
+            return None;
         }
         let memory = self.memory.clone();
         let provider = self.provider.clone();
+        let (tx, rx) = tokio::sync::oneshot::channel();
         tokio::spawn(async move {
-            if let Err(e) = memory.distill(&provider, &tail).await {
+            let result = memory.distill(&provider, &tail).await;
+            if let Err(e) = &result {
                 crate::error!("memory distill on /new failed: {e}");
             }
+            let _ = tx.send(result);
         });
+        Some(rx)
     }
 
     /// Best-effort distillation before the process exits (SIGTERM/SIGINT).
