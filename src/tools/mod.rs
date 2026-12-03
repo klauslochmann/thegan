@@ -4,7 +4,7 @@ mod bash;
 mod edit;
 mod grep;
 mod read;
-mod spawn;
+pub(crate) mod spawn;
 mod web;
 mod write;
 
@@ -68,7 +68,7 @@ impl ToolRegistry {
                 "type": "function",
                 "function": {
                     "name": "spawn",
-                    "description": "Manage detached background jobs that survive the bash timeout and turn limits. action=start runs 'command' via sh in a new session, logging to <memory dir>/jobs/<name>/log, and returns immediately; the exit code lands in that dir's 'exit' file. action=list shows all jobs with status and log tail. action=stop kills a running job by name. Use this for anything expected to run longer than the bash timeout (builds, benchmarks, downloads); poll with action=list in later turns.",
+                    "description": "Manage detached background jobs that survive the bash timeout and turn limits. action=start runs 'command' via sh in a new session, logging to <memory dir>/jobs/<name>/log, and returns immediately; the exit code lands in that dir's 'exit' file. action=list shows all jobs with status and log tail. action=stop kills a running job by name. Use this for anything expected to run longer than the bash timeout (builds, benchmarks, downloads); poll with action=list in later turns. You do not have to poll for the finish: when a job stops running, the service posts a notice into this chat on its own.",
                     "parameters": {
                         "type": "object",
                         "properties": {

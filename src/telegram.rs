@@ -125,6 +125,9 @@ const EDIT_INTERVAL: Duration = Duration::from_millis(1200);
 const TYPING_INTERVAL: Duration = Duration::from_secs(4);
 /// How often the placeholder's elapsed clock is refreshed during a turn.
 const DRAFT_TICK: Duration = Duration::from_secs(5);
+/// How often the service looks for `spawn` jobs that have reached a terminal
+/// state. Short enough to feel immediate, cheap enough not to matter.
+const JOB_POLL: Duration = Duration::from_secs(10);
 
 /// Where `--send` finds the running service: a Unix socket path on Unix, the
 /// loopback port file on Windows.
@@ -754,6 +757,13 @@ pub async fn serve(cfg: &Config, agent: Agent) -> Result<(), String> {
     }
     let (send_tx, mut send_rx) = mpsc::channel::<String>(MAX_QUEUE);
     let _socket_task = tokio::spawn(socket_listener(send_tx));
+    // A finished job must not replay into the chat after a restart: mark the
+    // whole backlog as reported once, then only look at what finishes later.
+    if cfg.job_notify {
+        crate::tools::spawn::prime();
+    }
+    let mut job_tick = tokio::time::interval(JOB_POLL);
+    job_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut current: Option<Running> = None;
     let mut stopping: Option<(Running, Instant)> = None;
     let mut queue: VecDeque<(i64, TgMessage)> = VecDeque::new();
@@ -855,6 +865,31 @@ pub async fn serve(cfg: &Config, agent: Agent) -> Result<(), String> {
         let url = format!("{}/getUpdates", base(cfg));
         let response = tokio::select! {
             _ = &mut shutdown_sig => return shutdown(&client, cfg, &agent, &mut current, &mut stopping).await,
+            // A `spawn` job reached a terminal state: hand the news to the
+            // agent as a normal turn, exactly like an incoming message.
+            _ = job_tick.tick(), if cfg.job_notify => {
+                if let Some(chat) = cfg.allowed_chat {
+                    for job in crate::tools::spawn::poll() {
+                        let text = job_notice(&job.name, &job.outcome);
+                        if queue.len() < MAX_QUEUE {
+                            queue.push_back((chat, TgMessage {
+                                chat: Chat { id: chat },
+                                text: Some(text),
+                                caption: None,
+                                date: now_secs(),
+                                photo: None,
+                                document: None,
+                                audio: None,
+                                voice: None,
+                                video: None,
+                                video_note: None,
+                                sticker: None,
+                            }));
+                        }
+                    }
+                }
+                continue;
+            },
             // Wake as soon as the running (or stopping) turn ends and once a
             // second to enforce the turn timeout and the stop grace period.
             _ = async {
@@ -1657,6 +1692,13 @@ fn fmt_ago(secs: u64) -> String {
     }
 }
 
+/// The message the agent gets when a `spawn` job stops running. It lands in
+/// the chat as its own turn, so it also tells the owner what happened; the
+/// agent is expected to pick the news up from there (`spawn action=list`).
+fn job_notice(name: &str, outcome: &str) -> String {
+    format!("\u{2699}\u{fe0f} spawned job {name} just finished ({outcome}). Have a look.")
+}
+
 /// The startup message: one line of identity, one line of provenance, so the
 /// chat can tell a routine deploy from a crash at a glance.
 fn boot_notice(cfg: &Config, offset: i64, resumed: bool) -> String {
@@ -2250,6 +2292,8 @@ mod tests {
             max_upload_bytes: 1024 * 1024,
             // Off: tests must not try to reach Telegram on startup.
             boot_notice: false,
+            // Off: no job-directory watcher in tests.
+            job_notify: false,
             memory: crate::config::MemoryConfig {
                 enabled: false,
                 log_enabled: false,

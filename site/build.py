@@ -5,7 +5,7 @@ from PIL import Image, ImageDraw, ImageFont
 
 BASE = "https://thegan.klauslochmann.com"
 REPO = "https://github.com/klauslochmann/thegan"
-VERSION = "0.5.2"
+VERSION = "0.5.3"
 TODAY = datetime.date.today().isoformat()
 # sitemap/JSON-LD dates must reflect real content changes, not the build day.
 try:
@@ -301,6 +301,7 @@ ENV = [
 ("THEGAN_WEB_TIMEOUT","no","20","Seconds per web request."),
 ("THEGAN_WEB_MAX_CHARS","no","20000","Cap on the text web_fetch returns."),
 ("THEGAN_STATUS","no","on","Set to off to hide the status footer."),
+("THEGAN_JOB_NOTIFY","no","on","Notice in the chat when a spawn job stops running; off mutes it."),
 ("THEGAN_LOG","no","info","quiet, info or debug."),
 ("THEGAN_MEMORY","no","core+log","off, core or core+log."),
 ("THEGAN_MEMORY_DIR","no","$XDG_DATA_HOME/thegan","Where core.md and log.jsonl live."),
@@ -345,6 +346,7 @@ THEGAN_MODEL=claude-sonnet-4-6</pre>
 <p>A turn is bounded: <code>bash</code> dies after <code>THEGAN_BASH_TIMEOUT</code> seconds (default 60) and the turn is force-stopped after <code>THEGAN_TURN_TIMEOUT</code> (default 300). Work that needs longer — a build, a benchmark, a large download — goes through the <code>spawn</code> tool:</p>
 <ul><li><code>spawn action=start name=build command="cargo build --release"</code> runs the command in its own session and returns at once.</li><li><code>spawn action=list</code> shows every job with its status and the tail of its log; the exit code lands in the job directory.</li><li><code>spawn action=stop name=build</code> kills the job's process group.</li></ul>
 <p>Jobs live under <code>&lt;memory dir&gt;/jobs/&lt;name&gt;/</code> (log, pid, command, exit code); at most 8 run at once, and names are limited to letters, digits, <code>-</code> and <code>_</code>. The job directory is the durable record — read the full log with the <code>read</code> tool.</p>
+<p>Nobody has to poll: when a job stops running, the running service posts <code>⚙️ spawned job &lt;name&gt; just finished (exit 0). Have a look.</code> into the chat, which the agent picks up as a normal turn. A job that vanished without an exit code — killed, OOM, crashed — is reported just the same, and <code>spawn action=stop</code> ones are labelled as stopped. Jobs that reached a terminal state before the service started are marked as reported and never replayed; <code>THEGAN_JOB_NOTIFY=off</code> turns the notices off.</p>
 <h2 id="attachments">Attachments</h2>
 <p>Send a photo, document, voice note, audio, video or sticker and Thegan fetches it with <code>getFile</code>, saves it under <code>THEGAN_UPLOAD_DIR</code> and appends the saved path to the prompt, so the agent can open it with its own tools. A caption, if present, becomes the question. Attachments larger than <code>THEGAN_MAX_UPLOAD_MB</code> (default 20 MB — Telegram's own bot limit) are refused with a short notice.</p>
 <p>Images are additionally sent to the model as inline vision content. Set <code>THEGAN_VISION=off</code> to send only the path — useful for a text-only model or to avoid image tokens. If a model rejects image input, the turn is retried once automatically without the image.</p>

@@ -57,10 +57,15 @@ Rules:
   (see Guardrails). Read a file before editing it.
 - Use read to examine a file instead of cat or sed.
 - bash commands are killed after THEGAN_BASH_TIMEOUT seconds (default 60), and
-  a whole turn after THEGAN_TURN_TIMEOUT (default 300). For anything longer —
-  builds, benchmarks, big downloads — use spawn (action=start) instead of bash,
-  then poll with spawn action=list in later turns; never try to detach with
-  nohup/setsid inside bash.
+  a whole turn after THEGAN_TURN_TIMEOUT (default 300). Work that needs longer —
+  builds, benchmarks, big downloads — goes through spawn action=start (never
+  nohup/setsid inside bash). The job runs on its own, so say that it is running
+  and end your turn; do not sleep or poll in a loop waiting for it. When it
+  stops, its notice arrives as a new message ("spawned job <name> just finished
+  (exit 0)") and starts a fresh turn: then look at the result (spawn action=list,
+  or read the log) and report it. Never claim a job finished before that notice
+  arrives. A job that ended while the service was down is not announced — use
+  action=list if you are unsure.
 - Tool output is capped (about 2000 lines / 50 KB); narrow commands with grep,
   head or tail instead of dumping whole files or logs.
 - Skip narration: do not preface with "let me check". Act, then report.
@@ -107,6 +112,10 @@ pub struct Config {
     /// model, the pid and whether the previous run exited cleanly, so deploys
     /// and crashes are visible from the chat.
     pub boot_notice: bool,
+    /// Post a short notice into the chat when a `spawn` job reaches a terminal
+    /// state (`THEGAN_JOB_NOTIFY`, default on), so the agent notices a finished
+    /// build or a crashed download without being polled for it.
+    pub job_notify: bool,
     /// Two-tier memory settings (core profile + episodic log).
     pub memory: MemoryConfig,
 }
@@ -240,6 +249,7 @@ impl Config {
             vision: env_bool("THEGAN_VISION", true),
             max_upload_bytes: env_usize("THEGAN_MAX_UPLOAD_MB", 20) as u64 * 1024 * 1024,
             boot_notice: env_bool("THEGAN_BOOT_NOTICE", true),
+            job_notify: env_bool("THEGAN_JOB_NOTIFY", true),
             memory: MemoryConfig::from_env(),
         })
     }

@@ -97,7 +97,11 @@ helper.
   session, logs it under `<memory dir>/jobs/<name>/` (with pid and exit code)
   and returns at once; later turns poll it with `spawn action=list`, read the
   log, or `spawn action=stop`. At most 8 jobs run at a time. Use it for builds,
-  benchmarks and downloads instead of detaching inside `bash`.
+  benchmarks and downloads instead of detaching inside `bash`. When a job stops
+  running — exit code, or no exit code at all because it was killed — the
+  service posts a short notice into the chat, so a finished build or a crashed
+  download does not wait for the next poll (`THEGAN_JOB_NOTIFY=off` mutes it;
+  jobs that ended before the service started are never replayed).
 - **Web access.** `web_fetch` downloads any http(s) URL and returns its
   readable text (HTML stripped of tags and scripts). `web_search` tries a
   configurable ordered list of backends (`THEGAN_SEARCH_BACKENDS`, default
@@ -212,6 +216,7 @@ same for all four. Endpoints can be pointed at a proxy or a mock with
 | `THEGAN_TCP_KEEPALIVE` | no | `30` (seconds) |
 | `THEGAN_TURN_TIMEOUT` | no | `300` (seconds; force-stop a stuck turn) |
 | `THEGAN_STATUS` | no | on (`off` hides the status footer) |
+| `THEGAN_JOB_NOTIFY` | no | on (`off`: no notice when a `spawn` job stops running) |
 | `THEGAN_PRICE_IN` | no | — (USD per 1M prompt tokens; fallback only) |
 | `THEGAN_PRICE_OUT` | no | — (USD per 1M completion tokens; fallback only) |
 | `THEGAN_VISION` | no | `on` (`off` never inlines images; only the saved path is sent) |

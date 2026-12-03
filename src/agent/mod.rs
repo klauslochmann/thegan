@@ -677,6 +677,7 @@ mod tests {
             vision: true,
             max_upload_bytes: 1024,
             boot_notice: false,
+            job_notify: false,
             memory: MemoryConfig {
                 enabled: false,
                 log_enabled: false,
