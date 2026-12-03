@@ -174,8 +174,10 @@ struct RawUsage {
     completion_tokens: u64,
     #[serde(default)]
     total_tokens: u64,
+    // Present only when the request opted in (OpenRouter `usage.include`);
+    // `None` otherwise, so a plain OpenAI response reads as unknown, not free.
     #[serde(default)]
-    cost: f64,
+    cost: Option<f64>,
 }
 
 impl From<RawUsage> for Usage {

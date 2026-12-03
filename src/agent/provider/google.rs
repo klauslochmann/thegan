@@ -299,6 +299,8 @@ fn usage_from(v: &Value) -> Usage {
         prompt_tokens: p,
         completion_tokens: c,
         total_tokens: if t > 0 { t } else { p + c },
-        cost: 0.0,
+        // Gemini reports no charge; leave it unknown unless THEGAN_PRICE_*
+        // configures one.
+        cost: None,
     }
 }

@@ -361,9 +361,10 @@ pub struct Usage {
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
     pub total_tokens: u64,
-    /// Charged amount in USD when the provider reports it (OpenRouter); 0 when
-    /// unknown.
-    pub cost: f64,
+    /// Charged amount in USD when the provider (or a configured
+    /// `THEGAN_PRICE_*` fallback) reports one; `None` when unknown, so the
+    /// footer can say so instead of silently dropping the field.
+    pub cost: Option<f64>,
 }
 
 /// Partial tool call assembled while a stream is running.
@@ -542,16 +543,25 @@ impl Provider {
     }
 
     fn record_usage(&self, mut usage: Usage) -> Usage {
-        if usage.cost == 0.0 {
+        // The provider's own figure wins (OpenRouter reports the charged
+        // amount). Only when it reported none do we derive one from the
+        // optional price env; with neither, the cost stays unknown (`None`) so
+        // the footer can say so instead of silently dropping the field.
+        if usage.cost.is_none() {
             let price = |key: &str| -> f64 {
                 std::env::var(key)
                     .ok()
                     .and_then(|v| v.parse::<f64>().ok())
                     .unwrap_or(0.0)
             };
-            usage.cost = (usage.prompt_tokens as f64 * price("THEGAN_PRICE_IN")
-                + usage.completion_tokens as f64 * price("THEGAN_PRICE_OUT"))
-                / 1_000_000.0;
+            let (inp, out) = (price("THEGAN_PRICE_IN"), price("THEGAN_PRICE_OUT"));
+            if inp != 0.0 || out != 0.0 {
+                usage.cost = Some(
+                    (usage.prompt_tokens as f64 * inp
+                        + usage.completion_tokens as f64 * out)
+                        / 1_000_000.0,
+                );
+            }
         }
         crate::info!(
             "llm_cost provider={} model={} prompt_tokens={} completion_tokens={} total_tokens={} cost_usd={:.8}",
@@ -560,7 +570,7 @@ impl Provider {
             usage.prompt_tokens,
             usage.completion_tokens,
             usage.total_tokens,
-            usage.cost
+            usage.cost.unwrap_or(0.0)
         );
         usage
     }

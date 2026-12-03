@@ -27,8 +27,11 @@ pub struct TurnStats {
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
     pub total_tokens: u64,
-    /// Sum of provider-reported cost for this turn, in USD.
+    /// Sum of reported cost for this turn, in USD (0 when nothing reported).
     pub cost: f64,
+    /// Set once any call in the turn reported a cost, so the footer can tell a
+    /// genuinely free turn from an unpriced one.
+    pub cost_known: bool,
     pub elapsed_ms: u64,
 }
 
@@ -176,7 +179,10 @@ impl Agent {
             stats.prompt_tokens += usage.prompt_tokens;
             stats.completion_tokens += usage.completion_tokens;
             stats.total_tokens += usage.total_tokens;
-            stats.cost += usage.cost;
+            if let Some(cost) = usage.cost {
+                stats.cost += cost;
+                stats.cost_known = true;
+            }
 
             stats.tools += msg.tool_calls.as_ref().map(|c| c.len() as u32).unwrap_or(0);
             stats.elapsed_ms = started.elapsed().as_millis() as u64;
@@ -274,7 +280,10 @@ impl Agent {
             stats.prompt_tokens += usage.prompt_tokens;
             stats.completion_tokens += usage.completion_tokens;
             stats.total_tokens += usage.total_tokens;
-            stats.cost += usage.cost;
+            if let Some(cost) = usage.cost {
+                stats.cost += cost;
+                stats.cost_known = true;
+            }
 
             stats.tools += msg.tool_calls.as_ref().map(|c| c.len() as u32).unwrap_or(0);
             stats.elapsed_ms = started.elapsed().as_millis() as u64;
@@ -343,7 +352,10 @@ impl Agent {
         stats.prompt_tokens += usage.prompt_tokens;
         stats.completion_tokens += usage.completion_tokens;
         stats.total_tokens += usage.total_tokens;
-        stats.cost += usage.cost;
+        if let Some(cost) = usage.cost {
+            stats.cost += cost;
+            stats.cost_known = true;
+        }
     }
 
     /// Compaction trigger with hysteresis: at the threshold, but after a
@@ -374,14 +386,16 @@ impl Agent {
             "compacted to {} messages ({} tok, ${:.6})",
             self.history.len(),
             usage.total_tokens,
-            usage.cost
+            usage.cost.unwrap_or(0.0)
         );
         // The dropped span is the last chance to salvage durable facts.
         if !dropped.is_empty() {
             match self.memory.distill(&self.provider, &dropped).await {
                 Ok((facts, usage)) => {
                     self.log_usage(0, usage.clone());
-                    Self::add_usage(stats, usage.clone());
+                    // Reported once, in the dedicated "Memory distilling
+                    // finished" notice; adding it to the turn stats as well
+                    // would show the same dollars twice.
                     self.completed_distillations.push((facts, usage));
                 }
                 Err(e) => crate::error!("memory distill after compaction failed: {e}"),

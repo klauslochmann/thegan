@@ -54,7 +54,10 @@ be: a small, loyal helper.
   bar (`[####------]`), used/budget tokens, duration, model calls and the
   turn's cost in USD — from the provider's usage report (OpenRouter returns a
   cost directly; the others need `THEGAN_PRICE_IN`/`THEGAN_PRICE_OUT`), not
-  guessed. Disable with
+  guessed. The cost field is never dropped: an unpriced provider shows `$?`. A
+  turn's figure folds in its utility-model (status-line) calls; a distillation
+  triggered by automatic compaction is billed once, in its own
+  "Memory distilling finished" notice. Disable the whole block with
   `THEGAN_STATUS=off`.
 - **One turn at a time, but never blocked.** A model turn runs in its own task,
   so the poll loop keeps answering: commands — above all `/stop` — take effect

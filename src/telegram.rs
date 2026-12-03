@@ -26,7 +26,9 @@ use crate::agent::{Agent, Message, Part};
 use crate::config::Config;
 
 /// Plain-text status footer at the end of a turn: provider, model, context
-/// fill, duration and (when prices are configured) cost. No emoji.
+/// fill, duration and cost. The cost is the provider's own figure, or a
+/// `THEGAN_PRICE_*` fallback; when neither yields one it shows `$?` rather
+/// than dropping the field. No emoji.
 pub(crate) fn status_footer(
     stats: &crate::agent::TurnStats,
     provider: &str,
@@ -52,17 +54,7 @@ pub(crate) fn status_footer(
         stats.calls,
         if stats.calls == 1 { "" } else { "s" }
     );
-    if let Some(cost) = turn_cost(stats) {
-        // 4 decimals down to a cent, finer for sub-cent turns so a cheap
-        // request does not read as "$0.0000".
-        if cost >= 0.01 {
-            line.push_str(&format!(" | ${cost:.4}"));
-        } else if cost > 0.0 {
-            line.push_str(&format!(" | ${cost:.6}"));
-        } else {
-            line.push_str(" | $0.0000");
-        }
-    }
+    line.push_str(&cost_field(stats.cost_known.then_some(stats.cost)));
     Some(format!("{} {}\n{}", provider, stats.model, line))
 }
 
@@ -75,27 +67,17 @@ fn fmt_tokens(n: u64) -> String {
     }
 }
 
-/// Turn cost in USD: the provider's own figure when present, otherwise derived
-/// from optional `THEGAN_PRICE_IN` / `THEGAN_PRICE_OUT` (USD per million
-/// tokens). None when neither source yields a number.
-fn turn_cost(stats: &crate::agent::TurnStats) -> Option<f64> {
-    if stats.cost > 0.0 {
-        return Some(stats.cost);
+/// Cost field for a footer line. Never silently dropped: a provider that
+/// reports no cost and has no `THEGAN_PRICE_*` fallback shows `$?`, so an
+/// unpriced model is visible instead of looking free. Amounts from a cent up
+/// get four decimals, sub-cent ones six.
+fn cost_field(cost: Option<f64>) -> String {
+    match cost {
+        Some(c) if c >= 0.01 => format!(" | ${c:.4}"),
+        Some(c) if c > 0.0 => format!(" | ${c:.6}"),
+        Some(_) => " | $0.0000".to_string(),
+        None => " | $?".to_string(),
     }
-    let price = |key: &str| -> f64 {
-        std::env::var(key)
-            .ok()
-            .and_then(|v| v.parse::<f64>().ok())
-            .unwrap_or(0.0)
-    };
-    let (inp, out) = (price("THEGAN_PRICE_IN"), price("THEGAN_PRICE_OUT"));
-    if inp == 0.0 && out == 0.0 {
-        return None;
-    }
-    Some(
-        stats.prompt_tokens as f64 / 1_000_000.0 * inp
-            + stats.completion_tokens as f64 / 1_000_000.0 * out,
-    )
 }
 
 /// Short host name, for the footer.
@@ -365,6 +347,9 @@ struct Running {
     cancel: Arc<AtomicBool>,
     handle: JoinHandle<()>,
     started: Instant,
+    /// Accumulated utility-model (status summariser) cost for this turn, so the
+    /// timeout path can fold it into the footer too. `None` for `/compact`.
+    utility_cost: Option<Arc<std::sync::Mutex<f64>>>,
 }
 
 fn base(cfg: &Config) -> String {
@@ -706,13 +691,26 @@ pub async fn serve(cfg: &Config, agent: Agent) -> Result<(), String> {
                 r.cancel.store(true, Ordering::Relaxed);
                 let _ = r.stop.send(true);
                 r.handle.abort();
+                // The utility-model charge lives in the turn task, so read it
+                // before the handle is consumed and fold it in below.
+                let utility = r.utility_cost.clone();
                 // Wait until run_turn has released the agent lock so the
                 // partial stats from the last provider call are available.
                 let _ = r.handle.await;
-                let (stats, provider) = {
+                let (mut stats, provider) = {
                     let a = agent.lock().await;
                     (a.last_stats().cloned(), a.provider_label())
                 };
+                if let Some(uc) = utility.as_ref() {
+                    if let Some(stats) = stats.as_mut() {
+                        if let Ok(cost) = uc.lock() {
+                            if *cost > 0.0 {
+                                stats.cost += *cost;
+                                stats.cost_known = true;
+                            }
+                        }
+                    }
+                }
                 if let Some(c) = cfg.allowed_chat {
                     let mut notice = "⏹ Turn timed out and was stopped.".to_string();
                     if let Some(stats) = stats.as_ref() {
@@ -1065,6 +1063,7 @@ fn spawn_turn(
 ) -> Running {
     let (stop, stop_rx) = watch::channel(false);
     let cancel = Arc::new(AtomicBool::new(false));
+    let utility_cost = Arc::new(std::sync::Mutex::new(0.0));
     let handle = tokio::spawn(run_turn(
         cfg.clone(),
         client.clone(),
@@ -1073,12 +1072,14 @@ fn spawn_turn(
         m,
         stop_rx,
         cancel.clone(),
+        utility_cost.clone(),
     ));
     Running {
         stop,
         cancel,
         handle,
         started: Instant::now(),
+        utility_cost: Some(utility_cost),
     }
 }
 
@@ -1103,6 +1104,7 @@ fn spawn_compact(
         cancel,
         handle,
         started: Instant::now(),
+        utility_cost: None,
     }
 }
 
@@ -1161,6 +1163,7 @@ async fn run_turn(
     m: TgMessage,
     mut stop: watch::Receiver<bool>,
     cancel: Arc<AtomicBool>,
+    utility_cost: Arc<std::sync::Mutex<f64>>,
 ) {
     // Build the user turn here (not in the poll loop): the attachment download
     // can take tens of seconds and must not block /stop or queueing.
@@ -1225,7 +1228,6 @@ async fn run_turn(
     let use_summary = !cfg.utility_model.is_empty();
     let pending: Arc<std::sync::Mutex<Vec<String>>> = Arc::new(std::sync::Mutex::new(Vec::new()));
     let notify = Arc::new(tokio::sync::Notify::new());
-    let utility_cost = Arc::new(std::sync::Mutex::new(0.0));
     let _summarizer = AbortOnDrop(tokio::spawn(summary_loop(
         cfg.clone(),
         request,
@@ -1283,7 +1285,10 @@ async fn run_turn(
     let mut stats = a.last_stats().cloned();
     if let Some(ref mut stats) = stats {
         if let Ok(cost) = utility_cost.lock() {
-            stats.cost += *cost;
+            if *cost > 0.0 {
+                stats.cost += *cost;
+                stats.cost_known = true;
+            }
         }
     }
     let distillations = a.take_completed_distillations();
@@ -1401,11 +1406,7 @@ fn compact_footer(provider: &str, model: &str, usage: &crate::agent::Usage) -> S
         fmt_tokens(usage.prompt_tokens),
         fmt_tokens(usage.completion_tokens)
     );
-    if usage.cost >= 0.01 {
-        line.push_str(&format!(" | ${:.4}", usage.cost));
-    } else if usage.cost > 0.0 {
-        line.push_str(&format!(" | ${:.6}", usage.cost));
-    }
+    line.push_str(&cost_field(usage.cost));
     line
 }
 
@@ -1724,8 +1725,8 @@ Beispiel: 'Ich lese die Konfiguration und starte den Dienst neu.'",
         .await
         {
             Ok(Ok((m, usage))) => {
-                if let Ok(mut cost) = utility_cost.lock() {
-                    *cost += usage.cost;
+                if let (Ok(mut cost), Some(c)) = (utility_cost.lock(), usage.cost) {
+                    *cost += c;
                 }
                 m.text_content().trim().replace('\n', " ")
             }
@@ -1947,6 +1948,36 @@ fn chunk(text: &str, n: usize) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cost_field_is_never_silently_dropped() {
+        // Unpriced provider: visible as unknown, not omitted.
+        assert_eq!(cost_field(None), " | $?");
+        // A reported zero stays a number.
+        assert_eq!(cost_field(Some(0.0)), " | $0.0000");
+        // Sub-cent gets six decimals, a cent or more four.
+        assert_eq!(cost_field(Some(0.0042)), " | $0.004200");
+        assert_eq!(cost_field(Some(0.0177)), " | $0.0177");
+    }
+
+    #[test]
+    fn status_footer_shows_unknown_cost_marker() {
+        let cfg = test_config(std::env::temp_dir());
+        let mut stats = crate::agent::TurnStats {
+            model: "m".into(),
+            calls: 1,
+            cost_known: false,
+            ..Default::default()
+        };
+        let f = status_footer(&stats, "google", &cfg).unwrap();
+        assert!(f.contains(" | $?"), "{f}");
+        // A known cost replaces the marker.
+        stats.cost = 0.0123;
+        stats.cost_known = true;
+        let f = status_footer(&stats, "openrouter", &cfg).unwrap();
+        assert!(f.contains(" | $0.0123"), "{f}");
+        assert!(!f.contains("$?"), "{f}");
+    }
 
     #[test]
     fn draft_render_is_status_plus_clock() {
