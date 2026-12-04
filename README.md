@@ -419,14 +419,19 @@ Semicolon separated, one entry per server:
 - `name=http:https://host/mcp#token` — same, with a bearer token. The fragment
   is the token and never becomes part of the request URL.
 
-The name must match `[a-z0-9_-]+`; it becomes part of every tool name, so it
-cannot collide with a built-in one. Calls are routed to the owning server, a
-connection that died or was cancelled is re-established on the next call, and
-a server that cannot be reached at startup is reported and skipped rather than
-blocking the others. Timeouts are `THEGAN_MCP_TIMEOUT` (120 s) per call, or
-`THEGAN_MCP_TIMEOUT_<NAME>` for one server, and `THEGAN_MCP_CONNECT_TIMEOUT`
-(20 s) for the connect/handshake. At most `THEGAN_MCP_MAX_TOOLS` (64) tools are
-accepted from one server; the rest are reported and skipped.
+The name must match `[a-z0-9_-]+` and must not contain `__`; it becomes part of
+every tool name, so it cannot collide with a built-in one. A tool name may
+contain characters a provider rejects in a function name, so it is sanitised
+to `[A-Za-z0-9_-]` in the exposed name (the name sent to the server stays
+unchanged), and a collision between two servers' exposed names is skipped with
+a warning. Semicolons inside quotes are part of a command, not separators.
+Calls are routed to the owning server, a connection that died or was cancelled
+is re-established on the next call, and a server that cannot be reached at
+startup is reported and skipped rather than blocking the others. Timeouts are
+`THEGAN_MCP_TIMEOUT` (120 s) per call, or `THEGAN_MCP_TIMEOUT_<NAME>` for one
+server, and `THEGAN_MCP_CONNECT_TIMEOUT` (20 s) for the connect/handshake. At
+most `THEGAN_MCP_MAX_TOOLS` (64) tools are accepted from one server; the rest
+are reported and skipped.
 
 Tools, not resources, prompts or sampling: the client speaks `tools/list` and
 `tools/call` and deliberately leaves the rest of the protocol alone.

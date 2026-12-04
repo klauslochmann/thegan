@@ -37,7 +37,7 @@
 //! * A stdio child is killed when its transport drops (`kill_on_drop`), and
 //!   stdin is closed first, so a finished or killed turn leaves no orphan.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -65,9 +65,7 @@ const CLIENT_NAME: &str = "thegan";
 /// JSON-RPC error codes we branch on.
 const UNSUPPORTED_PROTOCOL_VERSION: i64 = -32022;
 
-/// HTTP statuses that are the transport's own rejection, not a protocol answer.
-/// They are mapped to a synthesized JSON-RPC error so the legacy fallback path
-/// sees them, exactly as the reference SDK's transports do.
+/// HTTP status that is the transport's own rejection, not a protocol answer.
 const HTTP_BAD_REQUEST: i64 = 400;
 
 /// Default per-request timeout (`THEGAN_MCP_TIMEOUT`), seconds. An MCP server
@@ -89,7 +87,7 @@ const MAX_LINE_BYTES: usize = 8 * 1024 * 1024;
 /// forever must not loop.
 const MAX_TOOL_PAGES: usize = 100;
 
-/// Cap on tools advertised to the model, across all servers
+/// Cap on tools advertised to the model, per server
 /// (`THEGAN_MCP_MAX_TOOLS`). Schemas are prompt budget: a server with hundreds
 /// of tools would push the real conversation out of the context window.
 const DEFAULT_MAX_TOOLS: usize = 64;
@@ -154,18 +152,9 @@ pub(crate) struct ServerSpec {
 
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Transport {
-    Stdio {
-        command: String,
-        args: Vec<String>,
-    },
-    Http {
-        url: String,
-        token: Option<String>,
-    },
+    Stdio { command: String, args: Vec<String> },
+    Http { url: String, token: Option<String> },
 }
-
-/// Declaration separator between servers.
-const SERVER_SEP: char = ';';
 
 impl ServerSpec {
     /// `name=stdio:cmd arg arg` or `name=http:https://host/mcp#token`.
@@ -188,6 +177,14 @@ impl ServerSpec {
         {
             return Err(format!(
                 "server name {name:?} must match [a-z0-9_-]+ (it is part of the exposed tool name)"
+            ));
+        }
+        // `__` is the namespace separator in `mcp__<server>__<tool>`; a
+        // server name containing it would make two different
+        // (server, tool) pairs produce the same exposed name.
+        if name.contains("__") {
+            return Err(format!(
+                "server name {name:?} must not contain '__' (it is the namespace separator)"
             ));
         }
         let rest = rest.trim();
@@ -249,12 +246,8 @@ impl ServerSpec {
             return Ok(Vec::new());
         };
         let mut out: Vec<Self> = Vec::new();
-        for entry in raw.split(SERVER_SEP) {
-            let entry = entry.trim();
-            if entry.is_empty() {
-                continue;
-            }
-            let mut spec = Self::parse(entry)?;
+        for entry in split_servers(&raw)? {
+            let mut spec = Self::parse(&entry)?;
             if out.iter().any(|s| s.name == spec.name) {
                 return Err(format!("duplicate MCP server name {:?}", spec.name));
             }
@@ -273,12 +266,13 @@ impl ServerSpec {
     /// Negotiation is bounded much more tightly than a tool call, so a server
     /// that is down costs startup a few seconds, not minutes.
     fn connect_timeout(&self) -> Duration {
-        self.timeout
-            .unwrap_or_else(|| Duration::from_secs(env_secs("THEGAN_MCP_CONNECT_TIMEOUT", DEFAULT_CONNECT_TIMEOUT_SECS)))
-            .min(Duration::from_secs(env_secs(
-                "THEGAN_MCP_CONNECT_TIMEOUT",
-                DEFAULT_CONNECT_TIMEOUT_SECS,
-            )))
+        // The connect deadline must not be derived from the per-server *call*
+        // timeout: `THEGAN_MCP_TIMEOUT_FILES=300` would otherwise let a dead
+        // server block startup for five minutes.
+        Duration::from_secs(env_secs(
+            "THEGAN_MCP_CONNECT_TIMEOUT",
+            DEFAULT_CONNECT_TIMEOUT_SECS,
+        ))
     }
 }
 
@@ -301,6 +295,64 @@ fn env_secs(key: &str, default: u64) -> u64 {
         .and_then(|v| v.parse::<u64>().ok())
         .filter(|&s| s > 0)
         .unwrap_or(default)
+}
+
+/// Split the server list on `;`, honouring the same quotes as the stdio
+/// command. A quoted `;` inside an argument is data, not a separator.
+fn split_servers(raw: &str) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for c in raw.chars() {
+        if escaped {
+            cur.push(c);
+            escaped = false;
+            continue;
+        }
+        match quote {
+            Some('\'') => {
+                cur.push(c);
+                if c == '\'' {
+                    quote = None;
+                }
+            }
+            Some('"') => {
+                cur.push(c);
+                if c == '"' {
+                    quote = None;
+                } else if c == '\\' {
+                    escaped = true;
+                }
+            }
+            _ => match c {
+                '\'' | '"' => {
+                    quote = Some(c);
+                    cur.push(c);
+                }
+                '\\' => {
+                    escaped = true;
+                    cur.push(c);
+                }
+                ';' => {
+                    let entry = cur.trim();
+                    if !entry.is_empty() {
+                        out.push(entry.to_string());
+                    }
+                    cur.clear();
+                }
+                _ => cur.push(c),
+            },
+        }
+    }
+    if quote.is_some() {
+        return Err("unterminated quote in THEGAN_MCP_SERVERS".into());
+    }
+    let entry = cur.trim();
+    if !entry.is_empty() {
+        out.push(entry.to_string());
+    }
+    Ok(out)
 }
 
 /// Split a command line on whitespace, honouring single and double quotes and
@@ -385,6 +437,13 @@ struct RpcError {
 /// basis of the legacy fallback.
 const RPC_MARKER: &str = "rpc error ";
 
+/// Transport-level HTTP rejection, tagged separately from a JSON-RPC error.
+///
+/// The distinction matters to the pool: a JSON-RPC error means the server
+/// answered and the session is healthy, while an HTTP rejection may mean the
+/// endpoint or session is gone, so the connection has to be rebuilt.
+const HTTP_MARKER: &str = "http error ";
+
 fn rpc_error(code: i64, message: String, data: Option<Value>) -> String {
     match data {
         Some(d) => format!("{RPC_MARKER}{code}: {message} [{d}]"),
@@ -392,9 +451,28 @@ fn rpc_error(code: i64, message: String, data: Option<Value>) -> String {
     }
 }
 
+fn http_error(code: i64, message: String) -> String {
+    format!("{HTTP_MARKER}{code}: {message}")
+}
+
 /// The code of a tagged protocol error, or `None` for a transport failure.
 fn rpc_code(err: &str) -> Option<i64> {
-    err.strip_prefix(RPC_MARKER)?.split(':').next()?.trim().parse().ok()
+    err.strip_prefix(RPC_MARKER)?
+        .split(':')
+        .next()?
+        .trim()
+        .parse()
+        .ok()
+}
+
+/// The status of a tagged HTTP transport rejection.
+fn http_code(err: &str) -> Option<i64> {
+    err.strip_prefix(HTTP_MARKER)?
+        .split(':')
+        .next()?
+        .trim()
+        .parse()
+        .ok()
 }
 
 /// The `data` object of a tagged protocol error.
@@ -433,6 +511,17 @@ impl TransportHandle {
         match self {
             TransportHandle::Stdio(t) => t.request(body, id, timeout, cancel),
             TransportHandle::Http(t) => t.request(body, extra_headers, timeout, cancel),
+        }
+    }
+
+    /// Send a notification (a message without an id, which never gets a
+    /// reply). Both transports write it and return immediately: the stdio
+    /// reader must not wait for an answer, and the HTTP response body is
+    /// drained and discarded.
+    fn notify(&self, body: Value) -> Result<(), String> {
+        match self {
+            TransportHandle::Stdio(t) => t.notify(body),
+            TransportHandle::Http(t) => t.notify(body),
         }
     }
 }
@@ -498,7 +587,12 @@ impl Reader {
 
     /// Wait for the reply to `id`, skipping everything else. On cancellation
     /// the caller has to drop the connection: the reply is still in flight.
-    fn wait(&self, id: u64, timeout: Duration, cancel: Option<&AtomicBool>) -> Result<Waited, String> {
+    fn wait(
+        &self,
+        id: u64,
+        timeout: Duration,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Waited, String> {
         let deadline = Instant::now() + timeout;
         loop {
             if cancel.map(|c| c.load(Ordering::Relaxed)).unwrap_or(false) {
@@ -519,7 +613,9 @@ impl Reader {
             }
             match self.rx.recv_timeout(slice.min(left)) {
                 Ok(ReaderEvent::Message(msg)) => {
-                    let Some(msg_id) = msg.get("id") else { continue };
+                    let Some(msg_id) = msg.get("id") else {
+                        continue;
+                    };
                     if msg_id.as_u64() != Some(id) {
                         continue;
                     }
@@ -627,10 +723,32 @@ impl std::ops::DerefMut for ManagedChild {
 impl Drop for ManagedChild {
     fn drop(&mut self) {
         if let Some(mut child) = self.0.take() {
-            let _ = child.kill();
+            kill_tree(&mut child);
             let _ = child.wait();
         }
     }
+}
+
+/// Kill the child and, on Unix, everything in its process group. The group is
+/// created at spawn (`process_group(0)`), so a helper the server started dies
+/// with it instead of keeping the stdout pipe open.
+#[cfg(unix)]
+fn kill_tree(child: &mut Child) {
+    extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+    const SIGKILL: i32 = 9;
+    let pid = child.id() as i32;
+    // Negative pid = the process group whose id is `pid`.
+    unsafe {
+        kill(-pid, SIGKILL);
+    }
+    let _ = child.kill();
+}
+
+#[cfg(not(unix))]
+fn kill_tree(child: &mut Child) {
+    let _ = child.kill();
 }
 
 struct StdioTransport {
@@ -648,10 +766,14 @@ impl StdioTransport {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit());
-        // A killed turn must not leave an orphaned server behind. Implemented
-        // through the registry instead of `kill_on_drop`, which needs a
-        // `tokio::process::Command` and would drag the async runtime into a
-        // synchronous tool.
+        // Own process group, so the whole server subtree can be killed on
+        // teardown. A server that spawned a helper inheriting its stdout would
+        // otherwise keep our reader pipe open long after the server exited.
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("spawn {command:?} failed: {e}"))?;
@@ -671,11 +793,22 @@ impl StdioTransport {
         timeout: Duration,
         cancel: Option<&AtomicBool>,
     ) -> Result<Value, String> {
+        self.send(&body)?;
+        match self.reader.wait(id, timeout, cancel)? {
+            Waited::Reply(v) => Ok(v),
+            Waited::Cancelled => Err(CANCELLED.into()),
+        }
+    }
+
+    /// Write one message without waiting for an answer.
+    fn notify(&self, body: Value) -> Result<(), String> {
+        self.send(&body)
+    }
+
+    fn send(&self, body: &Value) -> Result<(), String> {
         {
             let mut guard = lock(&self.stdin, "stdin")?;
-            let stdin = guard
-                .as_mut()
-                .ok_or("the connection is shutting down")?;
+            let stdin = guard.as_mut().ok_or("the connection is shutting down")?;
             let line = serde_json::to_string(&body).map_err(|e| e.to_string())?;
             stdin
                 .write_all(line.as_bytes())
@@ -683,10 +816,7 @@ impl StdioTransport {
                 .and_then(|_| stdin.flush())
                 .map_err(|e| format!("write to server failed: {e}"))?;
         }
-        match self.reader.wait(id, timeout, cancel)? {
-            Waited::Reply(v) => Ok(v),
-            Waited::Cancelled => Err(CANCELLED.into()),
-        }
+        Ok(())
     }
 }
 
@@ -732,25 +862,32 @@ const CANCELLED: &str = "[cancelled]";
 struct HttpTransport {
     url: String,
     token: Option<String>,
-    client: reqwest::Client,
     /// Legacy streamable-HTTP sessions send an id that later requests must
     /// echo. Modern (stateless) servers never send one.
     session_id: Mutex<Option<String>>,
 }
 
 impl HttpTransport {
-    fn new(url: &str, token: Option<String>, timeout: Duration) -> Result<Self, String> {
-        let client = reqwest::Client::builder()
-            .connect_timeout(Duration::from_secs(DEFAULT_CONNECT_TIMEOUT_SECS))
-            .timeout(timeout)
-            .build()
-            .map_err(|e| e.to_string())?;
+    fn new(url: &str, token: Option<String>) -> Result<Self, String> {
         Ok(HttpTransport {
             url: url.to_string(),
             token,
-            client,
             session_id: Mutex::new(None),
         })
+    }
+
+    /// Build a client inside the runtime that will drive it.
+    ///
+    /// This is deliberately per request. A `reqwest::Client` keeps pooled
+    /// connections and timers registered with the runtime that built it, and
+    /// reusing it from a later runtime hangs (the same reason
+    /// `tools::web::client` builds fresh). The timeout is applied per request
+    /// by the caller, so only the connect deadline belongs here.
+    fn client(&self) -> Result<reqwest::Client, String> {
+        reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(DEFAULT_CONNECT_TIMEOUT_SECS))
+            .build()
+            .map_err(|e| e.to_string())
     }
 
     fn request(
@@ -763,7 +900,7 @@ impl HttpTransport {
         let session = lock(&self.session_id, "session")?.clone();
         run_http(|| async {
             let mut req = self
-                .client
+                .client()?
                 .post(&self.url)
                 .header("content-type", "application/json")
                 .header("accept", "application/json, text/event-stream")
@@ -825,14 +962,14 @@ impl HttpTransport {
                     .take(200)
                     .collect::<String>()
                     .replace('\n', " ");
-                return Err(rpc_error(
+                return Err(http_error(
                     HTTP_BAD_REQUEST,
                     format!("HTTP {status}: {}", peek.trim()),
-                    None,
                 ));
             }
             if ctype.contains("text/event-stream") {
-                return read_sse_reply(resp, cancel).await;
+                let id = body.get("id").and_then(Value::as_u64);
+                return read_sse_reply(resp, id, cancel).await;
             }
             let text = resp.text().await.map_err(|e| e.to_string())?;
             let reply: RpcReply = serde_json::from_str(text.trim()).map_err(|e| {
@@ -842,6 +979,31 @@ impl HttpTransport {
                 )
             })?;
             finish(reply)
+        })
+    }
+
+    /// POST a notification and discard the answer. A server may reply with an
+    /// empty 202, a JSON-RPC ack, or nothing at all; none of it is a reply to
+    /// a request we made, so it is never parsed as one.
+    fn notify(&self, body: Value) -> Result<(), String> {
+        let session = lock(&self.session_id, "session")?.clone();
+        run_http(|| async {
+            let mut req = self
+                .client()?
+                .post(&self.url)
+                .header("content-type", "application/json")
+                .header("accept", "application/json, text/event-stream")
+                .json(&body);
+            if let Some(t) = &self.token {
+                req = req.bearer_auth(t);
+            }
+            if let Some(sid) = &session {
+                req = req.header("mcp-session-id", sid.as_str());
+            }
+            req.send()
+                .await
+                .map_err(|e| format!("http request failed: {e}"))?;
+            Ok(())
         })
     }
 }
@@ -856,9 +1018,14 @@ impl Drop for HttpTransport {
         let Some(sid) = guard.take() else {
             return;
         };
-        let client = self.client.clone();
         let url = self.url.clone();
         run_http(|| async move {
+            let Ok(client) = reqwest::Client::builder()
+                .timeout(Duration::from_secs(2))
+                .build()
+            else {
+                return;
+            };
             let _ = client
                 .delete(&url)
                 .header("mcp-session-id", sid)
@@ -883,7 +1050,10 @@ enum Sent {
 /// Send a request while staying responsive to cancellation. The future stays
 /// pinned across polls, so a cancel check never throws away a request that is
 /// on the wire: either the reply is read, or the call is abandoned.
-async fn send(req: reqwest::RequestBuilder, cancel: Option<&AtomicBool>) -> Result<reqwest::Response, Sent> {
+async fn send(
+    req: reqwest::RequestBuilder,
+    cancel: Option<&AtomicBool>,
+) -> Result<reqwest::Response, Sent> {
     let fut = req.send();
     tokio::pin!(fut);
     loop {
@@ -917,6 +1087,7 @@ fn finish(reply: RpcReply) -> Result<Value, String> {
 /// matter.
 async fn read_sse_reply(
     mut body: reqwest::Response,
+    id: Option<u64>,
     cancel: Option<&AtomicBool>,
 ) -> Result<Value, String> {
     let mut buf: Vec<u8> = Vec::new();
@@ -926,7 +1097,7 @@ async fn read_sse_reply(
             return Err(CANCELLED.into());
         }
         if let Some(frame) = take_frame(&mut buf) {
-            if let Some(reply) = reply_from_frame(&frame)? {
+            if let Some(reply) = reply_from_frame(&frame, id)? {
                 return Ok(reply);
             }
         }
@@ -953,7 +1124,7 @@ async fn read_sse_reply(
         buf.extend_from_slice(&chunk);
     }
     let tail = std::mem::take(&mut buf);
-    if let Some(reply) = reply_from_frame(&tail)? {
+    if let Some(reply) = reply_from_frame(&tail, id)? {
         return Ok(reply);
     }
     Err("the server ended the stream without a reply".into())
@@ -987,15 +1158,16 @@ fn take_frame(buf: &mut Vec<u8>) -> Option<Vec<u8>> {
 }
 
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack
-        .windows(needle.len())
-        .position(|w| w == needle)
+    haystack.windows(needle.len()).position(|w| w == needle)
 }
 
-/// Decode one frame. `Ok(None)` means "not a message" (a comment, a keepalive,
-/// an event name without data); `Err` means the server sent something that
-/// claims to be a reply but is not parseable.
-fn reply_from_frame(frame: &[u8]) -> Result<Option<Value>, String> {
+/// Decode one frame. `Ok(None)` means "not our reply": a comment, a
+/// keepalive, a notification, or a server-to-client request. Those are
+/// ordinary on a streamable-HTTP stream and must not abort the wait.
+///
+/// A frame that *is* addressed to us is parsed strictly: `Err` means it claims
+/// to be our reply but is not usable.
+fn reply_from_frame(frame: &[u8], id: Option<u64>) -> Result<Option<Value>, String> {
     let text = String::from_utf8_lossy(frame);
     let value = match parse_sse_frame(&text) {
         Some(v) => v,
@@ -1006,8 +1178,13 @@ fn reply_from_frame(frame: &[u8]) -> Result<Option<Value>, String> {
             _ => return Ok(None),
         },
     };
-    let reply: RpcReply = serde_json::from_value(value)
-        .map_err(|e| format!("malformed reply: {e}"))?;
+    // Notifications (no id) and replies to other ids are not ours. The stdio
+    // reader skips them the same way.
+    if value.get("id").and_then(Value::as_u64) != id {
+        return Ok(None);
+    }
+    let reply: RpcReply =
+        serde_json::from_value(value).map_err(|e| format!("malformed reply: {e}"))?;
     finish(reply).map(Some)
 }
 
@@ -1086,7 +1263,7 @@ impl Session {
                 TransportHandle::Stdio(StdioTransport::spawn(command, args)?)
             }
             Transport::Http { url, token } => {
-                TransportHandle::Http(HttpTransport::new(url, token.clone(), spec.timeout())?)
+                TransportHandle::Http(HttpTransport::new(url, token.clone())?)
             }
         };
         let mut session = Session {
@@ -1108,7 +1285,6 @@ impl Session {
     fn envelope(version: &str) -> Value {
         meta_envelope(version)
     }
-
 
     /// The HTTP headers that must mirror the request (`mcp-protocol-version`,
     /// `mcp-method`, and `mcp-name` for the name-bearing methods). A mismatch
@@ -1165,10 +1341,9 @@ impl Session {
                                 return Ok(());
                             }
                         }
-                    } else if code == HTTP_BAD_REQUEST || code == -32601 || code == -32001 || code == -32602
-                    {
-                        // Method not found, timeout, bad params or an HTTP
-                        // rejection: exactly the denylist that means "legacy".
+                    } else if code == -32601 || code == -32001 || code == -32602 {
+                        // Method not found, timeout, bad params: exactly the
+                        // denylist that means "legacy".
                     } else if is_mcp_protocol_wide(code) {
                         // A real protocol failure (auth, forbidden, parse):
                         // surface it instead of hiding it behind a handshake.
@@ -1176,6 +1351,11 @@ impl Session {
                     }
                 } else if e == CANCELLED {
                     return Err(CANCELLED.into());
+                } else if http_code(&e).is_some() {
+                    // A bare HTTP rejection (typically a legacy
+                    // streamable-HTTP server answering an unknown method with
+                    // 4xx) is era evidence, exactly like a JSON-RPC method
+                    // error: handshake instead.
                 } else {
                     // A transport failure is not era evidence either way, but
                     // it is also not something a handshake will fix. Report the
@@ -1235,7 +1415,7 @@ impl Session {
         // request. It has no id and no reply; a failure is not fatal, since
         // plenty of servers ignore it.
         let note = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
-        let _ = self.transport.request(note, &[], 0, timeout, None);
+        let _ = self.transport.notify(note);
         Ok(())
     }
 
@@ -1350,7 +1530,8 @@ fn is_mcp_protocol_wide(code: i64) -> bool {
     // JSON-RPC: parse error, invalid request, invalid params, internal error,
     // and the MCP auth/forbidden family. Method-level codes are deliberately
     // not here.
-    matches!(code, -32700 | -32600 | -32602 | -32603) || (-32099..=-32000).contains(&code) && !matches!(code, -32001 | -32022)
+    matches!(code, -32700 | -32600 | -32602 | -32603)
+        || (-32099..=-32000).contains(&code) && !matches!(code, -32001 | -32022)
 }
 
 /// The newest modern version from a `-32022` payload's `supported` list.
@@ -1389,9 +1570,37 @@ fn parse_tool(value: &Value, server: &str) -> Option<RemoteTool> {
 
 /// The name the model sees. The `mcp__` prefix keeps a remote tool from ever
 /// colliding with a built-in (`bash`, `read`, …), and the server segment makes
-/// the origin readable in a status line.
+/// the origin readable in a status line. The tool segment is sanitised to the
+/// character set providers accept for function names; an MCP name may legally
+/// contain dots, spaces or slashes.
 pub(crate) fn exposed_name(server: &str, tool: &str) -> String {
-    format!("mcp__{server}__{tool}")
+    format!("mcp__{server}__{}", sanitize_tool(tool))
+}
+
+fn sanitize_tool(tool: &str) -> String {
+    let mut out: String = tool
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    // A name that starts with a digit is rejected by some providers too.
+    if out
+        .chars()
+        .next()
+        .map(|c| c.is_ascii_digit())
+        .unwrap_or(false)
+    {
+        out.insert(0, '_');
+    }
+    if out.is_empty() {
+        out.push('_');
+    }
+    out
 }
 
 /// Split an exposed name back into (server, tool). Only the first separator
@@ -1519,6 +1728,8 @@ impl Pool {
         let mut by_name = HashMap::new();
         let mut tools = Vec::new();
         let mut dropped = 0usize;
+        let mut used: HashSet<String> = HashSet::new();
+        let max = env_secs("THEGAN_MCP_MAX_TOOLS", DEFAULT_MAX_TOOLS as u64) as usize;
         // Connect in declaration order so log lines and the tool cap are
         // deterministic.
         for spec in &specs {
@@ -1555,8 +1766,29 @@ impl Pool {
                 session,
                 broken: false,
             };
+            // The cap is per server: one chatty server must not starve the
+            // ones configured after it.
+            let mut accepted = 0usize;
             for tool in &listed {
-                let description = tool_description(tool, spec, client.session.server_info.as_deref());
+                if accepted >= max {
+                    dropped += 1;
+                    continue;
+                }
+                if !used.insert(tool.exposed.clone()) {
+                    // Two servers (or two tool names that sanitise to the
+                    // same thing) must never produce one ambiguous name.
+                    crate::error!(
+                        "mcp: {} tool {:?} collides with an already registered name {:?}; skipped",
+                        spec.name,
+                        tool.name,
+                        tool.exposed
+                    );
+                    dropped += 1;
+                    continue;
+                }
+                accepted += 1;
+                let description =
+                    tool_description(tool, spec, client.session.server_info.as_deref());
                 tools.push(ToolInfo {
                     spec: json!({
                         "type": "function",
@@ -1579,11 +1811,6 @@ impl Pool {
                 .unwrap_or("")
                 .to_string()
         });
-        let max = env_secs("THEGAN_MCP_MAX_TOOLS", DEFAULT_MAX_TOOLS as u64) as usize;
-        if tools.len() > max {
-            dropped = tools.len() - max;
-            tools.truncate(max);
-        }
         Pool {
             specs: specs.into_iter().map(|s| (s.name.clone(), s)).collect(),
             clients: Mutex::new(by_name),
@@ -1597,9 +1824,8 @@ impl Pool {
     pub(crate) fn report(&self) {
         if self.dropped > 0 {
             crate::info!(
-                "mcp: {} of {} tools dropped by THEGAN_MCP_MAX_TOOLS={}",
+                "mcp: {} tool(s) dropped (THEGAN_MCP_MAX_TOOLS={}, collisions)",
                 self.dropped,
-                self.tools.len() + self.dropped,
                 env_secs("THEGAN_MCP_MAX_TOOLS", DEFAULT_MAX_TOOLS as u64)
             );
         }
@@ -1617,7 +1843,11 @@ impl Pool {
 
     /// Route a call to the owning server and render the outcome for the model.
     pub(crate) fn call(&self, exposed: &str, args: &Value, cancel: &AtomicBool) -> String {
-        let Some(info) = self.tools.iter().find(|t| t.spec["function"]["name"] == exposed) else {
+        let Some(info) = self
+            .tools
+            .iter()
+            .find(|t| t.spec["function"]["name"] == exposed)
+        else {
             return format!("error: no MCP server offers {exposed:?}");
         };
         let server = info.server.clone();
@@ -1664,7 +1894,12 @@ impl Pool {
                 CANCELLED.to_string()
             }
             Err(e) => {
-                client.broken = true;
+                // A JSON-RPC error is a complete, in-order answer: the session
+                // is healthy and the model is meant to see the error. Only
+                // transport-level failures leave the stream in doubt.
+                if rpc_code(&e).is_none() {
+                    client.broken = true;
+                }
                 format!("error: mcp {server}: {e}")
             }
         }
@@ -1727,6 +1962,14 @@ pub(crate) fn parse_args(raw: &str) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `std::env` is process-global; the tests that mutate it must not run
+    /// concurrently or they observe each other's values.
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    fn env_lock() -> MutexGuard<'static, ()> {
+        ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+    }
 
     fn spec(name: &str) -> ServerSpec {
         ServerSpec::parse(&format!("{name}=stdio:true")).unwrap()
@@ -1823,13 +2066,85 @@ mod tests {
     #[test]
     fn exposed_names_round_trip() {
         assert_eq!(exposed_name("fixture", "echo"), "mcp__fixture__echo");
-        assert_eq!(split_exposed("mcp__fixture__echo"), Some(("fixture", "echo")));
+        assert_eq!(
+            split_exposed("mcp__fixture__echo"),
+            Some(("fixture", "echo"))
+        );
         // A tool name may itself contain the separator; only the first split
         // after the prefix is structural.
         assert_eq!(split_exposed("mcp__srv__a__b"), Some(("srv", "a__b")));
         assert_eq!(split_exposed("bash"), None);
         assert_eq!(split_exposed("mcp__x__"), None);
         assert_eq!(split_exposed("mcp____y"), None);
+    }
+
+    #[test]
+    fn exposed_names_are_provider_safe_and_unique() {
+        // MCP names may contain characters providers reject in function names.
+        assert_eq!(exposed_name("srv", "foo.bar baz"), "mcp__srv__foo_bar_baz");
+        assert_eq!(exposed_name("srv", "a/b"), "mcp__srv__a_b");
+        assert_eq!(exposed_name("srv", "9lives"), "mcp__srv___9lives");
+        // The old scheme collided: `a__b` + `c` vs `a` + `b__c`. Server names
+        // may no longer contain `__`, and tool names are sanitised, so the
+        // mapping is injective for legal server names.
+        assert!(ServerSpec::parse("a__b=stdio:x").is_err());
+        assert_ne!(exposed_name("a", "b__c"), exposed_name("a", "b_c"));
+    }
+
+    #[test]
+    fn split_servers_honours_quotes() {
+        // A quoted `;` belongs to the command, not to the server list.
+        let v = split_servers("a=stdio:python x.py --sep ';' ; b=stdio:true").unwrap();
+        assert_eq!(v, vec!["a=stdio:python x.py --sep ';'", "b=stdio:true"]);
+        let v = split_servers("a=stdio:'/opt/my dir/mcp' ; b=http://h/mcp").unwrap();
+        assert_eq!(v, vec!["a=stdio:'/opt/my dir/mcp'", "b=http://h/mcp"]);
+        // Escaped separators outside quotes stay literal too.
+        let v = split_servers(r"a=stdio:x a\;b; b=stdio:y").unwrap();
+        assert_eq!(v, vec![r"a=stdio:x a\;b", "b=stdio:y"]);
+        assert!(split_servers("a=stdio:'unterminated").is_err());
+    }
+
+    #[test]
+    fn connect_timeout_is_not_derived_from_call_timeout() {
+        let _guard = env_lock();
+        std::env::set_var("THEGAN_MCP_CONNECT_TIMEOUT", "20");
+        std::env::set_var("THEGAN_MCP_TIMEOUT_SLOW", "300");
+        std::env::set_var("THEGAN_MCP_SERVERS", "slow=stdio:x");
+        let spec = ServerSpec::from_env().unwrap().remove(0);
+        assert_eq!(spec.timeout, Some(Duration::from_secs(300)));
+        assert_eq!(spec.connect_timeout(), Duration::from_secs(20));
+        std::env::remove_var("THEGAN_MCP_CONNECT_TIMEOUT");
+        std::env::remove_var("THEGAN_MCP_TIMEOUT_SLOW");
+        std::env::remove_var("THEGAN_MCP_SERVERS");
+    }
+
+    #[test]
+    fn rpc_and_http_errors_are_tagged_separately() {
+        let rpc = rpc_error(-32602, "Invalid params".into(), None);
+        assert_eq!(rpc_code(&rpc), Some(-32602));
+        assert_eq!(http_code(&rpc), None);
+
+        let http = http_error(400, "HTTP 400: nope".into());
+        assert_eq!(http_code(&http), Some(400));
+        assert_eq!(rpc_code(&http), None);
+        assert_eq!(http_code("connection refused"), None);
+    }
+
+    #[test]
+    fn notify_does_not_wait_for_a_reply() {
+        // `cat` echoes stdin to stdout. If notify waited for a reply it would
+        // block until the timeout, because the echoed notification carries no
+        // id we would ever match.
+        let transport = StdioTransport::spawn("cat", &[]).unwrap();
+        let start = Instant::now();
+        transport
+            .notify(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}))
+            .unwrap();
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "notify blocked for {:?}",
+            start.elapsed()
+        );
     }
 
     #[test]
@@ -1919,10 +2234,14 @@ mod tests {
     #[test]
     fn legacy_denylist_matches_the_reference_policy() {
         // The codes that mean "legacy server, handshake instead".
-        for code in [-32601, -32001, HTTP_BAD_REQUEST] {
+        for code in [-32601, -32001] {
             assert!(!is_mcp_protocol_wide(code), "{code} must fall back");
         }
         assert!(!is_mcp_protocol_wide(-32022), "-32022 has its own branch");
+        // A bare HTTP rejection is tagged separately from a JSON-RPC error
+        // and is handled by the connect policy's own branch.
+        assert!(http_code(&http_error(400, "HTTP 400".into())).is_some());
+        assert_eq!(rpc_code(&http_error(400, "HTTP 400".into())), None);
         // Auth/forbidden and malformed requests are verdicts on us, not era.
         for code in [-32021, -32700, -32600] {
             assert!(is_mcp_protocol_wide(code), "{code} must not fall back");
@@ -2026,13 +2345,35 @@ mod tests {
 
     #[test]
     fn parses_sse_frames() {
-        let frame = ": keepalive\nevent: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}";
+        let frame =
+            ": keepalive\nevent: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{}}";
         assert_eq!(parse_sse_frame(frame).unwrap()["id"], 1);
         // Multi-line data is concatenated, as the SSE spec requires.
         let frame = "data: {\"jsonrpc\":\"2.0\",\ndata: \"id\":2,\"result\":{}}";
         assert_eq!(parse_sse_frame(frame).unwrap()["id"], 2);
         assert!(parse_sse_frame(": only a comment").is_none());
         assert!(parse_sse_frame("data: not json").is_none());
+    }
+
+    #[test]
+    fn sse_stream_skips_notifications_and_foreign_ids() {
+        // A logging notification before the reply is ordinary on a
+        // streamable-HTTP stream; it must not abort the wait.
+        let note = b"event: message\ndata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/message\",\"params\":{}}";
+        assert!(reply_from_frame(note, Some(1)).unwrap().is_none());
+
+        let foreign = b"data: {\"jsonrpc\":\"2.0\",\"id\":99,\"result\":{}}";
+        assert!(reply_from_frame(foreign, Some(1)).unwrap().is_none());
+
+        let ours = b"data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"ok\":true}}";
+        assert_eq!(
+            reply_from_frame(ours, Some(1)).unwrap(),
+            Some(json!({"ok": true}))
+        );
+
+        // A frame that is addressed to us but malformed is still an error.
+        let bad = b"data: {\"jsonrpc\":\"2.0\",\"id\":1}";
+        assert!(reply_from_frame(bad, Some(1)).is_err());
     }
 
     #[test]
@@ -2050,7 +2391,9 @@ mod tests {
         assert_eq!(rpc_code(&e), Some(-32601));
 
         let reply: RpcReply = serde_json::from_value(json!({"jsonrpc": "2.0", "id": 1})).unwrap();
-        assert!(finish(reply).unwrap_err().contains("neither result nor error"));
+        assert!(finish(reply)
+            .unwrap_err()
+            .contains("neither result nor error"));
     }
 
     #[test]
@@ -2104,7 +2447,9 @@ mod tests {
             "{\"jsonrpc\":\"2.0\",\"id\":99,\"result\":{\"wrong\":true}}\n",
             "{\"jsonrpc\":\"2.0\",\"id\":5,\"result\":{\"right\":true}}\n"
         );
-        let reader = Reader::new(BufReader::new(std::io::Cursor::new(input.as_bytes().to_vec())));
+        let reader = Reader::new(BufReader::new(std::io::Cursor::new(
+            input.as_bytes().to_vec(),
+        )));
         match reader.wait(5, Duration::from_secs(2), None).unwrap() {
             Waited::Reply(v) => assert_eq!(v, json!({"right": true})),
             Waited::Cancelled => panic!("unexpected cancellation"),
@@ -2122,10 +2467,7 @@ mod tests {
     fn reader_honours_cancel() {
         // Nothing will ever be sent: only cancellation can end this wait.
         let (_tx, rx) = mpsc::channel::<ReaderEvent>();
-        let reader = Reader {
-            rx,
-            handle: None,
-        };
+        let reader = Reader { rx, handle: None };
         let cancel = AtomicBool::new(true);
         match reader
             .wait(1, Duration::from_secs(30), Some(&cancel))
@@ -2139,10 +2481,7 @@ mod tests {
     #[test]
     fn reader_times_out_without_cancel() {
         let (_tx, rx) = mpsc::channel::<ReaderEvent>();
-        let reader = Reader {
-            rx,
-            handle: None,
-        };
+        let reader = Reader { rx, handle: None };
         let e = reader
             .wait(1, Duration::from_millis(150), None)
             .unwrap_err();
@@ -2151,6 +2490,7 @@ mod tests {
 
     #[test]
     fn parses_semicolon_separated_servers_from_env() {
+        let _guard = env_lock();
         std::env::set_var(
             "THEGAN_MCP_SERVERS",
             "a=stdio:echo hi; b=http:http://127.0.0.1:9/mcp; ",
@@ -2164,6 +2504,7 @@ mod tests {
 
     #[test]
     fn rejects_duplicate_server_names() {
+        let _guard = env_lock();
         std::env::set_var("THEGAN_MCP_SERVERS", "a=stdio:x; a=stdio:y");
         let e = ServerSpec::from_env().unwrap_err();
         assert!(e.contains("duplicate"), "{e}");
@@ -2172,6 +2513,7 @@ mod tests {
 
     #[test]
     fn no_servers_configured_is_not_an_error() {
+        let _guard = env_lock();
         std::env::remove_var("THEGAN_MCP_SERVERS");
         assert!(ServerSpec::from_env().unwrap().is_empty());
         assert!(Pool::from_env().is_none());
@@ -2179,6 +2521,7 @@ mod tests {
 
     #[test]
     fn per_server_timeout_from_env() {
+        let _guard = env_lock();
         std::env::set_var("THEGAN_MCP_TIMEOUT_MY_SRV", "7");
         std::env::set_var("THEGAN_MCP_SERVERS", "my-srv=stdio:x");
         let specs = ServerSpec::from_env().unwrap();
@@ -2224,7 +2567,10 @@ mod tests {
         let spec = spec("fx");
         let t = tool("echo", "fx");
         let d = tool_description(&t, &spec, Some("thegan-mcp-fixture"));
-        assert!(d.starts_with("MCP tool 'echo' on server 'fx' (thegan-mcp-fixture)."), "{d}");
+        assert!(
+            d.starts_with("MCP tool 'echo' on server 'fx' (thegan-mcp-fixture)."),
+            "{d}"
+        );
 
         let mut t2 = tool("described", "fx");
         t2.description = "  Do a thing.  ".into();
