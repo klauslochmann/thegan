@@ -189,9 +189,9 @@ memory at the same moments — both cheap, both bounded.
 | `THEGAN_PROVIDER` | Key env var | Endpoint | Example model |
 | --- | --- | --- | --- |
 | `openrouter` (default) | `OPENROUTER_API_KEY` | `openrouter.ai/api/v1/chat/completions` | `deepseek/deepseek-v4.1-flash` |
-| `openai` | `OPENAI_API_KEY` | `api.openai.com/v1/chat/completions` | `gpt-4o-mini` |
-| `anthropic` | `ANTHROPIC_API_KEY` | `api.anthropic.com/v1/messages` | `claude-sonnet-4-6` |
-| `google` | `GOOGLE_API_KEY` or `GEMINI_API_KEY` | `generativelanguage.googleapis.com/v1beta` | `gemini-2.5-flash` |
+| `openai` | `OPENAI_API_KEY` | `api.openai.com/v1/chat/completions` | `gpt-6-luna` |
+| `anthropic` | `ANTHROPIC_API_KEY` | `api.anthropic.com/v1/messages` | `claude-sonnet-5-5` |
+| `google` | `GOOGLE_API_KEY` or `GEMINI_API_KEY` | `generativelanguage.googleapis.com/v1beta` | `gemini-3.8-flash` |
 
 The agent speaks one internal shape (OpenAI-style messages plus function
 tools); each vendor's request, response and streaming format is translated in

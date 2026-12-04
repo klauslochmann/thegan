@@ -221,9 +221,9 @@ thegan: env template written to ~/.config/thegan/env.example
 <p class="sub">One internal shape, four vendor APIs. Set <code>THEGAN_PROVIDER</code> and that vendor's key — tool calling, streaming and the status footer behave the same for all of them. The default is OpenRouter, so nothing changes if you do nothing.</p>
 <div class="tblwrap"><table><thead><tr><th><code>THEGAN_PROVIDER</code></th><th>Key environment variable</th><th>Example model</th></tr></thead><tbody>
 <tr><td><code>openrouter</code> (default)</td><td><code>OPENROUTER_API_KEY</code></td><td><code>deepseek/deepseek-v4.1-flash</code></td></tr>
-<tr><td><code>openai</code></td><td><code>OPENAI_API_KEY</code></td><td><code>gpt-4o-mini</code></td></tr>
-<tr><td><code>anthropic</code></td><td><code>ANTHROPIC_API_KEY</code></td><td><code>claude-sonnet-4-6</code></td></tr>
-<tr><td><code>google</code></td><td><code>GOOGLE_API_KEY</code> or <code>GEMINI_API_KEY</code></td><td><code>gemini-2.5-flash</code></td></tr>
+<tr><td><code>openai</code></td><td><code>OPENAI_API_KEY</code></td><td><code>gpt-6-luna</code></td></tr>
+<tr><td><code>anthropic</code></td><td><code>ANTHROPIC_API_KEY</code></td><td><code>claude-sonnet-5-5</code></td></tr>
+<tr><td><code>google</code></td><td><code>GOOGLE_API_KEY</code> or <code>GEMINI_API_KEY</code></td><td><code>gemini-3.8-flash</code></td></tr>
 </tbody></table></div>
 <p style="margin-top:18px;color:var(--mut)">Set the model with <code>THEGAN_MODEL</code> using the vendor's own model id. Only OpenRouter reports a per-request cost; for the others the footer's <code>$</code> figure needs <code>THEGAN_PRICE_IN</code>/<code>THEGAN_PRICE_OUT</code>. Endpoints can be redirected with <code>THEGAN_OPENROUTER_URL</code>, <code>THEGAN_OPENAI_URL</code>, <code>THEGAN_ANTHROPIC_URL</code> or <code>THEGAN_GOOGLE_URL</code>.</p></div></section>
 
@@ -324,7 +324,7 @@ thegan --version                     # print the version</pre>
 <p>Thegan talks to four vendors through one internal message format. Choose with <code>THEGAN_PROVIDER</code> (<code>openrouter</code> — the default — <code>openai</code>, <code>anthropic</code> or <code>google</code>) and set that vendor's API key. Tool calling, streaming replies and the status footer work identically for all four; the agent loop never has to know which vendor it is talking to.</p>
 <pre>THEGAN_PROVIDER=anthropic
 ANTHROPIC_API_KEY=sk-ant-…
-THEGAN_MODEL=claude-sonnet-4-6</pre>
+THEGAN_MODEL=claude-sonnet-5-5</pre>
 <p>Use the vendor's own model id in <code>THEGAN_MODEL</code>. Anthropic requires a token cap — <code>THEGAN_MAX_TOKENS</code>, default 4096. Only OpenRouter reports a per-request cost; for the others, set <code>THEGAN_PRICE_IN</code>/<code>THEGAN_PRICE_OUT</code> if you want the footer's cost figure.</p>
 <h2 id="config">Configuration</h2>
 <div class="tblwrap"><table class="cfg"><thead><tr><th>Variable</th><th>Req.</th><th>Default</th><th>Meaning</th></tr></thead><tbody>{rows}</tbody></table></div>
