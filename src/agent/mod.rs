@@ -267,12 +267,17 @@ impl Agent {
             Some(calls) if !calls.is_empty() => {
                 self.history.push(msg);
                 for call in &calls {
+                    // Telegram shows the raw label; the log line is a readable
+                    // summary (tool name plus its most telling argument).
                     let label = format!(
                         "{} {}",
                         call.function.name,
                         crate::log::snippet(&call.function.arguments, 120)
                     );
-                    crate::info!("→ {label}");
+                    crate::info!(
+                        "→ {}",
+                        tool_activity(&call.function.name, &call.function.arguments)
+                    );
                     on_tool(&label);
                     let result =
                         self.call_tool(&call.function.name, &call.function.arguments, cancel);
@@ -566,6 +571,23 @@ pub(crate) fn split_model(entry: &str, default: Api) -> (&str, Api) {
         }
     }
     (entry.trim(), default)
+}
+
+/// Human-readable one-line tool activity for logs and the CLI: the tool name
+/// plus its most telling argument (a shell command, path or query) instead of
+/// raw JSON. The Telegram status still uses the compact raw label.
+fn tool_activity(name: &str, args_json: &str) -> String {
+    let arg = serde_json::from_str::<Value>(args_json).ok().and_then(|v| {
+        let obj = v.as_object()?;
+        ["command", "path", "query", "pattern", "content", "text", "url"]
+            .iter()
+            .find_map(|k| obj.get(*k).and_then(|x| x.as_str()))
+            .map(str::to_string)
+    });
+    match arg {
+        Some(s) if !s.is_empty() => format!("{name}: {}", crate::log::snippet(&s, 100)),
+        _ => format!("{name} {}", crate::log::snippet(args_json, 100)),
+    }
 }
 
 /// True when the most recent user message carries inline images.

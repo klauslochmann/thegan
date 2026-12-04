@@ -118,6 +118,9 @@ pub async fn run(mut agent: Agent, cfg: Config) -> Result<(), String> {
         if interactive {
             print!("you> ");
             let _ = io::stdout().flush();
+            // stdout is mid-line until the user presses Enter; keep any stderr
+            // line (tool activity) off the prompt line.
+            crate::log::stdout_open(true);
         }
         input.clear();
         let read = stdin
@@ -126,6 +129,7 @@ pub async fn run(mut agent: Agent, cfg: Config) -> Result<(), String> {
         if read == 0 {
             break;
         }
+        crate::log::stdout_open(false);
         let line = input.trim();
         if line.is_empty() {
             continue;
@@ -261,6 +265,7 @@ pub async fn run(mut agent: Agent, cfg: Config) -> Result<(), String> {
                     s.push_str(delta);
                     print!("{delta}");
                     let _ = io::stdout().flush();
+                    crate::log::stdout_open(!delta.ends_with('\n'));
                 },
                 |_| {},
                 &cancel,
@@ -271,6 +276,7 @@ pub async fn run(mut agent: Agent, cfg: Config) -> Result<(), String> {
         if !streamed.is_empty() && !streamed.ends_with('\n') {
             println!();
         }
+        crate::log::stdout_open(false);
 
         match result {
             Ok(reply) => {
@@ -283,9 +289,9 @@ pub async fn run(mut agent: Agent, cfg: Config) -> Result<(), String> {
                 }
                 if let Some(stats) = agent.last_stats() {
                     if let Some(footer) =
-                        status::status_footer(stats, &agent.provider_label(), &cfg)
+                        status::cli_footer(stats, &agent.provider_label(), &cfg)
                     {
-                        eprintln!("{footer}");
+                        eprintln!("\n{footer}");
                     }
                 }
                 for (facts, usage) in agent.take_completed_distillations() {

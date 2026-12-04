@@ -6,7 +6,27 @@
 //! - `info` (default) — messages in, tool calls, replies, compaction
 //! - `debug` — plus per-turn token usage and tool result sizes
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
+
+/// True while stdout is mid-line — a streamed CLI answer without a trailing
+/// newline. The next stderr line then starts on a fresh line instead of
+/// gluing onto the answer (`...answer?thegan: ...`). The Telegram service never
+/// writes stdout, so this stays `false` there.
+static STDOUT_OPEN: AtomicBool = AtomicBool::new(false);
+
+/// Record whether stdout is currently mid-line. Call with `true` after writing
+/// a chunk that did not end in a newline, `false` once a line is complete.
+pub fn stdout_open(open: bool) {
+    STDOUT_OPEN.store(open, Ordering::Relaxed);
+}
+
+/// Start a stderr line cleanly: if stdout is mid-line, terminate it first.
+pub fn fresh_stderr_line() {
+    if STDOUT_OPEN.swap(false, Ordering::Relaxed) {
+        eprintln!();
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Level {
@@ -26,17 +46,20 @@ fn level() -> Level {
 
 pub fn info(args: std::fmt::Arguments<'_>) {
     if level() >= Level::Info {
+        fresh_stderr_line();
         eprintln!("thegan: {args}");
     }
 }
 
 pub fn debug(args: std::fmt::Arguments<'_>) {
     if level() >= Level::Debug {
+        fresh_stderr_line();
         eprintln!("thegan: · {args}");
     }
 }
 
 pub fn error(args: std::fmt::Arguments<'_>) {
+    fresh_stderr_line();
     eprintln!("thegan: ! {args}");
 }
 

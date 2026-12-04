@@ -26,10 +26,7 @@ pub(crate) fn status_footer(
     provider: &str,
     cfg: &Config,
 ) -> Option<String> {
-    if matches!(
-        env::var("THEGAN_STATUS").as_deref(),
-        Ok("off") | Ok("0") | Ok("false") | Ok("no")
-    ) {
+    if status_disabled() {
         return None;
     }
     let budget = cfg.compact_threshold.max(1);
@@ -54,6 +51,43 @@ pub(crate) fn status_footer(
     Some(format!("{} {}\n{}", provider, stats.model, line))
 }
 
+/// Single-line footer for the interactive CLI. The Telegram service keeps the
+/// two-line [`status_footer`]; a compact `·`-joined line keeps the terminal
+/// readable next to a streamed answer.
+pub(crate) fn cli_footer(
+    stats: &crate::agent::TurnStats,
+    provider: &str,
+    cfg: &Config,
+) -> Option<String> {
+    if status_disabled() {
+        return None;
+    }
+    let budget = cfg.compact_threshold.max(1);
+    Some(format!(
+        "{provider}/{} · {} · {}/{} · {:.1}s · {} call{} · {}",
+        stats.model,
+        hostname(),
+        fmt_tokens(stats.context_tokens),
+        fmt_tokens(budget),
+        stats.elapsed_ms as f64 / 1000.0,
+        stats.calls,
+        if stats.calls == 1 { "" } else { "s" },
+        cost_value(
+            stats.cost_known.then_some(stats.cost),
+            stats.prompt_tokens,
+            stats.completion_tokens,
+        ),
+    ))
+}
+
+/// Is the status footer switched off (`THEGAN_STATUS=off`)?
+fn status_disabled() -> bool {
+    matches!(
+        env::var("THEGAN_STATUS").as_deref(),
+        Ok("off") | Ok("0") | Ok("false") | Ok("no")
+    )
+}
+
 /// Compact token counts: 812, 12.3k, 1.2m.
 fn fmt_tokens(n: u64) -> String {
     match n {
@@ -72,12 +106,21 @@ fn fmt_tokens(n: u64) -> String {
 ///
 /// An unpriced model can therefore never look free.
 pub(crate) fn cost_field(cost: Option<f64>, prompt_tokens: u64, completion_tokens: u64) -> String {
+    format!(
+        " | {}",
+        cost_value(cost, prompt_tokens, completion_tokens)
+    )
+}
+
+/// The cost value without the leading separator, so the CLI footer can join it
+/// with `·` like the other fields. Same rules as [`cost_field`].
+pub(crate) fn cost_value(cost: Option<f64>, prompt_tokens: u64, completion_tokens: u64) -> String {
     match cost {
-        Some(c) if c >= 0.01 => format!(" | ${c:.4}"),
-        Some(c) if c > 0.0 => format!(" | ${c:.6}"),
-        Some(_) => " | $0.0000".to_string(),
-        None if prompt_tokens == 0 && completion_tokens == 0 => " | n/a".to_string(),
-        None => " | unknown".to_string(),
+        Some(c) if c >= 0.01 => format!("${c:.4}"),
+        Some(c) if c > 0.0 => format!("${c:.6}"),
+        Some(_) => "$0.0000".to_string(),
+        None if prompt_tokens == 0 && completion_tokens == 0 => "n/a".to_string(),
+        None => "unknown".to_string(),
     }
 }
 

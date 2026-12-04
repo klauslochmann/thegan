@@ -563,7 +563,7 @@ impl Provider {
                 );
             }
         }
-        crate::info!(
+        crate::debug!(
             "llm_cost provider={} model={} prompt_tokens={} completion_tokens={} total_tokens={} cost_usd={:.8}",
             self.label(),
             self.model,
