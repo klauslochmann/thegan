@@ -433,6 +433,12 @@ server, and `THEGAN_MCP_CONNECT_TIMEOUT` (20 s) for the connect/handshake. At
 most `THEGAN_MCP_MAX_TOOLS` (64) tools are accepted from one server; the rest
 are reported and skipped.
 
+Set `THEGAN_MCP_SERVERS` in the environment *file* (the systemd
+`EnvironmentFile`, e.g. `~/.config/thegan/env`). Do not `source` that file in a
+shell: `;` separates servers, and a shell reads it as a command separator, so
+only the first server would survive. If you set the variable directly in a
+shell, quote the whole value (`THEGAN_MCP_SERVERS='a=...;b=...'`).
+
 Tools, not resources, prompts or sampling: the client speaks `tools/list` and
 `tools/call` and deliberately leaves the rest of the protocol alone.
 
