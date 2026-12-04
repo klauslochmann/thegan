@@ -75,6 +75,9 @@ Rules:
 - Answer in the user's language.
 - Show file paths clearly when you touch files."#;
 
+/// System prompt for the local CLI: identical rules, but no Telegram framing.
+pub const CLI_SYSTEM_PROMPT: &str = DEFAULT_SYSTEM_PROMPT;
+
 #[derive(Debug, Clone)]
 pub struct Config {
     pub telegram_token: String,
@@ -146,16 +149,32 @@ pub struct MemoryConfig {
 }
 
 impl Config {
+    /// Full Telegram configuration: token and chat are required. Used by
+    /// `--serve`, `--curate` and `--check`, which cannot work without them.
     pub fn from_env() -> Result<Self, String> {
+        Self::from_env_mode(true)
+    }
+
+    /// Local-only configuration: provider key and model, no Telegram. This is
+    /// the default CLI, where Telegram must stay completely out of the way.
+    pub fn from_env_cli() -> Result<Self, String> {
+        Self::from_env_mode(false)
+    }
+
+    fn from_env_mode(telegram: bool) -> Result<Self, String> {
         // Collect every missing required setting into one error, so a fresh
         // install learns about all of them at once instead of one per start.
         let mut problems: Vec<String> = Vec::new();
-        let telegram_token = match env::var("TELEGRAM_TOKEN") {
-            Ok(v) if !v.trim().is_empty() => v,
-            _ => {
-                problems.push("TELEGRAM_TOKEN is not set".to_string());
-                String::new()
+        let telegram_token = if telegram {
+            match env::var("TELEGRAM_TOKEN") {
+                Ok(v) if !v.trim().is_empty() => v,
+                _ => {
+                    problems.push("TELEGRAM_TOKEN is not set".to_string());
+                    String::new()
+                }
             }
+        } else {
+            String::new()
         };
         let env_api = crate::agent::Api::from_env()?;
         let env_key = match env_api.api_key() {
@@ -212,12 +231,16 @@ impl Config {
             models.push(format!("{}:{model}", api.label()));
         }
 
-        let allowed_chat = match allowed_chat() {
-            Ok(c) => c,
-            Err(e) => {
-                problems.push(e);
-                None
+        let allowed_chat = if telegram {
+            match allowed_chat() {
+                Ok(c) => c,
+                Err(e) => {
+                    problems.push(e);
+                    None
+                }
             }
+        } else {
+            None
         };
         if !problems.is_empty() {
             return Err(format!(
@@ -235,8 +258,23 @@ impl Config {
             model,
             models,
             allowed_chat,
-            system_prompt: env::var("THEGAN_PROMPT")
-                .unwrap_or_else(|_| DEFAULT_SYSTEM_PROMPT.to_string()),
+            system_prompt: env::var("THEGAN_PROMPT").unwrap_or_else(|_| {
+                if telegram {
+                    DEFAULT_SYSTEM_PROMPT.to_string()
+                } else {
+                    CLI_SYSTEM_PROMPT
+                        .replacen(
+                            "You talk to the user over Telegram.",
+                            "You talk to the user in a local terminal (CLI); Telegram is not connected.",
+                            1,
+                        )
+                        .replacen(
+                            "This is a chat: short plain-text answers, no markdown tables.",
+                            "This is a terminal: short plain-text answers, no markdown tables.",
+                            1,
+                        )
+                }
+            }),
             max_turns: (env_usize("THEGAN_MAX_TURNS", 50) as u32).max(1),
             compact_threshold: (env_usize("THEGAN_COMPACT_AT", 100_000) as u64).max(1),
             utility_model: env::var("THEGAN_UTILITY_MODEL")

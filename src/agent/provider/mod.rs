@@ -5,8 +5,8 @@
 //! translates the response back, so the agent loop never has to know which
 //! vendor it is talking to.
 //!
-//! Two entry points: a blocking `complete` (used by compaction, distillation and
-//! `--once`) and a streaming `stream_complete` used by the Telegram loop.
+//! Two entry points: a blocking `complete` (used by compaction and distillation) and a
+//! streaming `stream_complete` used by the interactive loops.
 
 mod anthropic;
 mod google;
@@ -22,8 +22,8 @@ use anthropic::Anthropic;
 use google::Google;
 use openai::OpenAi;
 
-/// Overall deadline for a non-streaming request (compaction, distillation, the
-/// `--once` path). Override with `THEGAN_HTTP_TIMEOUT` (seconds).
+/// Overall deadline for a non-streaming request (compaction and
+/// distillation). Override with `THEGAN_HTTP_TIMEOUT` (seconds).
 const DEFAULT_HTTP_TIMEOUT: u64 = 120;
 /// How long a streaming response may go without a single byte before we give
 /// up. A stalled stream must never wedge the whole bot. Override with

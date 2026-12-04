@@ -1,9 +1,9 @@
 [package]
 name = "thegan"
-version = "0.5.4"
+version = "0.6.0"
 edition = "2021"
 rust-version = "1.89"
-description = "A minimal, Telegram-only agent in Rust. Own agent loop, few dependencies, systemd for background work."
+description = "A minimal local CLI and Telegram agent in Rust. Own agent loop, few dependencies, systemd for background work."
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/klauslochmann/thegan"
 readme = "README.md"

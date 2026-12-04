@@ -156,60 +156,7 @@ impl Agent {
         }
     }
 
-    /// Run one user turn to completion: model -> tools -> model -> ... -> text.
-    pub async fn run_turn(&mut self, user_input: &str) -> Result<String, String> {
-        self.refresh_memory();
-        self.last = None;
-        self.history.push(Message::user(user_input));
-        let specs = self.specs();
-        let cancel = AtomicBool::new(false);
-        let started = Instant::now();
-        let mut stats = TurnStats {
-            model: self.cfg.model.clone(),
-            ..Default::default()
-        };
-
-        // Hysteresis: one compaction per user turn, a second only if the
-        // context grows another half-budget past the threshold. Without this,
-        // a kept tail that alone exceeds the budget forces a summary call on
-        // every model call (thrashing) until the turn watchdog kills the turn.
-        let mut compacted = false;
-        for turn in 1..=self.cfg.max_turns {
-            let (msg, usage) = self.provider.complete(&self.history, &specs).await?;
-            self.log_usage(turn, usage);
-            stats.calls += 1;
-            stats.context_tokens = usage.prompt_tokens;
-            stats.prompt_tokens += usage.prompt_tokens;
-            stats.completion_tokens += usage.completion_tokens;
-            stats.total_tokens += usage.total_tokens;
-            if let Some(cost) = usage.cost {
-                stats.cost += cost;
-                stats.cost_known = true;
-            }
-
-            stats.tools += msg.tool_calls.as_ref().map(|c| c.len() as u32).unwrap_or(0);
-            stats.elapsed_ms = started.elapsed().as_millis() as u64;
-            self.last = Some(stats.clone());
-            let finished = self.absorb(msg, &mut |_| {}, &cancel);
-            // Compact *after* the assistant message and its tool results are
-            // in the history, so the split never lands inside a tool exchange,
-            // and a failed compaction can never discard a received answer.
-            // Trigger on prompt tokens (the real context size), not the sum.
-            if self.should_compact(usage.prompt_tokens, compacted) {
-                compacted = true;
-                self.maybe_compact(usage.prompt_tokens, &mut stats).await;
-                stats.elapsed_ms = started.elapsed().as_millis() as u64;
-                self.last = Some(stats.clone());
-            }
-            if let Some(result) = finished {
-                return Ok(result);
-            }
-        }
-
-        Err(self.exhausted())
-    }
-
-    /// Like [`run_turn`], but forwards text deltas to `on_text` and a short
+    /// Run one user turn, forwarding text deltas to `on_text` and a short
     /// label for every tool call ("bash …", "read …") to `on_tool`, as they
     /// happen — the Telegram layer uses it to show what is running. `cancel`
     /// lets a `/stop` interrupt the turn at the next await point.
@@ -252,7 +199,7 @@ impl Agent {
 
         for turn in 1..=self.cfg.max_turns {
             if cancel.load(Ordering::Relaxed) {
-                return Err(crate::telegram::STOPPED.into());
+                return Err(crate::status::STOPPED.into());
             }
             let (msg, usage) = loop {
                 match self

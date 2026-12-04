@@ -1,6 +1,6 @@
 # Thegan
 
-Your own AI agent on a Raspberry Pi, controlled through Telegram.
+Your own AI agent on a Raspberry Pi, controlled through a local CLI or Telegram.
 
 ![Thegan running on an OpenWrt router: a Telegram request, one shell tool call and a cost footer](https://raw.githubusercontent.com/klauslochmann/thegan/main/site/assets/demo.gif)
 
@@ -33,11 +33,12 @@ On Windows (PowerShell):
 irm https://thegan.klauslochmann.com/install.ps1 | iex
 ```
 
-Then create a Telegram bot with [@BotFather](https://t.me/BotFather), configure
-your bot token, model-provider key and chat ID, and run `thegan --serve`. Your
-chat ID: message [@userinfobot](https://t.me/userinfobot) in Telegram — it
-replies with your numeric id. On Linux the installer also places the systemd
-user unit and an `env.example` template (never overwriting existing files):
+For the Telegram service, create a bot with [@BotFather](https://t.me/BotFather),
+configure your bot token, model-provider key and chat ID, and run
+`thegan --serve`. Your chat ID: message
+[@userinfobot](https://t.me/userinfobot) in Telegram — it replies with your
+numeric id. On Linux the installer also places the systemd user unit and an
+`env.example` template (never overwriting existing files):
 
 ```sh
 systemctl --user daemon-reload
@@ -60,7 +61,8 @@ From Telegram, you can ask Thegan to:
 
 Thegan keeps its memory in two plain files, streams replies into Telegram,
 responds to `/stop` while a turn is running and reports the actual model cost
-at the end of every turn.
+at the end of every turn. A local CLI is available with the same tools and
+memory, without Telegram.
 
 [Documentation](https://thegan.klauslochmann.com/docs.html) · [Releases](https://github.com/klauslochmann/thegan/releases) · [Website](https://thegan.klauslochmann.com/)
 
@@ -81,19 +83,21 @@ helper.
   `serde_json`. No framework, no SDK.
 - **Our own agent loop**, ported from the Pi agent. One turn loop, sequential
   tool calls, a hard `max_turns` cap.
-- **Telegram only.** The whole interface is `getUpdates` long-polling plus
-  `sendMessage`, hand-rolled against the Bot API. It also **receives files**:
-  photos, documents, voice/audio, video and stickers are downloaded via
-  `getFile` and saved under `THEGAN_UPLOAD_DIR`. Images are inlined into the
-  turn as vision content (disable with `THEGAN_VISION=off`) and every
-  attachment's saved path is named in the prompt, so a text-only model can
-  still open it with its own tools. If the model rejects image input, the turn
-  is retried once without the images.
+- **Telegram or a local CLI.** `thegan --serve` runs the Telegram interface:
+  `getUpdates` long-polling plus `sendMessage`, hand-rolled against the Bot
+  API. It also **receives files**: photos, documents, voice/audio, video and
+  stickers are downloaded via `getFile` and saved under `THEGAN_UPLOAD_DIR`.
+  Images are inlined into the turn as vision content (disable with
+  `THEGAN_VISION=off`) and every attachment's saved path is named in the
+  prompt, so a text-only model can still open it with its own tools. If the
+  model rejects image input, the turn is retried once without the images.
+  A bare `thegan` starts the local CLI instead: stdin/stdout, no bot token, no
+  chat ID, no Telegram connection.
 - **No tool permission layer.** Every tool is always enabled, but only the chat
-  in `THEGAN_CHAT` may talk to the bot (startup fails if it is missing or
-  malformed; `THEGAN_ALLOW_ANY=1` opts out). Stale Telegram messages
-  (`THEGAN_MAX_AGE`) are dropped. Run it in a place you
-  trust; do not expose it.
+  in `THEGAN_CHAT` may talk to the Telegram bot (service startup fails if it is
+  missing or malformed; `THEGAN_ALLOW_ANY=1` opts out). Stale Telegram messages
+  (`THEGAN_MAX_AGE`) are dropped. The local CLI is available to whoever can run
+  the binary. Run it in a place you trust; do not expose it.
 - **Capped tool output.** Tool results are trimmed to ~2000 lines / 50 KB and
   `bash` is killed after `THEGAN_BASH_TIMEOUT` seconds (the whole process
   group, so nothing is orphaned), and a turn is force-stopped after
@@ -135,10 +139,10 @@ helper.
   database. See [docs/memory-design.md](docs/memory-design.md).
 - **No sub-agents.**
 - **Background work via systemd, long jobs via `spawn`.** There is no built-in
-  scheduler for arbitrary jobs; timers call the binary in one-shot mode
-  (`thegan --once "<prompt>"`), and the `spawn` tool covers work that must
-  outlive a single turn. The one exception is memory curation, which the
-  running service performs itself (see [Memory](#memory)).
+  scheduler for arbitrary jobs; timers or cron can pipe a prompt into the local
+  CLI, and the `spawn` tool covers work that must outlive a single turn. The one
+  exception is memory curation, which the running service performs itself (see
+  [Memory](#memory)).
 - **Replies stream.** The model's text is edited into the Telegram message as
   it arrives, throttled to about one edit per second; the final answer is
   written in one last edit, converted from Markdown to Telegram HTML (bold, italic, code, links, lists, quotes; tables become monospace blocks; plain text if Telegram rejects it). A "typing…" indicator is refreshed for as long as
@@ -201,7 +205,7 @@ same for all four. Endpoints can be pointed at a proxy or a mock with
 
 | Variable | Required | Default |
 | --- | --- | --- |
-| `TELEGRAM_TOKEN` | yes | — |
+| `TELEGRAM_TOKEN` | for `--serve`/`--curate`/`--check` | — (not read by the local CLI) |
 | `THEGAN_PROVIDER` | no | `openrouter` (`openrouter`/`openai`/`anthropic`/`google`) |
 | `OPENROUTER_API_KEY` | yes for `openrouter` | — |
 | `OPENAI_API_KEY` | yes for `openai` | — |
@@ -210,7 +214,7 @@ same for all four. Endpoints can be pointed at a proxy or a mock with
 | `THEGAN_MODEL` | no | `deepseek/deepseek-v4.1-flash` |
 | `THEGAN_MODELS` | no | — (comma-separated `[provider:]model` entries offered by `/model`; unset means just `THEGAN_MODEL`) |
 | `THEGAN_MAX_TOKENS` | no | `4096` (Anthropic requires it; Gemini uses it when set) |
-| `THEGAN_CHAT` | yes (unless `THEGAN_ALLOW_ANY=1`) | — (a malformed value is a startup error) |
+| `THEGAN_CHAT` | for `--serve`/`--curate`/`--check` (unless `THEGAN_ALLOW_ANY=1`) | — (not read by the local CLI) |
 | `THEGAN_ALLOW_ANY` | no | `0` (`1` lets any chat use the bot — dangerous) |
 | `THEGAN_MAX_AGE` | no | `600` (seconds; older Telegram messages are dropped) |
 | `THEGAN_CURATE_AUTO` | no | `1` (curation updates `core.md` fully automatically; `0` stages `core.candidate.md` for `/approve`) |
@@ -239,7 +243,6 @@ same for all four. Endpoints can be pointed at a proxy or a mock with
 | `THEGAN_VISION` | no | `on` (`off` never inlines images; only the saved path is sent) |
 | `THEGAN_UPLOAD_DIR` | no | `$XDG_DATA_HOME/thegan/uploads` |
 | `THEGAN_MAX_UPLOAD_MB` | no | `20` (attachments larger than this are refused) |
-| `THEGAN_STREAM` | no | — (`1` on `--once` exercises the SSE path) |
 | `THEGAN_API_BASE` | no | — (override the Bot API base, for tests) |
 | `THEGAN_LOG` | no | `info` (`quiet`/`info`/`debug`) |
 | `THEGAN_MEMORY` | no | `core+log` (`off`/`core`/`core+log`) |
@@ -260,11 +263,11 @@ Prebuilt binaries (Linux, macOS and Windows; x86_64, arm64, armv7) are attached 
 
 ## Usage
 ```sh
+# local CLI (default): stdin/stdout, Telegram is not loaded
+thegan
+
 # long-running Telegram listener
 thegan --serve
-
-# one turn, result pushed to THEGAN_CHAT (for systemd timers)
-thegan --once "summarize the last backup log"
 
 # send a message into the history of the running --serve agent
 thegan --send "continue with the previous task"
@@ -272,17 +275,28 @@ thegan --send "continue with the previous task"
 # fold the log + staged proposals into a fresh core profile; the running
 # service already does this, so this is for a manual run or a host without
 # --serve. Exits without a model call when nothing is staged, unless --force.
+# The result is posted to THEGAN_CHAT.
 thegan --curate
 
 # show the command line help
 thegan --help
 
-# validate the configuration without any network call
+# validate the Telegram configuration without any network call
 thegan --check
 
 # print the version
 thegan --version
 ```
+
+The CLI reads prompts from stdin and writes answers to stdout; tool activity,
+logs and the cost footer go to stderr. It accepts `/new`, `/compact`, `/model`,
+`/memory`, `/remember`, `/forget`, `/promote`, `/approve`, `/reject`, `/help`
+and `/exit`. Ctrl-C stops a running turn; at the prompt it exits. On `/exit` or
+EOF the CLI performs the same shutdown distillation as the service, with the
+notice on stderr. Because the CLI uses the same memory directory as the
+service, do not run both against the same `THEGAN_MEMORY_DIR` unless you want
+them to share that memory (the file lock keeps writes safe, but the CLI does
+not share the service's in-RAM history).
 
 Every argument is validated: unknown or surplus flags are rejected with the
 usage text. A stray flag never
@@ -393,10 +407,11 @@ automatically without the images. Attachments larger than `THEGAN_MAX_UPLOAD_MB`
 
 ## systemd
 
-See `contrib/thegan.service` for a user unit and `contrib/thegan-backup.timer`
-for an example one-shot job. Memory curation is built in — the service folds the
-profile itself — so `contrib/thegan-memory.timer` is only needed on a host that
-does not keep `--serve` running.
+See `contrib/thegan.service` for a user unit. Memory curation is built in — the
+service folds the profile itself — so `contrib/thegan-memory.timer` is only
+needed on a host that does not keep `--serve` running. For a local, non-Telegram
+job, pipe a prompt into the CLI (`printf '%s\n' 'summarize the log' | thegan`);
+there is deliberately no one-shot mode and no CLI path that posts to Telegram.
 
 ## Upgrade and uninstall
 
