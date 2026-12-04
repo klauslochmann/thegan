@@ -3,6 +3,7 @@
 mod bash;
 mod edit;
 mod grep;
+pub(crate) mod mcp;
 mod read;
 pub(crate) mod spawn;
 mod web;
@@ -46,15 +47,31 @@ pub struct ToolRegistry {
     /// `<memory dir>/jobs`; passed to the spawn tool so it follows the loaded
     /// configuration instead of re-reading `THEGAN_MEMORY_DIR`.
     jobs_root: std::path::PathBuf,
+    /// External MCP servers (`THEGAN_MCP_SERVERS`), connected once at startup.
+    /// `None` when nothing is configured, which is the default and keeps the
+    /// whole MCP path — and its subprocesses — out of the way.
+    mcp: Option<mcp::Pool>,
 }
 
 impl ToolRegistry {
     pub fn new(jobs_root: std::path::PathBuf) -> Self {
-        ToolRegistry { jobs_root }
+        let mcp = mcp::Pool::from_env();
+        if let Some(pool) = &mcp {
+            pool.report();
+        }
+        ToolRegistry { jobs_root, mcp }
     }
 
     /// JSON schemas advertised to the model.
     pub fn specs(&self) -> Vec<Value> {
+        let mut specs = self.builtin_specs();
+        if let Some(pool) = &self.mcp {
+            specs.extend(pool.specs());
+        }
+        specs
+    }
+
+    fn builtin_specs(&self) -> Vec<Value> {
         vec![
             json!({
                 "type": "function",
@@ -199,6 +216,18 @@ impl ToolRegistry {
             "grep" => grep::run(&value),
             "web_search" => web::search(&value),
             "web_fetch" => web::fetch(&value),
+            // MCP tools carry the `mcp__<server>__<tool>` prefix, so a built-in
+            // name can never be shadowed by a remote one.
+            other if mcp::is_mcp_tool(other) => match &self.mcp {
+                Some(pool) => {
+                    let args = match mcp::parse_args(args) {
+                        Ok(v) => v,
+                        Err(e) => return format!("error: invalid MCP arguments: {e}"),
+                    };
+                    pool.call(other, &args, cancel)
+                }
+                None => "error: no MCP servers are configured".into(),
+            },
             other => format!("error: unknown tool '{other}'"),
         };
         // bash keeps the tail (errors live at the bottom); the rest keep the head.

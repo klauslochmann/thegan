@@ -70,8 +70,9 @@ fn client(ua: &str) -> reqwest::Client {
 ///
 /// The agent's tool loop is synchronous (`block_in_place`), and a runtime can
 /// neither be created nor driven from inside an existing runtime context — so
-/// the HTTP work gets a small dedicated thread and runtime of its own.
-fn block_on<F, Fut, T>(f: F) -> T
+/// the HTTP work gets a small dedicated thread and runtime of its own. Shared
+/// with the MCP client, which cannot build `reqwest` types in a runtime either.
+pub(crate) fn run_http<F, Fut, T>(f: F) -> T
 where
     F: FnOnce() -> Fut + Send,
     Fut: std::future::Future<Output = T>,
@@ -107,7 +108,7 @@ pub fn search(args: &Value) -> String {
         .and_then(Value::as_u64)
         .unwrap_or(8)
         .clamp(1, 20) as usize;
-    match block_on(|| run_search(query, count)) {
+    match run_http(|| run_search(query, count)) {
         Ok(s) => s,
         Err(e) => format!("error: {e}"),
     }
@@ -525,7 +526,7 @@ pub fn fetch(args: &Value) -> String {
         .unwrap_or(DEFAULT_MAX_CHARS)
         .clamp(500, 400_000);
 
-    match block_on(|| fetch_url(url)) {
+    match run_http(|| fetch_url(url)) {
         Ok((ctype, body)) => {
             let text = if ctype.contains("html") {
                 let mut t = String::new();

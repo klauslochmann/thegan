@@ -133,6 +133,12 @@ helper.
   **Wikipedia**. Unconfigured backends are skipped, so it works with no key at
   all (via the two keyless APIs) and searches properly once you add Tavily,
   Google or a SearxNG. See [Web search](#web-search).
+- **MCP servers (optional).** Point `THEGAN_MCP_SERVERS` at external
+  [Model Context Protocol](https://modelcontextprotocol.io) servers and every
+  tool they expose turns into a normal tool named `mcp__<server>__<tool>`.
+  Both the current (2026-07-28, stateless) and the older streamable-HTTP/stdio
+  handshake revisions are spoken, so existing servers work too. Nothing is
+  started or contacted unless a server is configured. See [MCP](#mcp).
 - **Small, file-based memory.** A curated profile (`core.md`) is injected every
   turn; each turn's conversation is distilled into an append-only, searchable
   log (`log.jsonl`) on compaction, `/new` and shutdown. Plain files, no
@@ -231,6 +237,11 @@ same for all four. Endpoints can be pointed at a proxy or a mock with
 | `THEGAN_SEARCH_URL` | no | — (SearxNG base URL, e.g. `http://127.0.0.1:8080`) |
 | `THEGAN_WEB_TIMEOUT` | no | `20` (seconds per web request) |
 | `THEGAN_WEB_MAX_CHARS` | no | `20000` (cap on `web_fetch` output) |
+| `THEGAN_MCP_SERVERS` | no | — (semicolon-separated MCP servers; empty means none) |
+| `THEGAN_MCP_TIMEOUT` | no | `120` (seconds per MCP call) |
+| `THEGAN_MCP_CONNECT_TIMEOUT` | no | `20` (seconds to connect/handshake) |
+| `THEGAN_MCP_TIMEOUT_<NAME>` | no | — (per-server override of `THEGAN_MCP_TIMEOUT`) |
+| `THEGAN_MCP_MAX_TOOLS` | no | `64` (most tools accepted from one server) |
 | `THEGAN_HTTP_TIMEOUT` | no | `120` (seconds; non-streaming request deadline) |
 | `THEGAN_STREAM_STALL` | no | `60` (seconds; abort a stalled stream) |
 | `THEGAN_RETRIES` | no | `1` (extra attempts after a transient failure) |
@@ -389,6 +400,36 @@ Public search engines (DuckDuckGo HTML, Mojeek, Brave, Ecosia, Startpage) and
 the public SearxNG instances sit behind JavaScript/bot walls and return nothing
 useful to a script, which is why Tavily or a self-hosted SearxNG is the way to
 a real search.
+
+### MCP
+
+Thegan can use tools from external MCP servers. Off by default: with no
+`THEGAN_MCP_SERVERS` set, no subprocess is started and nothing is contacted.
+
+```
+THEGAN_MCP_SERVERS=files=stdio:/usr/bin/mcp-server-files /srv;wiki=http:https://mcp.example.com/mcp#SECRET
+```
+
+Semicolon separated, one entry per server:
+
+- `name=stdio:<command> [args...]` — run a local server over stdin/stdout. The
+  command is split on whitespace with quotes honoured and started directly, never
+  through a shell, so `;`, `$` and globs stay literal.
+- `name=http://host:port/path` — streamable HTTP.
+- `name=http:https://host/mcp#token` — same, with a bearer token. The fragment
+  is the token and never becomes part of the request URL.
+
+The name must match `[a-z0-9_-]+`; it becomes part of every tool name, so it
+cannot collide with a built-in one. Calls are routed to the owning server, a
+connection that died or was cancelled is re-established on the next call, and
+a server that cannot be reached at startup is reported and skipped rather than
+blocking the others. Timeouts are `THEGAN_MCP_TIMEOUT` (120 s) per call, or
+`THEGAN_MCP_TIMEOUT_<NAME>` for one server, and `THEGAN_MCP_CONNECT_TIMEOUT`
+(20 s) for the connect/handshake. At most `THEGAN_MCP_MAX_TOOLS` (64) tools are
+accepted from one server; the rest are reported and skipped.
+
+Tools, not resources, prompts or sampling: the client speaks `tools/list` and
+`tools/call` and deliberately leaves the rest of the protocol alone.
 
 ### Attachments
 
