@@ -584,6 +584,12 @@ fn tool_activity(name: &str, args_json: &str) -> String {
             .find_map(|k| obj.get(*k).and_then(|x| x.as_str()))
             .map(str::to_string)
     });
+    // An MCP tool carries a namespaced name; the log line reads better with
+    // `server/tool` than with the raw `mcp__server__tool`.
+    let name = match crate::tools::mcp::split_exposed(name) {
+        Some((server, tool)) => format!("mcp {server}/{tool}"),
+        None => name.to_string(),
+    };
     match arg {
         Some(s) if !s.is_empty() => format!("{name}: {}", crate::log::snippet(&s, 100)),
         _ => format!("{name} {}", crate::log::snippet(args_json, 100)),
