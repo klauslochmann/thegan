@@ -2171,16 +2171,24 @@ async fn summary_loop(
             },
             calls
         );
+        // The status line follows `THEGAN_LANGUAGE` (OS locale as fallback,
+        // `en` as last resort). The example only appears when it matches the
+        // target language, so it never nudges the model into the wrong one.
+        let lang = crate::config::language_name(&cfg.language);
+        let example = match cfg.language.as_str() {
+            "de" => " Beispiel: 'Ich lese die Konfiguration und starte den Dienst neu.'",
+            "en" => " Example: 'Reading the configuration and restarting the service.'",
+            _ => "",
+        };
         let msgs = vec![
-            crate::agent::Message::system(
+            crate::agent::Message::system(&format!(
                 "You write a short status line for a chat user while an agent works. \
 Summarise the tool calls in clear, human language. \
-Always answer in English, even when tool names or commands are English. \
+Always answer in {lang}, even when tool names or commands are English. \
 At most 120 characters, present tense, no commands, no paths unless needed, \
 no markdown, no quotes. \
-Output only the status line. \
-Example: 'Reading the configuration and restarting the service.'",
-            ),
+Output only the status line.{example}"
+            )),
             crate::agent::Message::user(&prompt),
         ];
         let line = match tokio::time::timeout(
@@ -2592,6 +2600,7 @@ mod tests {
             models: vec!["m".into()],
             allowed_chat: None,
             system_prompt: String::new(),
+            language: "en".into(),
             max_turns: 1,
             compact_threshold: 1000,
             utility_model: String::new(),

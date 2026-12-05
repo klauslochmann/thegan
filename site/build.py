@@ -275,6 +275,7 @@ ENV = [
 ("THEGAN_SUMMARY_INTERVAL","no","15","Seconds between further live status summaries."),
 ("THEGAN_MAX_TOKENS","no","4096","Token cap; Anthropic requires it, Gemini uses it when set."),
 ("THEGAN_UTILITY_MODEL","no","google/gemma-4-26b-a4b-it","Cheap model for live status summaries; empty disables them."),
+("THEGAN_LANGUAGE","no","OS locale, else en","Language the status line and the /jobs descriptions are written in, as a short code (de, fr, en, \u2026). Unset, the OS locale decides (LC_ALL, LC_MESSAGES, LANG, LANGUAGE); if that names no language either, English is used."),
 ("THEGAN_MAX_TURNS","no","50","Hard cap on tool-call turns per message."),
 ("THEGAN_COMPACT_AT","no","100000","Token threshold that triggers history compaction."),
 ("THEGAN_BASH_TIMEOUT","no","60","Seconds before a bash tool call is killed."),

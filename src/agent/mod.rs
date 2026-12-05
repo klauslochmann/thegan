@@ -872,6 +872,7 @@ mod tests {
             models: models.iter().map(|m| m.to_string()).collect(),
             allowed_chat: None,
             system_prompt: String::new(),
+            language: "en".into(),
             max_turns: 1,
             compact_threshold: 1000,
             utility_model: String::new(),

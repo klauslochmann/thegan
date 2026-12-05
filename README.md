@@ -152,7 +152,7 @@ helper.
 - **Replies stream.** The model's text is edited into the Telegram message as
   it arrives, throttled to about one edit per second; the final answer is
   written in one last edit, converted from Markdown to Telegram HTML (bold, italic, code, links, lists, quotes; tables become monospace blocks; plain text if Telegram rejects it). A "typing…" indicator is refreshed for as long as
-  the turn runs, and the placeholder shows a live status: after `THEGAN_SUMMARY_FIRST` seconds (default 10), then every `THEGAN_SUMMARY_INTERVAL` seconds (default 15) a cheap utility model (`THEGAN_UTILITY_MODEL`, default `google/gemma-4-26b-a4b-it`; empty = raw `⚙ bash …` labels) summarises the tool calls since the last tick in plain language.
+  the turn runs, and the placeholder shows a live status: after `THEGAN_SUMMARY_FIRST` seconds (default 10), then every `THEGAN_SUMMARY_INTERVAL` seconds (default 15) a cheap utility model (`THEGAN_UTILITY_MODEL`, default `google/gemma-4-26b-a4b-it`; empty = raw `⚙ bash …` labels) summarises the tool calls since the last tick in plain language, in `THEGAN_LANGUAGE` (the OS locale when unset, English as the last resort).
   The stream ends at the server's `[DONE]` marker — never by waiting for the
   connection to close, which some upstreams keep open.
 - **Status footer.** Every finished turn ends with a plain-text status block,
@@ -225,6 +225,7 @@ same for all four. Endpoints can be pointed at a proxy or a mock with
 | `THEGAN_MAX_AGE` | no | `600` (seconds; older Telegram messages are dropped) |
 | `THEGAN_CURATE_AUTO` | no | `1` (curation updates `core.md` fully automatically; `0` stages `core.candidate.md` for `/approve`) |
 | `THEGAN_PROMPT` | no | built-in |
+| `THEGAN_LANGUAGE` | no | OS locale, else `en` (`de`, `fr`, …; language of the status line and `/jobs` descriptions) |
 | `THEGAN_MAX_TURNS` | no | `50` |
 | `THEGAN_COMPACT_AT` | no | `100000` |
 | `THEGAN_BASH_TIMEOUT` | no | `60` (seconds) |

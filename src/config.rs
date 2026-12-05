@@ -99,6 +99,11 @@ pub struct Config {
     pub models: Vec<String>,
     pub allowed_chat: Option<i64>,
     pub system_prompt: String,
+    /// Language Thegan writes to the user in, as a short code (`de`, `en`).
+    /// `THEGAN_LANGUAGE` when set, otherwise the OS locale (`LC_ALL`,
+    /// `LC_MESSAGES`, `LANG`, `LANGUAGE`), otherwise `en`. Used by the
+    /// generated status line and the `/jobs` descriptions.
+    pub language: String,
     pub max_turns: u32,
     /// Approximate token budget before the history is compacted.
     pub compact_threshold: u64,
@@ -293,6 +298,7 @@ impl Config {
                         )
                 }
             }),
+            language: resolve_language(),
             max_turns: (env_usize("THEGAN_MAX_TURNS", 50) as u32).max(1),
             compact_threshold: (env_usize("THEGAN_COMPACT_AT", 100_000) as u64).max(1),
             utility_model: env::var("THEGAN_UTILITY_MODEL")
@@ -450,6 +456,84 @@ fn env_bool(key: &str, default: bool) -> bool {
     }
 }
 
+/// Resolve the language Thegan writes to the user in:
+///
+/// 1. `THEGAN_LANGUAGE` when it names a language,
+/// 2. otherwise the OS locale, in the usual message-language order —
+///    `LC_ALL`, `LC_MESSAGES`, `LANG`, then GNU gettext's `LANGUAGE`,
+/// 3. otherwise `en`.
+///
+/// The result is a short code (`de`, `en`), which the status-line and
+/// job-description prompts use to phrase their output.
+pub fn resolve_language() -> String {
+    if let Ok(v) = env::var("THEGAN_LANGUAGE") {
+        if let Some(code) = parse_language(&v) {
+            return code;
+        }
+    }
+    for key in ["LC_ALL", "LC_MESSAGES", "LANG", "LANGUAGE"] {
+        if let Ok(v) = env::var(key) {
+            if let Some(code) = parse_language(&v) {
+                return code;
+            }
+        }
+    }
+    "en".to_string()
+}
+
+/// The language part of a locale or `THEGAN_LANGUAGE` value: `de_DE.UTF-8`,
+/// `de-DE`, `de`, `de:en` and `de_DE@euro` all yield `de`. `C`, `POSIX` and
+/// empty values name no language and return `None`, so the caller keeps
+/// looking at the next variable.
+fn parse_language(value: &str) -> Option<String> {
+    // `LANGUAGE` is a colon-separated priority list; the first entry wins.
+    let first = value.split(':').next().unwrap_or("").trim();
+    // Drop the encoding (`de_DE.UTF-8`) and any modifier (`de_DE@euro`).
+    let first = first.split('.').next().unwrap_or("");
+    let first = first.split('@').next().unwrap_or("");
+    // `de_DE` / `de-DE` → `de`; a bare `de` stays as it is.
+    let code = first.split(['_', '-']).next().unwrap_or("").trim();
+    if code.is_empty() || code.eq_ignore_ascii_case("c") || code.eq_ignore_ascii_case("posix") {
+        return None;
+    }
+    Some(code.to_ascii_lowercase())
+}
+
+/// A human-readable English name for a short language code, so a prompt can say
+/// "answer in German" rather than "answer in de". An unknown code is returned
+/// unchanged — a model still reads it as a language tag.
+pub fn language_name(code: &str) -> String {
+    let name = match code {
+        "en" => "English",
+        "de" => "German",
+        "fr" => "French",
+        "es" => "Spanish",
+        "it" => "Italian",
+        "pt" => "Portuguese",
+        "nl" => "Dutch",
+        "pl" => "Polish",
+        "ru" => "Russian",
+        "uk" => "Ukrainian",
+        "tr" => "Turkish",
+        "sv" => "Swedish",
+        "da" => "Danish",
+        "nb" | "no" => "Norwegian",
+        "fi" => "Finnish",
+        "cs" => "Czech",
+        "el" => "Greek",
+        "hu" => "Hungarian",
+        "ro" => "Romanian",
+        "ja" => "Japanese",
+        "zh" => "Chinese",
+        "ko" => "Korean",
+        "ar" => "Arabic",
+        "he" => "Hebrew",
+        "hi" => "Hindi",
+        other => return other.to_string(),
+    };
+    name.to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -477,5 +561,47 @@ mod tests {
             ]
         );
         std::env::remove_var("THEGAN_MODELS");
+    }
+
+    /// Locale values in every shape the fallback meets are reduced to a short
+    /// language code; `C`, `POSIX` and empties name no language.
+    #[test]
+    fn parse_language_handles_locale_shapes() {
+        assert_eq!(parse_language("de_DE.UTF-8").as_deref(), Some("de"));
+        assert_eq!(parse_language("de-DE").as_deref(), Some("de"));
+        assert_eq!(parse_language(" de ").as_deref(), Some("de"));
+        assert_eq!(parse_language("de_DE@euro").as_deref(), Some("de"));
+        assert_eq!(parse_language("en_US:en").as_deref(), Some("en"));
+        assert_eq!(parse_language("fr:de:en").as_deref(), Some("fr"));
+        assert_eq!(parse_language("C").as_deref(), None);
+        assert_eq!(parse_language("C.UTF-8").as_deref(), None);
+        assert_eq!(parse_language("POSIX").as_deref(), None);
+        assert_eq!(parse_language("").as_deref(), None);
+        assert_eq!(parse_language("  ").as_deref(), None);
+    }
+
+    /// `THEGAN_LANGUAGE` wins over whatever the environment says; clearing it
+    /// lets the locale (or the `en` default) take over again.
+    #[test]
+    fn thegan_language_overrides_the_environment() {
+        std::env::set_var("THEGAN_LANGUAGE", "de_DE.UTF-8");
+        assert_eq!(resolve_language(), "de");
+        std::env::set_var("THEGAN_LANGUAGE", "fr");
+        assert_eq!(resolve_language(), "fr");
+        // An unusable value is ignored, not obeyed.
+        std::env::set_var("THEGAN_LANGUAGE", "C");
+        assert_ne!(resolve_language(), "c");
+        std::env::remove_var("THEGAN_LANGUAGE");
+        // With no override a code is still returned (locale or the `en` default).
+        assert!(!resolve_language().is_empty());
+    }
+
+    #[test]
+    fn language_names_are_readable() {
+        assert_eq!(language_name("de"), "German");
+        assert_eq!(language_name("en"), "English");
+        assert_eq!(language_name("pt"), "Portuguese");
+        // An unknown code passes through unchanged.
+        assert_eq!(language_name("xx"), "xx");
     }
 }

@@ -836,15 +836,23 @@ async fn describe_batch(
         .map(|j| format!("- {}: {}", j.name, crate::log::snippet(&j.command, 160)))
         .collect::<Vec<_>>()
         .join("\n");
+    // The description follows `THEGAN_LANGUAGE` (OS locale as fallback, `en`
+    // as last resort); the example only appears when it matches, so it never
+    // nudges the model into the wrong language.
+    let lang = crate::config::language_name(&cfg.language);
+    let example = match cfg.language.as_str() {
+        "de" => " Beispiel: 'prim2: Primzahlen bis 1e11 mit 8 Threads pruefen'.",
+        "en" => " Example: 'prim2: checking primes up to 1e11 with 8 threads'.",
+        _ => "",
+    };
     let msgs = vec![
-        crate::agent::Message::system(
+        crate::agent::Message::system(&format!(
             "You describe background jobs for a chat user. \
 Output EXACTLY ONE line per job, in this form: 'name: short description'. \
-The description is present tense, English, at most 60 characters, no paths, \
-no markdown and no quotes; do not repeat the job name. \
-Example: 'prim2: checking primes up to 1e11 with 8 threads'. \
-One line per job, nothing else.",
-        ),
+The description is present tense, in {lang}, at most 60 characters, no paths, \
+no markdown and no quotes; do not repeat the job name.{example} \
+One line per job, nothing else."
+        )),
         crate::agent::Message::user(&format!("Jobs:\n{list}")),
     ];
     let (message, usage) = tokio::time::timeout(
