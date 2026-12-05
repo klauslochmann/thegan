@@ -703,7 +703,11 @@ pub async fn serve(cfg: &Config, agent: Agent) -> Result<(), String> {
         last: None,
     });
     let view = &view;
-    if cfg.memory.curate_auto {
+    // Curation is the daily job: every 24h the service folds staged proposals
+    // into the profile. Idle time no longer triggers it, so this ticker is the
+    // only automatic curation path — it runs whether THEGAN_CURATE_AUTO
+    // applies the result or stages it for /approve.
+    if cfg.memory.enabled {
         let curate_cfg = cfg.clone();
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_secs(24 * 60 * 60));
@@ -1374,15 +1378,15 @@ fn touch(last: &Arc<std::sync::Mutex<Instant>>) {
     }
 }
 
-/// Background maintenance while nobody is talking to the bot
+/// Background distillation while nobody is talking to the bot
 /// (`THEGAN_IDLE_MINUTES`).
 ///
 /// Distillation normally only happens when the history is compacted, `/new` is
 /// used or the service shuts down — a long conversation that ends quietly
 /// leaves its durable facts unrecorded until much later. After N quiet
-/// minutes this task mines what was said since the last idle run and then
-/// folds staged proposals into the profile, exactly like the daily curation
-/// but triggered by silence instead of the clock.
+/// minutes this task mines what was said since the last idle run. Curation is
+/// deliberately not part of this: it runs on the daily 24h ticker, so idle
+/// time can never rewrite the profile.
 ///
 /// It never blocks a turn: the agent is only touched through `try_lock`, so an
 /// arriving message simply wins and the task waits for the next quiet window.
@@ -1400,7 +1404,6 @@ fn spawn_idle_task(
     tokio::spawn(async move {
         crate::info!("idle: maintenance after {idle} quiet minute(s)");
         let mut last_len = 0usize;
-        let mut last_warning: Option<Instant> = None;
         loop {
             tokio::time::sleep(Duration::from_secs(30)).await;
             let quiet = last_activity
@@ -1442,38 +1445,6 @@ fn spawn_idle_task(
                     }
                     Ok(_) => {}
                     Err(e) => crate::error!("idle: distillation failed: {e}"),
-                }
-            }
-            // Fold staged proposals in, the same job the daily ticker runs.
-            // With THEGAN_CURATE_AUTO=0 the result stays behind /approve.
-            let mem = Memory::new(cfg.memory.clone());
-            if mem.needs_curation() {
-                let provider = Provider::new(cfg.api, &cfg.api_key, &cfg.model);
-                match mem.curate(&provider).await {
-                    Ok((report, usage)) => {
-                        crate::info!("idle: curation: {report}");
-                        let footer = memory_footer(provider.label(), &cfg.model, &usage);
-                        if cfg.memory.curate_auto {
-                            let _ = send_message(&cfg, &curate_notice(&report, &footer)).await;
-                        } else {
-                            let _ = send_message(
-                                &cfg,
-                                &format!("{report}\n{footer}\nSend /approve to apply, /reject to discard."),
-                            )
-                            .await;
-                        }
-                    }
-                    Err(e) => {
-                        crate::error!("idle: curation failed: {e}");
-                        // One chat warning per hour at most; the log has the rest.
-                        if last_warning
-                            .map(|t| t.elapsed() > Duration::from_secs(3600))
-                            .unwrap_or(true)
-                        {
-                            last_warning = Some(Instant::now());
-                            let _ = send_message(&cfg, &format!("Idle curation failed: {e}")).await;
-                        }
-                    }
                 }
             }
             drop(a);

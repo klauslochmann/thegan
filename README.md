@@ -265,7 +265,7 @@ environment win; `THEGAN_ENV_FILE` points at a different file.
 | `THEGAN_JOB_NOTIFY` | no | on (`off`: no notice when a `spawn` job stops running) |
 | `THEGAN_DAILY_BUDGET` | no | — (USD; report-only daily budget for the status footer and `/cost`) |
 | `THEGAN_COST_MAX` | no | `2000` (lines in `cost.jsonl` before the oldest move to `cost.1.jsonl`) |
-| `THEGAN_IDLE_MINUTES` | no | `0` (off; minutes without a turn before facts are distilled and staged proposals folded) |
+| `THEGAN_IDLE_MINUTES` | no | `0` (off; minutes without a turn before the new part of the conversation is distilled — curation stays on the daily 24h ticker) |
 | `THEGAN_PRICE_IN` | no | — (USD per 1M prompt tokens; fallback only) |
 | `THEGAN_PRICE_OUT` | no | — (USD per 1M completion tokens; fallback only) |
 | `THEGAN_VISION` | no | `on` (`off` never inlines images; only the saved path is sent) |
@@ -365,11 +365,12 @@ lost: **compaction**, **`/new`** and **shutdown** (SIGTERM/SIGINT). On
 Telegram, `/new` replies instantly and distills in the background; the CLI
 waits for the distillation and prints its result. With
 `THEGAN_IDLE_MINUTES` set, the service also mines what has been said once the
-chat has been quiet for that long and then folds staged proposals into the
-profile — useful when a session simply trails off instead of being closed.
-Only the messages since the last idle run are read, the agent lock is taken
-non-blocking (an arriving message always wins), and `THEGAN_CURATE_AUTO=0`
-still keeps the result behind `/approve`.
+chat has been quiet for that long — useful when a session simply trails off
+instead of being closed. Only the messages since the last idle run are read,
+and the agent lock is taken non-blocking (an arriving message always wins).
+Curation is not tied to idle time: the service folds staged proposals into the
+profile once every 24 hours (or on demand with `thegan --curate`), and
+`THEGAN_CURATE_AUTO=0` still keeps the result behind `/approve`.
 
 ### Cost
 

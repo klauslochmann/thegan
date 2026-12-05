@@ -139,8 +139,8 @@ pub struct Config {
     /// never blocks a turn — a hard stop would be worse than a visible overshoot.
     pub daily_budget: Option<f64>,
     /// Minutes of inactivity after which the service distills the conversation
-    /// tail and folds staged proposals into the profile
-    /// (`THEGAN_IDLE_MINUTES`, 0 = off).
+    /// tail (`THEGAN_IDLE_MINUTES`, 0 = off). Curation is not tied to idle
+    /// time; it runs on the daily 24h ticker.
     pub idle_minutes: u64,
     /// Lines kept in `cost.jsonl` before the oldest move to `cost.1.jsonl`
     /// (`THEGAN_COST_MAX`).
