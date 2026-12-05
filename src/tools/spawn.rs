@@ -1022,14 +1022,35 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    /// A test's private job root, deleted when the test ends — on success and
+    /// on unwind. A failing assertion must not leave directories behind in
+    /// `/tmp`: these tests are the ones that create job directories, and most
+    /// of them panic before a manual cleanup at the end of the function would
+    /// run. `Deref` keeps the call sites the way a plain `PathBuf` reads.
+    struct TempRoot(PathBuf);
+
+    impl std::ops::Deref for TempRoot {
+        type Target = Path;
+        fn deref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempRoot {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
     /// Each test gets its own job root; no process-wide environment variable
-    /// is touched, so tests can run in parallel and cannot leak state.
-    fn setup(name: &str) -> PathBuf {
+    /// is touched, so tests can run in parallel and cannot leak state. The
+    /// directory removes itself when the guard drops.
+    fn setup(name: &str) -> TempRoot {
         let dir =
             std::env::temp_dir().join(format!("thegan-spawn-test-{}-{name}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        dir
+        TempRoot(dir)
     }
 
     fn wait_for_exit(dir: &Path) {
@@ -1074,7 +1095,6 @@ mod tests {
         fs::remove_file(dir.join(NOTIFIED)).unwrap();
         prime(&root);
         assert!(poll(&root).is_empty());
-        let _ = fs::remove_dir_all(&root);
     }
 
     /// A running job is not a finished one, and a job that was stopped on
@@ -1095,22 +1115,18 @@ mod tests {
         let reported = poll(&root);
         assert_eq!(reported.len(), 1, "{reported:?}");
         assert_eq!(reported[0].outcome, "stopped");
-        let _ = fs::remove_dir_all(&root);
     }
 
     /// The `stopped` marker makes a stop terminal even when the process is
     /// still winding down.
     #[test]
     fn stopped_marker_is_terminal() {
-        let dir = std::env::temp_dir().join(format!("thegan-spawn-term-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).unwrap();
+        let dir = setup("term");
         fs::write(dir.join("pid"), "1\n").unwrap();
         fs::write(dir.join(STOPPED), "stopped by request\n").unwrap();
         assert_eq!(terminal_state(&dir).as_deref(), Some("stopped"));
         fs::write(dir.join("exit"), "0\n").unwrap();
         assert_eq!(terminal_state(&dir).as_deref(), Some("exit 0"));
-        let _ = fs::remove_dir_all(&dir);
     }
 
     #[cfg(unix)]
@@ -1134,7 +1150,6 @@ mod tests {
             &root,
         );
         assert!(dup.contains("already exists"), "{dup}");
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[cfg(unix)]
@@ -1154,7 +1169,6 @@ mod tests {
         std::thread::sleep(std::time::Duration::from_millis(200));
         let dir = root.join("t-stop");
         assert!(!status(&dir).starts_with("running"));
-        let _ = fs::remove_dir_all(&root);
     }
 
     /// The exit path is passed as a positional parameter, so a job directory
@@ -1174,7 +1188,6 @@ mod tests {
         wait_for_exit(&dir);
         assert_eq!(fs::read_to_string(dir.join("exit")).unwrap().trim(), "7");
         assert!(poll(&root).iter().any(|j| j.outcome == "exit 7"));
-        let _ = fs::remove_dir_all(&base);
     }
 
     /// A wrapper that leaves a background child is reported as exited, but
@@ -1215,7 +1228,6 @@ mod tests {
                 }
             }
         }
-        let _ = fs::remove_dir_all(&root);
     }
 
     /// A forged pid file must not make stop signal an unrelated process.
@@ -1233,7 +1245,6 @@ mod tests {
             !dir.join(STOPPED).exists(),
             "must not mark a foreign process"
         );
-        let _ = fs::remove_dir_all(&root);
     }
 
     /// Cleanup removes only our own artifacts, never a foreign file.
@@ -1247,7 +1258,6 @@ mod tests {
         cleanup_failed_start(&dir);
         assert!(dir.join("keep.me").exists());
         assert!(!dir.join("log").exists());
-        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -1260,14 +1270,32 @@ mod tests {
             );
             assert!(out.contains("error"), "{name}: {out}");
         }
-        let _ = fs::remove_dir_all(&root);
     }
 
     /// A job directory as the report sees it: a command and a start time.
+    /// The marker is written explicitly, so the order never depends on the
+    /// filesystem timestamp resolution — two directories created in the same
+    /// tick would otherwise fall back to the name and flip the report.
     fn job(root: &Path, name: &str, command: &str, started_ns: u64) {
         fs::create_dir_all(root.join(name)).unwrap();
         fs::write(root.join(name).join("command"), command).unwrap();
         fs::write(root.join(name).join(STARTED), format!("{started_ns}\n")).unwrap();
+    }
+
+    /// The recorded marker wins over the directory's own timestamp: a job whose
+    /// directory was written last (an exit file, a delivery marker) still sorts
+    /// by the time it was started, so the report order does not depend on which
+    /// filesystem timestamp tick the two jobs happened to land in.
+    #[test]
+    fn started_marker_wins_over_the_directory_timestamp() {
+        let root = setup("marker");
+        job(&root, "aaa", "first", 1_000);
+        job(&root, "zzz", "second", 2_000);
+        // Bump `aaa`'s directory mtime past `zzz`'s: only the marker can still
+        // order them now.
+        fs::write(root.join("aaa").join(NOTIFIED), "exit 0\n").unwrap();
+        let names: Vec<String> = rows(&root).unwrap().into_iter().map(|r| r.name).collect();
+        assert_eq!(names, vec!["aaa", "zzz"]);
     }
 
     /// The report uses the generated description, falls back to the raw
@@ -1321,7 +1349,6 @@ mod tests {
         );
         assert!(billed.ends_with("| $0.0001"), "{billed}");
         assert!(!described.contains("$0.0001"), "{described}");
-        let _ = fs::remove_dir_all(&root);
     }
 
     /// Jobs are ordered by their start time, not by their names.
@@ -1333,7 +1360,6 @@ mod tests {
         job(&root, "mmm", "second", 2_000);
         let names: Vec<String> = rows(&root).unwrap().into_iter().map(|r| r.name).collect();
         assert_eq!(names, vec!["aaa", "mmm", "zzz"]);
-        let _ = fs::remove_dir_all(&root);
     }
 
     /// An empty job directory says so once, without advertising the history
@@ -1345,7 +1371,6 @@ mod tests {
         assert!(out.contains("Jobs: 0"), "{out}");
         assert!(out.contains("No jobs."), "{out}");
         assert!(!out.contains("/jobs all"), "{out}");
-        let _ = fs::remove_dir_all(&root);
     }
 
     /// A cached description is reused only while the command is unchanged, and
@@ -1364,6 +1389,5 @@ mod tests {
         // Corrupt file: ignored instead of failing the report.
         fs::write(cache_path(&root), "{not json").unwrap();
         assert!(read_cache(&root).is_empty());
-        let _ = fs::remove_dir_all(&root);
     }
 }
