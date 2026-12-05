@@ -127,8 +127,8 @@ import json
 def ld(obj): return '<script type="application/ld+json">'+json.dumps(obj,ensure_ascii=False)+'</script>'
 
 FAQ = [
- ("What is Thegan?","Thegan is a minimal AI agent written in Rust that you talk to through a local CLI or Telegram. It has its own agent loop, nine built-in tools (bash, read, write, edit, grep, memory, web_search, web_fetch, spawn), small file-based memory and talks to OpenAI, Anthropic, Google or any model OpenRouter offers. The release binary is under 2 MB on ARM."),
- ("Does Thegan run on a Raspberry Pi?","Yes — that is what it is built for. Thegan ships a static 1.9 MB ARMv7 binary for 32-bit Raspberry Pi OS and an arm64 build for 64-bit systems. On a Raspberry Pi 3 Model B it uses about 2 MB of RAM at idle. Install it with: curl -fsSL https://thegan.klauslochmann.com/install.sh | sh"),
+ ("What is Thegan?","Thegan is a minimal AI agent written in Rust that you talk to through a local CLI or Telegram. It has its own agent loop, nine built-in tools (bash, read, write, edit, grep, memory, web_search, web_fetch, spawn), small file-based memory and talks to OpenAI, Anthropic, Google or any model OpenRouter offers. The release binary is about 2.2 MB on ARM."),
+ ("Does Thegan run on a Raspberry Pi?","Yes — that is what it is built for. Thegan ships a static 2.2 MB ARMv7 binary for 32-bit Raspberry Pi OS and an arm64 build for 64-bit systems. On a Raspberry Pi 3 Model B it uses about 2 MB of RAM at idle. Install it with: curl -fsSL https://thegan.klauslochmann.com/install.sh | sh"),
  ("Which Raspberry Pi models are supported?","Any Pi that runs Raspberry Pi OS or another Linux with systemd: Pi 2, 3, 4, 5, Zero 2 W and Pi 400. 32-bit systems use the ARMv7 build, 64-bit systems the arm64 build. The installer picks the right one automatically. The Pi Zero (ARMv6) and Pi 1 are not covered by the prebuilt binaries."),
  ("Does Thegan run on Windows?","Yes \u2014 there is a prebuilt x86_64 Windows binary. Install it in PowerShell with: irm https://thegan.klauslochmann.com/install.ps1 | iex. There is no systemd on Windows, so background jobs run through Task Scheduler, and the shell tool uses cmd.exe."),
  ("Why the name Thegan?","Thegan is the Old High German word for a retainer or sworn servant — a small, loyal helper. That is exactly the role the agent is designed for."),
@@ -156,7 +156,7 @@ def home():
     faq = {"@context":"https://schema.org","@type":"FAQPage","mainEntity":[{"@type":"Question","name":q,"acceptedAnswer":{"@type":"Answer","text":a}} for q,a in FAQ]}
     faq_html = "".join(f"<details><summary>{html.escape(q)}</summary><p>{html.escape(a)}</p></details>" for q,a in FAQ)
     h = head("Thegan — the AI agent built for Raspberry Pi (CLI, Telegram, Rust, 2 MB RAM)",
-      "Thegan is an open-source AI agent built for the Raspberry Pi: one static 1.9 MB binary, about 2 MB RAM at idle, a local CLI and Telegram interface. Install with one command, even on a Pi 3.",
+      "Thegan is an open-source AI agent built for the Raspberry Pi: one static 2.2 MB binary, about 2 MB RAM at idle, a local CLI and Telegram interface. Install with one command, even on a Pi 3.",
       "/", ld(sw)+ld(site)+ld(faq))
     return h + f"""
 <main id="main">
@@ -167,7 +167,7 @@ def home():
 <div class="term" style="max-width:640px;margin:0 auto 26px"><pre class="cp">curl -fsSL https://thegan.klauslochmann.com/<wbr><span style="white-space:nowrap">install.sh | sh</span></pre></div>
 <div class="cta"><a class="btn p" href="#install">Install Thegan</a><a class="btn" href="#raspberry-pi">Why Raspberry Pi</a><a class="btn" href="{REPO}" rel="noopener">View on GitHub ↗</a></div>
 <div class="stats">
-<div class="stat"><b>1.9 MB</b><span>static ARMv7 binary</span></div>
+<div class="stat"><b>2.2 MB</b><span>static ARMv7 binary</span></div>
 <div class="stat"><b>~2 MB</b><span>RAM at idle (Pi 3)</span></div>
 <div class="stat"><b>0</b><span>runtimes or databases</span></div>
 <div class="stat"><b>6</b><span>platforms prebuilt</span></div></div>
@@ -265,6 +265,7 @@ systemctl --user enable --now thegan</pre></div></div>
 ENV = [
 ("TELEGRAM_TOKEN","serve","—","Bot token from @BotFather; only --serve/--curate/--check require it."),
 ("THEGAN_ENV_FILE","no","~/.config/thegan/env","Env file loaded by manual CLI/service invocations; variables already in the environment win."),
+("THEGAN_INSTALL_DIR","no","~/.local/bin","Where install.sh (or %LOCALAPPDATA%\\Programs\\thegan on Windows via install.ps1) puts the binary; read by the installer only."),
 ("THEGAN_PROVIDER","no","openrouter","openrouter, openai, anthropic or google."),
 ("OPENROUTER_API_KEY","yes","—","Key for the chosen provider (see above)."),
 ("OPENAI_API_KEY / ANTHROPIC_API_KEY / GOOGLE_API_KEY","—","—","Set the one for your provider; Google also accepts GEMINI_API_KEY."),
@@ -299,6 +300,8 @@ ENV = [
 ("THEGAN_MCP_MAX_TOOLS","no","64","Most tools accepted from one MCP server; the rest are skipped."),
 ("THEGAN_STATUS","no","on","Set to off to hide the status footer."),
 ("THEGAN_JOB_NOTIFY","no","on","Telegram notice when a spawn job stops running; off mutes it."),
+("THEGAN_BOOT_NOTICE","no","on","Short chat notice on boot: version, model, pid and whether the previous run exited cleanly."),
+("THEGAN_SOCKET","no","/tmp/thegan.sock","Unix socket (or loopback port file) that --send talks to; default /tmp/thegan.sock, %TEMP%\\thegan.sock on Windows."),
 ("THEGAN_DAILY_BUDGET","no","—","Report-only daily spend budget in USD; the footer shows today's cost and one chat notice per day is sent when it is exceeded. Turns are never blocked."),
 ("THEGAN_COST_MAX","no","2000","Lines kept in cost.jsonl before the oldest move to cost.1.jsonl."),
 ("THEGAN_LOG","no","info","quiet, info or debug."),
@@ -366,7 +369,7 @@ THEGAN_MODEL=claude-haiku-5-5</pre>
 <h2 id="costs">Cost transparency</h2>
 <p>Thegan reports every LLM call — no hidden spend. Telegram replies end with a status footer, and the local CLI prints the same footer to stderr so stdout stays a clean answer stream: provider, model, host, context fill, elapsed time, call count and the turn's real cost, including the cheap utility-model calls that write the live status lines. A turn that hits the timeout still gets its footer.</p>
 <ul><li><b>Local CLI</b> — the same status footer is printed to stderr after every turn, keeping stdout clean for the answer.</li><li><b>Memory distillation</b> — after automatic compaction, <code>/new</code> and shutdown, a “Memory distilling finished” notice posts its own one-line accounting: provider, model, tokens in/out and cost. Each dollar is reported exactly once.</li><li><b>Curation</b> — the service’s daily curation (and a manual <code>thegan --curate</code>) reports “Memory curation finished” with the same accounting line.</li><li><b>Compaction</b> — <code>/compact</code> shows the tokens and cost of the summarizing call.</li></ul>
-<p>Every billed call also lands in <code>$THEGAN_MEMORY_DIR/cost.jsonl</code> — one line per call with source (<code>turn</code>, <code>compact</code>, <code>distill</code>, <code>curate</code>, <code>summary</code>), provider, model, tokens and cost. <code>/cost [days]</code> reads it back as a per-day and per-source breakdown; it is written even with <code>THEGAN_MEMORY=off</code>, since spend is not a memory feature, and <code>THEGAN_COST_MAX</code> (default 2000 lines) rotates it into <code>cost.1.jsonl</code>. <code>THEGAN_DAILY_BUDGET</code> is <b>report-only</b>: the status footer shows today's spend against the budget and the chat gets one notice per day when it is exceeded. It never blocks a turn.</p>
+<p>Every billed call also lands in <code>$THEGAN_MEMORY_DIR/cost.jsonl</code> — one line per call with source (<code>turn</code>, <code>compact</code>, <code>distill</code>, <code>curate</code>, <code>summary</code>, <code>jobs</code>), provider, model, tokens and cost. <code>/cost [days]</code> reads it back as a per-day and per-source breakdown; it is written even with <code>THEGAN_MEMORY=off</code>, since spend is not a memory feature, and <code>THEGAN_COST_MAX</code> (default 2000 lines) rotates it into <code>cost.1.jsonl</code>. <code>THEGAN_DAILY_BUDGET</code> is <b>report-only</b>: the status footer shows today's spend against the budget and the chat gets one notice per day when it is exceeded. It never blocks a turn.</p>
 <p>Costs are exact for OpenRouter, which reports them per request. For OpenAI, Anthropic and Google, set <code>THEGAN_PRICE_IN</code>/<code>THEGAN_PRICE_OUT</code> to derive the figure from token counts. The footer never fakes a zero: a call that used no tokens shows <code>n/a</code>, a call whose cost the provider did not report shows <code>unknown</code>, and a reported figure is shown as-is (a reported zero as <code>$0.0000</code>). <code>THEGAN_STATUS=off</code> hides the turn footer.</p>
 <h2 id="daily">Daily maintenance</h2>
 <p>Durable facts are normally mined only where history would otherwise be lost: compaction, <code>/new</code> and shutdown. In addition, the service runs a daily maintenance once every 24 hours: it mines the new part of the conversation and then folds staged proposals into <code>core.md</code> (or on demand with <code>thegan --curate</code>). The event-driven triggers stay in place, so history that is about to be discarded is never lost. With <code>THEGAN_CURATE_AUTO=0</code> the curation result still waits behind <code>/approve</code>.</p>
@@ -378,7 +381,7 @@ loginctl enable-linger $USER      # start at boot without a login
 systemctl --user daemon-reload
 systemctl --user enable --now thegan</pre>
 <p>The installer places the systemd user unit and an <code>env.example</code> template automatically on Linux when they are absent; it never overwrites an existing unit or env file. Your chat ID for <code>THEGAN_CHAT</code>: message <a href="https://t.me/userinfobot" rel="noopener nofollow">@userinfobot</a> in Telegram.</p>
-<p>No inbound port or public IP is needed: Thegan polls Telegram outbound. Measured on a Raspberry Pi 3 Model B (Debian 13): ~2 MB resident memory, 1.9 MB binary.</p>
+<p>No inbound port or public IP is needed: Thegan polls Telegram outbound. Measured on a Raspberry Pi 3 Model B (Debian 13): ~2 MB resident memory, 2.2 MB binary.</p>
 <h2 id="windows">Windows</h2>
 <p>Thegan also ships a prebuilt <code>x86_64-pc-windows-msvc</code> binary. There is no systemd on Windows, so scheduled jobs run through Task Scheduler piping a prompt into the local CLI; memory curation is built into the service (<code>thegan --curate</code> stays available for a manual run).</p>
 <pre># PowerShell

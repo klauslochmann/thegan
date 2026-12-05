@@ -14,7 +14,7 @@ dashboard or a large runtime. It is a single static Rust binary that runs
 outbound-only through Telegram long polling. It builds for Linux (ARMv7, arm64,
 x86_64), macOS and Windows.
 
-- **1.9 MB** static ARMv7 binary
+- **2.2 MB** static ARMv7 binary
 - **About 2 MB RAM** at idle on a Raspberry Pi 3
 - **No Docker, runtime or database**
 - **No inbound ports** or port forwarding
@@ -224,6 +224,7 @@ environment win; `THEGAN_ENV_FILE` points at a different file.
 | Variable | Required | Default |
 | --- | --- | --- |
 | `THEGAN_ENV_FILE` | no | `~/.config/thegan/env` (loaded when present; existing environment wins) |
+| `THEGAN_INSTALL_DIR` | no | `~/.local/bin` on Linux/macOS, `%LOCALAPPDATA%\Programs\thegan` on Windows (only read by `install.sh`/`install.ps1`) |
 | `TELEGRAM_TOKEN` | for `--serve`/`--curate`/`--check` | — (not used by the local CLI) |
 | `THEGAN_PROVIDER` | no | `openrouter` (`openrouter`/`openai`/`anthropic`/`google`) |
 | `OPENROUTER_API_KEY` | yes for `openrouter` | — |
@@ -233,6 +234,9 @@ environment win; `THEGAN_ENV_FILE` points at a different file.
 | `THEGAN_MODEL` | no | `deepseek/deepseek-v4.1-flash` |
 | `THEGAN_MODELS` | no | — (comma-separated `[provider:]model` entries offered by `/model`; unset means just `THEGAN_MODEL`) |
 | `THEGAN_MAX_TOKENS` | no | `4096` (Anthropic requires it; Gemini uses it when set) |
+| `THEGAN_UTILITY_MODEL` | no | `google/gemma-4-26b-a4b-it` (cheap model for the live status summaries; empty falls back to raw `⚙ bash …` labels) |
+| `THEGAN_SUMMARY_FIRST` | no | `10` (seconds before the first status summary of a turn) |
+| `THEGAN_SUMMARY_INTERVAL` | no | `15` (seconds between further status summaries) |
 | `THEGAN_CHAT` | for `--serve`/`--curate`/`--check` (unless `THEGAN_ALLOW_ANY=1`) | — (not used by the local CLI) |
 | `THEGAN_ALLOW_ANY` | no | `0` (`1` lets any chat use the bot — dangerous) |
 | `THEGAN_MAX_AGE` | no | `600` (seconds; older Telegram messages are dropped) |
@@ -263,6 +267,7 @@ environment win; `THEGAN_ENV_FILE` points at a different file.
 | `THEGAN_TURN_TIMEOUT` | no | `300` (seconds; force-stop a stuck turn) |
 | `THEGAN_STATUS` | no | on (`off` hides the status footer) |
 | `THEGAN_JOB_NOTIFY` | no | on (`off`: no notice when a `spawn` job stops running) |
+| `THEGAN_BOOT_NOTICE` | no | on (`off`: no "new process started" notice on boot) |
 | `THEGAN_DAILY_BUDGET` | no | — (USD; report-only daily budget for the status footer and `/cost`) |
 | `THEGAN_COST_MAX` | no | `2000` (lines in `cost.jsonl` before the oldest move to `cost.1.jsonl`) |
 | `THEGAN_PRICE_IN` | no | — (USD per 1M prompt tokens; fallback only) |
@@ -271,6 +276,7 @@ environment win; `THEGAN_ENV_FILE` points at a different file.
 | `THEGAN_UPLOAD_DIR` | no | `$XDG_DATA_HOME/thegan/uploads` |
 | `THEGAN_MAX_UPLOAD_MB` | no | `20` (attachments larger than this are refused) |
 | `THEGAN_API_BASE` | no | — (override the Bot API base, for tests) |
+| `THEGAN_SOCKET` | no | `/tmp/thegan.sock` on Unix, `%TEMP%\thegan.sock` on Windows (socket `--send` talks to) |
 | `THEGAN_LOG` | no | `info` (`quiet`/`info`/`debug`) |
 | `THEGAN_MEMORY` | no | `core+log` (`off`/`core`/`core+log`) |
 | `THEGAN_MEMORY_DIR` | no | `$XDG_DATA_HOME/thegan` |
