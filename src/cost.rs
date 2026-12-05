@@ -369,6 +369,8 @@ mod tests {
             upload_dir: std::env::temp_dir(),
             vision: false,
             max_upload_bytes: 0,
+            send_chat: None,
+            max_send_bytes: 0,
             boot_notice: false,
             job_notify: false,
             memory: crate::config::MemoryConfig {

@@ -907,6 +907,8 @@ mod tests {
             upload_dir: std::env::temp_dir().join("thegan-test-model"),
             vision: true,
             max_upload_bytes: 1024,
+            send_chat: None,
+            max_send_bytes: 1024,
             boot_notice: false,
             job_notify: false,
             daily_budget: None,

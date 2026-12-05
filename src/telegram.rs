@@ -2359,6 +2359,241 @@ async fn tg_post(
     Err(last_err)
 }
 
+/// Read timeout for one upload. The normal API client's 30 s is far too short
+/// for a 20 MB file on a home uplink, while an upload that never finishes must
+/// still die; the turn watchdog (`THEGAN_TURN_TIMEOUT`) stays the outer bound.
+const UPLOAD_TIMEOUT: Duration = Duration::from_secs(240);
+
+/// Bot API method that renders this kind of file.
+fn upload_method(kind: crate::config::FileKind) -> &'static str {
+    match kind {
+        crate::config::FileKind::Document => "sendDocument",
+        crate::config::FileKind::Photo => "sendPhoto",
+    }
+}
+
+/// Client for uploads: same shape as [`api_client`], longer timeout.
+fn upload_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .timeout(UPLOAD_TIMEOUT)
+        .connect_timeout(Duration::from_secs(15))
+        .build()
+        .unwrap_or_else(|_| reqwest::Client::new())
+}
+
+/// MIME type for an outgoing file, from its extension.
+///
+/// Telegram accepts a document of any type, but the type decides how it is
+/// shown: without `image/*` a photo arrives as a file, and a named PDF or ZIP
+/// gets the right client icon. `None` lets the API guess (it falls back to
+/// `application/octet-stream`), which is fine for everything unknown.
+fn mime_for_send(path: &str) -> Option<&'static str> {
+    let ext = std::path::Path::new(path)
+        .extension()?
+        .to_str()?
+        .to_ascii_lowercase();
+    Some(match ext.as_str() {
+        "jpg" | "jpeg" | "jpe" => "image/jpeg",
+        "png" => "image/png",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "bmp" => "image/bmp",
+        "svg" => "image/svg+xml",
+        "pdf" => "application/pdf",
+        "zip" => "application/zip",
+        "gz" | "tgz" => "application/gzip",
+        "tar" => "application/x-tar",
+        "txt" | "log" | "md" => "text/plain",
+        "csv" => "text/csv",
+        "json" => "application/json",
+        "mp3" => "audio/mpeg",
+        "ogg" | "oga" => "audio/ogg",
+        "m4a" => "audio/mp4",
+        "mp4" => "video/mp4",
+        _ => return None,
+    })
+}
+
+/// The file name to send, never empty and never a path.
+fn send_name(path: &str) -> String {
+    std::path::Path::new(path)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|n| !n.is_empty())
+        .unwrap_or_else(|| "file".to_string())
+}
+
+/// Read the file to upload, enforcing the size cap.
+///
+/// The read runs on the blocking pool: it is plain `std::fs`, and the async
+/// workers must not stall while a multi-megabyte file comes off disk. The cap
+/// is checked before the read, so an absurd path (a core dump, a disk image)
+/// is rejected instead of being loaded into memory first.
+async fn read_for_send(cfg: &Config, path: &str) -> Result<Vec<u8>, String> {
+    let limit = cfg.max_send_bytes;
+    let path = path.to_string();
+    tokio::task::spawn_blocking(move || -> Result<Vec<u8>, String> {
+        let meta = std::fs::metadata(&path).map_err(|e| format!("{path}: {e}"))?;
+        if !meta.is_file() {
+            return Err(format!("{path} is not a regular file"));
+        }
+        if limit > 0 && meta.len() > limit {
+            return Err(format!(
+                "{path} is {} bytes; the send limit is {} bytes (THEGAN_MAX_SEND_MB)",
+                meta.len(),
+                limit
+            ));
+        }
+        std::fs::read(&path).map_err(|e| format!("{path}: {e}"))
+    })
+    .await
+    .map_err(|e| format!("read task: {e}"))?
+}
+
+/// Upload a local file into the chat as a document or a photo.
+///
+/// Hand-rolled against the Bot API: `sendDocument`/`sendPhoto` need
+/// `multipart/form-data`, which reqwest's `multipart` feature provides without
+/// a second HTTP stack. The file is read once and its bytes are cloned per
+/// attempt (`Part` owns them), so a retry after a 5xx costs a copy of the
+/// buffer rather than a second read from disk.
+pub async fn send_file(
+    cfg: &Config,
+    path: &str,
+    caption: &str,
+    kind: crate::config::FileKind,
+) -> Result<(i64, String), String> {
+    let url = format!("{}/{}", base(cfg), upload_method(kind));
+    send_file_with(&upload_client(), cfg, &url, path, caption, kind).await
+}
+
+/// The upload itself, against an explicit client and URL. Split out so the
+/// tests can point it at a local socket instead of Telegram (the URL is built
+/// from `THEGAN_API_BASE`, which is process-wide and racy under `cargo test`).
+async fn send_file_with(
+    client: &reqwest::Client,
+    cfg: &Config,
+    url: &str,
+    path: &str,
+    caption: &str,
+    kind: crate::config::FileKind,
+) -> Result<(i64, String), String> {
+    const ATTEMPTS: usize = 3;
+    let chat_id = cfg
+        .send_chat
+        .ok_or("no chat to send to (set THEGAN_CHAT or THEGAN_SEND_CHAT)")?;
+    let name = send_name(path);
+    let bytes = read_for_send(cfg, path).await?;
+    let mime = mime_for_send(path);
+    let field = match kind {
+        crate::config::FileKind::Document => "document",
+        crate::config::FileKind::Photo => "photo",
+    };
+    let mut last_err = String::new();
+    for attempt in 1..=ATTEMPTS {
+        let mut part = reqwest::multipart::Part::stream(reqwest::Body::from(bytes.clone()))
+            .file_name(name.clone());
+        if let Some(mime) = mime {
+            part = part
+                .mime_str(mime)
+                .map_err(|e| format!("mime {mime}: {e}"))?;
+        }
+        let mut form = reqwest::multipart::Form::new()
+            .text("chat_id", chat_id.to_string())
+            .part(field, part);
+        if !caption.is_empty() {
+            form = form.text("caption", caption.to_string());
+        }
+        let (retryable, delay) = match client.post(url).multipart(form).send().await {
+            Ok(resp) => {
+                let status = resp.status();
+                let text = resp.text().await.unwrap_or_default();
+                let value: Option<serde_json::Value> = serde_json::from_str(&text).ok();
+                if status.is_success() {
+                    if let Some(mid) = value
+                        .as_ref()
+                        .filter(|v| v["ok"].as_bool() == Some(true))
+                        .and_then(|v| v["result"]["message_id"].as_i64())
+                    {
+                        crate::info!(
+                            "→ chat {chat_id}: sent {name} ({}, {} bytes, message {mid})",
+                            kind.label(),
+                            bytes.len()
+                        );
+                        return Ok((mid, name));
+                    }
+                    // A 200 with an unparsable or unexpected body is a proxy
+                    // in the way, not a rejection: retry, like `tg_post`.
+                    last_err = format!("{status}: invalid response {}", crate::log::snippet(&text, 120));
+                    (true, attempt as u64)
+                } else {
+                    let detail = value
+                        .as_ref()
+                        .and_then(|v| v["description"].as_str())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| crate::log::snippet(&text, 120));
+                    last_err = format!("{status}: {detail}");
+                    let retry_after = value
+                        .as_ref()
+                        .and_then(|v| v["parameters"]["retry_after"].as_u64())
+                        .unwrap_or(attempt as u64)
+                        .clamp(1, 30);
+                    (status.as_u16() == 429 || status.is_server_error(), retry_after)
+                }
+            }
+            Err(e) => {
+                // The URL carries the bot token; keep it out of the journal.
+                last_err = e.to_string().replace(url, "<telegram>");
+                (true, attempt as u64)
+            }
+        };
+        if attempt < ATTEMPTS && retryable {
+            crate::info!("telegram upload {name}: {last_err}; retry {attempt}/{ATTEMPTS} in {delay}s");
+            tokio::time::sleep(Duration::from_secs(delay)).await;
+            continue;
+        }
+        break;
+    }
+    crate::error!("telegram upload {name} for chat {chat_id} failed after {ATTEMPTS} attempt(s): {last_err}");
+    Err(format!("could not send {name}: {last_err}"))
+}
+
+/// The Telegram channel as seen by the `send_file` tool.
+///
+/// The tool itself knows nothing about Telegram: it takes the trait object the
+/// service installed and hands over a path. That keeps the CLI honest — it has
+/// no chat, so it never advertises the tool — and keeps one implementation of
+/// the upload in one place.
+pub struct TelegramSender {
+    cfg: Config,
+}
+
+impl TelegramSender {
+    pub fn new(cfg: &Config) -> Self {
+        TelegramSender { cfg: cfg.clone() }
+    }
+}
+
+impl crate::config::Sender for TelegramSender {
+    fn send_file(
+        &self,
+        path: &str,
+        caption: &str,
+        kind: crate::config::FileKind,
+    ) -> Result<(i64, String), String> {
+        let cfg = self.cfg.clone();
+        let path = path.to_string();
+        let caption = caption.to_string();
+        // The tool loop is synchronous and sits inside the service's own
+        // runtime, where a nested `block_on` would panic; the upload therefore
+        // runs on its own thread with its own runtime — the same route the web
+        // and MCP tools take.
+        crate::tools::web::run_http(move || async move {
+            send_file(&cfg, &path, &caption, kind).await
+        })
+    }
+}
+
 /// Send a message, splitting anything longer than Telegram's limit into
 /// several messages instead of losing it to "message is too long". Command
 /// replies (`/memory`, `/cost`, `/jobs`, `/status`) and notices go through
@@ -2631,6 +2866,8 @@ mod tests {
             upload_dir,
             vision: true,
             max_upload_bytes: 1024 * 1024,
+            send_chat: Some(1),
+            max_send_bytes: 1024 * 1024,
             // Off: tests must not try to reach Telegram on startup.
             boot_notice: false,
             daily_budget: None,
@@ -2649,6 +2886,265 @@ mod tests {
                 curate_auto: false,
             },
         }
+    }
+
+    /// A throwaway server that records one upload and answers with a message.
+    /// Reads until the whole request is in (Content-Length), so the multipart
+    /// body — file bytes included — is actually there to be checked.
+    fn spawn_upload_mock(
+        fail_first: bool,
+    ) -> (String, Arc<StdMutex<String>>, std::thread::JoinHandle<()>) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let seen = Arc::new(StdMutex::new(String::new()));
+        let seen_srv = seen.clone();
+        let handle = std::thread::spawn(move || {
+            let mut sorted = false;
+            for stream in listener.incoming() {
+                let mut stream = match stream {
+                    Ok(s) => s,
+                    Err(_) => break,
+                };
+                let mut raw: Vec<u8> = Vec::new();
+                let mut buf = [0u8; 4096];
+                let mut want = usize::MAX;
+                loop {
+                    let n = match stream.read(&mut buf) {
+                        Ok(0) => break,
+                        Ok(n) => n,
+                        Err(_) => break,
+                    };
+                    raw.extend_from_slice(&buf[..n]);
+                    if want == usize::MAX {
+                        if let Some(head) = find_header_end(&raw) {
+                            let head_text = String::from_utf8_lossy(&raw[..head]).to_lowercase();
+                            let len = head_text
+                                .lines()
+                                .find_map(|l| l.strip_prefix("content-length:"))
+                                .and_then(|v| v.trim().parse::<usize>().ok())
+                                .unwrap_or(0);
+                            want = head + 4 + len;
+                        }
+                    }
+                    if raw.len() >= want {
+                        break;
+                    }
+                }
+                seen_srv
+                    .lock()
+                    .unwrap()
+                    .push_str(&String::from_utf8_lossy(&raw));
+                let (status, body) = if fail_first && !sorted {
+                    sorted = true;
+                    ("500 Internal Server Error", r#"{"ok":false,"description":"boom"}"#.to_string())
+                } else {
+                    (
+                        "200 OK",
+                        r#"{"ok":true,"result":{"message_id":77}}"#.to_string(),
+                    )
+                };
+                let head = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(body.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+        (base, seen, handle)
+    }
+
+    /// Offset just past the `\r\n\r\n` that ends the request headers.
+    fn find_header_end(raw: &[u8]) -> Option<usize> {
+        raw.windows(4).position(|w| w == b"\r\n\r\n")
+    }
+
+    #[tokio::test]
+    async fn uploads_a_document_as_multipart() {
+        let (base, seen, _srv) = spawn_upload_mock(false);
+        let dir = std::env::temp_dir().join(format!("thegan-send-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("bericht.txt");
+        std::fs::write(&file, b"hallo welt").unwrap();
+
+        let cfg = test_config(dir.clone());
+        let url = format!("{base}/sendDocument");
+        let (id, name) = send_file_with(
+            &api_client(),
+            &cfg,
+            &url,
+            file.to_str().unwrap(),
+            "ein Text",
+            crate::config::FileKind::Document,
+        )
+        .await
+        .expect("upload");
+        assert_eq!(id, 77);
+        assert_eq!(name, "bericht.txt");
+
+        let req = seen.lock().unwrap().clone();
+        // The multipart body carries the field name, the file name and the
+        // bytes; the caption travels as a text field.
+        assert!(req.contains("name=\"document\""), "{req}");
+        assert!(req.contains("filename=\"bericht.txt\""), "{req}");
+        assert!(req.contains("hallo welt"), "{req}");
+        assert!(req.contains("name=\"caption\""), "{req}");
+        assert!(req.contains("name=\"chat_id\""), "{req}");
+        assert!(req.starts_with("POST /sendDocument"), "{req}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn upload_retries_a_500_and_keeps_the_bytes() {
+        let (base, seen, _srv) = spawn_upload_mock(true);
+        let dir = std::env::temp_dir().join(format!("thegan-send2-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("x.bin");
+        std::fs::write(&file, b"payload-1234").unwrap();
+
+        let cfg = test_config(dir.clone());
+        let url = format!("{base}/sendDocument");
+        let (id, _) = send_file_with(
+            &api_client(),
+            &cfg,
+            &url,
+            file.to_str().unwrap(),
+            "",
+            crate::config::FileKind::Document,
+        )
+        .await
+        .expect("retry should succeed");
+        assert_eq!(id, 77);
+        let req = seen.lock().unwrap().clone();
+        // Two attempts, and the second one still carries the file.
+        assert_eq!(req.matches("POST /sendDocument").count(), 2, "{req}");
+        assert_eq!(req.matches("payload-1234").count(), 2, "{req}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn photo_uses_sendphoto_and_the_right_mime() {
+        let (base, seen, _srv) = spawn_upload_mock(false);
+        let dir = std::env::temp_dir().join(format!("thegan-send3-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("bild.png");
+        std::fs::write(&file, vec![0x89u8, b'P', b'N', b'G']).unwrap();
+        let cfg = test_config(dir.clone());
+        let url = format!("{base}/sendPhoto");
+        send_file_with(
+            &api_client(),
+            &cfg,
+            &url,
+            file.to_str().unwrap(),
+            "",
+            crate::config::FileKind::Photo,
+        )
+        .await
+        .expect("upload");
+        let req = seen.lock().unwrap().clone();
+        assert!(req.starts_with("POST /sendPhoto"), "{req}");
+        assert!(req.contains("name=\"photo\""), "{req}");
+        assert!(req.contains("image/png"), "{req}");
+        assert!(req.contains("filename=\"bild.png\""), "{req}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn an_oversize_file_is_refused_before_it_is_read() {
+        let dir = std::env::temp_dir().join(format!("thegan-send4-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("big.bin");
+        std::fs::write(&file, vec![0u8; 2048]).unwrap();
+        let mut cfg = test_config(dir.clone());
+        cfg.max_send_bytes = 1024;
+        let err = read_for_send(&cfg, file.to_str().unwrap())
+            .await
+            .unwrap_err();
+        assert!(err.contains("send limit"), "{err}");
+        // Directories are not uploadable either.
+        let err = read_for_send(&cfg, dir.to_str().unwrap())
+            .await
+            .unwrap_err();
+        assert!(err.contains("regular file"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The live round trip against the real Bot API needs a token and a chat
+    /// and is therefore ignored, exactly like the other network tests in this
+    /// repo (see `tools/web.rs`). Run it explicitly after a change to the
+    /// upload path:
+    ///   cargo test -- --ignored live_send_file_round_trip
+    /// The chat that receives the test file is the real one — that is the
+    /// point of the test, so run it when an unexpected message is acceptable.
+    #[tokio::test]
+    #[ignore]
+    async fn live_send_file_round_trip() {
+        let _ = crate::config::load_env_file();
+        let Ok(token) = std::env::var("TELEGRAM_TOKEN") else {
+            eprintln!("skipped: TELEGRAM_TOKEN is not set");
+            return;
+        };
+        let chat: i64 = std::env::var("THEGAN_CHAT")
+            .expect("THEGAN_CHAT")
+            .trim()
+            .parse()
+            .expect("chat id");
+        let dir = std::env::temp_dir().join("thegan-live-send");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("thegan-send-test.png");
+        // A 2x2 PNG (green), written byte by byte so the test needs no encoder.
+        std::fs::write(&path, PNG_2X2).unwrap();
+
+        let mut cfg = test_config(dir.clone());
+        cfg.telegram_token = token;
+        cfg.send_chat = Some(chat);
+        let (id, name) = send_file(
+            &cfg,
+            path.to_str().unwrap(),
+            "Thegan send_file live test",
+            crate::config::FileKind::Photo,
+        )
+        .await
+        .expect("live photo upload");
+        assert!(id > 0, "no message id");
+        assert_eq!(name, "thegan-send-test.png");
+
+        // The same bytes as a document go through the other Bot API method.
+        let (doc_id, _) = send_file(
+            &cfg,
+            path.to_str().unwrap(),
+            "Thegan send_file live test (document)",
+            crate::config::FileKind::Document,
+        )
+        .await
+        .expect("live document upload");
+        assert!(doc_id > 0);
+        crate::info!("live send_file ok: photo message {id}, document message {doc_id}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A 2x2 RGB PNG. Keeping the bytes in the test avoids an encoder
+    /// dependency, and Telegram validates the type anyway — a file that is not
+    /// really a PNG would be rejected by `sendPhoto` and the test would notice.
+    const PNG_2X2: [u8; 72] = [
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
+        0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x02,
+        0x08, 0x02, 0x00, 0x00, 0x00, 0xfd, 0xd4, 0x9a, 0x73, 0x00, 0x00, 0x00,
+        0x0f, 0x49, 0x44, 0x41, 0x54, 0x78, 0xda, 0x63, 0x60, 0x38, 0xc1, 0x00,
+        0x42, 0x10, 0x0a, 0x00, 0x15, 0xee, 0x03, 0x21, 0x11, 0xc9, 0xab, 0x9b,
+        0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+    ];
+
+    #[test]
+    fn mime_and_name_come_from_the_path() {
+        assert_eq!(mime_for_send("/tmp/a.PNG"), Some("image/png"));
+        assert_eq!(mime_for_send("/tmp/a.pdf"), Some("application/pdf"));
+        assert_eq!(mime_for_send("/tmp/a.unknown"), None);
+        assert_eq!(mime_for_send("/tmp/noext"), None);
+        assert_eq!(send_name("/tmp/some dir/x y.txt"), "x y.txt");
+        assert_eq!(send_name("/"), "file");
     }
 
     /// A throwaway HTTP server: `getFile` returns a fixed path, everything else

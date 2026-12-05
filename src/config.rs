@@ -3,6 +3,47 @@
 use std::env;
 use std::path::{Path, PathBuf};
 
+/// What a tool needs from the chat channel it answers into.
+///
+/// A `Config` is built from the environment before any channel exists, and a
+/// tool is advertised with a fixed schema, so both must answer "can this
+/// process send a file?" without holding a handle on Telegram. This trait is
+/// the answer: the service installs an implementation at startup, the registry
+/// offers `send_file` only when one is there, and the CLI — which has no chat —
+/// never sees the tool instead of getting one that can only fail.
+pub trait Sender: Send + Sync {
+    /// Upload `path` as `kind` (document or photo) with an optional caption.
+    /// Returns `(message_id, filename)` on success.
+    fn send_file(&self, path: &str, caption: &str, kind: FileKind) -> Result<(i64, String), String>;
+}
+
+/// The two Bot API renderings the tool offers. Lives next to the trait so it
+/// stays independent of the channel implementation; the Telegram layer maps it
+/// onto `sendDocument` / `sendPhoto`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileKind {
+    Document,
+    Photo,
+}
+
+impl FileKind {
+    /// Parse the tool argument; `None` for anything the model should not send.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "document" | "file" => Some(FileKind::Document),
+            "photo" | "image" => Some(FileKind::Photo),
+            _ => None,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            FileKind::Document => "document",
+            FileKind::Photo => "photo",
+        }
+    }
+}
+
 pub const DEFAULT_MODEL: &str = "deepseek/deepseek-v4.1-flash";
 pub const DEFAULT_SYSTEM_PROMPT: &str = r#"You are Thegan, a personal assistant running as a small Rust agent on the user's own Linux machine. You talk to the user over Telegram. You help by actually doing things — reading files, running shell commands, editing and writing files — using the tools below, not by describing what someone could do.
 
@@ -19,7 +60,15 @@ Available tools:
 - grep: search files under a directory
 - web_search: search the web for titles, URLs and snippets
 - web_fetch: fetch a URL and return its readable text
+- send_file: send a local file or image into the user's Telegram chat (only
+  where a chat is connected; absent in the local CLI)
 - memory: search or add durable long-term memories
+
+Delivering a file: when the user asks for a file, image, screenshot, chart, log
+or archive, use send_file — do not just print its path. A file that only exists
+as a path is useless on a phone. Files you already have on disk, or that you
+produce with the other tools (write, bash), can be sent the same way; in the
+local CLI there is no chat, the file stays on disk and you say where it is.
 
 Tools whose names start with `mcp__` come from external MCP servers configured
 by the user (`THEGAN_MCP_SERVERS`). They are ordinary tools: call them by their
@@ -125,6 +174,19 @@ pub struct Config {
     pub vision: bool,
     /// Largest attachment to download, in bytes (`THEGAN_MAX_UPLOAD_MB`).
     pub max_upload_bytes: u64,
+    /// Target chat for files the agent sends to Telegram (`THEGAN_SEND_CHAT`),
+    /// which is also what enables the `send_file` tool. `None` — the default,
+    /// and always the case for the local CLI — leaves the tool out of the
+    /// advertised tool list, and without a chat the model would have nowhere
+    /// to send to. Set it to the chat that should receive the files; the
+    /// Telegram service falls back to `THEGAN_CHAT` when it is not set, so the
+    /// normal single-chat setup needs no extra variable.
+    pub send_chat: Option<i64>,
+    /// Largest file the `send_file` tool may upload, in bytes
+    /// (`THEGAN_MAX_SEND_MB`, default 20 like the receive cap). This is a
+    /// deliberate limit below the Bot API's own: the file is read into memory
+    /// on a small host, and a stuck upload must not outlive the turn.
+    pub max_send_bytes: u64,
     /// Send a short "new process started" notice to the owner on boot
     /// (`THEGAN_BOOT_NOTICE`, default on). The notice names the version, the
     /// model, the pid and whether the previous run exited cleanly, so deploys
@@ -268,6 +330,10 @@ impl Config {
         } else {
             None
         };
+        // An empty THEGAN_SEND_CHAT means "use the allowed chat": one variable
+        // less for the normal one-chat setup, while an explicit id keeps the
+        // files going somewhere else than the commands come from.
+        let send_chat = send_chat(telegram).or(allowed_chat);
         if !problems.is_empty() {
             return Err(format!(
                 "incomplete configuration:\n  - {}\n\
@@ -314,6 +380,8 @@ impl Config {
                 .unwrap_or_else(|_| data_dir().join("thegan").join("uploads")),
             vision: env_bool("THEGAN_VISION", true),
             max_upload_bytes: env_usize("THEGAN_MAX_UPLOAD_MB", 20) as u64 * 1024 * 1024,
+            send_chat,
+            max_send_bytes: env_usize("THEGAN_MAX_SEND_MB", 20) as u64 * 1024 * 1024,
             boot_notice: env_bool("THEGAN_BOOT_NOTICE", true),
             job_notify: env_bool("THEGAN_JOB_NOTIFY", true),
             daily_budget: env::var("THEGAN_DAILY_BUDGET")
@@ -542,6 +610,33 @@ fn allowed_chat() -> Result<Option<i64>, String> {
             .map_err(|_| format!("THEGAN_CHAT={v:?} is not a valid chat id")),
         Err(_) if env_bool("THEGAN_ALLOW_ANY", false) => Ok(None),
         Err(_) => Err("THEGAN_CHAT is not set (set THEGAN_ALLOW_ANY=1 to allow any chat)".into()),
+    }
+}
+
+/// `THEGAN_SEND_CHAT` — the chat the `send_file` tool posts to. Only the
+/// Telegram service can send, so the CLI always reports `None` and the tool
+/// stays unadvertised. An unset value falls back to the allowed chat (the
+/// usual case: the one chat that may talk to the bot), which keeps `send_file`
+/// working without a second variable for the normal setup.
+fn send_chat(telegram: bool) -> Option<i64> {
+    if !telegram {
+        return None;
+    }
+    let parsed = env::var("THEGAN_SEND_CHAT")
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+        .map(|v| {
+            v.parse::<i64>()
+                .map_err(|_| format!("THEGAN_SEND_CHAT={v:?} is not a valid chat id"))
+        });
+    match parsed {
+        Some(Ok(id)) => Some(id),
+        Some(Err(e)) => {
+            crate::error!("{e}; send_file is disabled");
+            None
+        }
+        None => None,
     }
 }
 

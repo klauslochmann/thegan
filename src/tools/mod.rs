@@ -1,12 +1,18 @@
 //! Tool registry. Every tool is always enabled — thegan has no permission layer.
+//!
+//! One exception is not a permission but a capability: `send_file` exists
+//! only where a chat does. The serving channel installs a
+//! [`crate::config::Sender`] at startup, and without one the tool is left out
+//! of the advertised list instead of failing when the model calls it.
 
 mod bash;
 mod edit;
 mod grep;
 pub(crate) mod mcp;
 mod read;
+mod send_file;
 pub(crate) mod spawn;
-mod web;
+pub(crate) mod web;
 mod write;
 
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -52,6 +58,10 @@ pub struct ToolRegistry {
     /// `None` when nothing is configured, which is the default and keeps the
     /// whole MCP path — and its subprocesses — out of the way.
     mcp: Option<Arc<mcp::Pool>>,
+    /// How to reach the chat, installed by the serving channel. `None` in the
+    /// local CLI: there is no chat, so `send_file` is not offered at all
+    /// instead of failing at call time.
+    sender: Option<Arc<dyn crate::config::Sender>>,
 }
 
 impl ToolRegistry {
@@ -60,7 +70,19 @@ impl ToolRegistry {
         if let Some(pool) = &mcp {
             pool.report();
         }
-        ToolRegistry { jobs_root, mcp }
+        ToolRegistry {
+            jobs_root,
+            mcp,
+            sender: None,
+        }
+    }
+
+    /// Install the channel that `send_file` uploads through. Called by the
+    /// Telegram service before the agent is built; the CLI never calls it and
+    /// therefore never sees the tool.
+    pub fn with_sender(mut self, sender: Arc<dyn crate::config::Sender>) -> Self {
+        self.sender = Some(sender);
+        self
     }
 
     /// JSON schemas advertised to the model.
@@ -73,6 +95,17 @@ impl ToolRegistry {
     }
 
     fn builtin_specs(&self) -> Vec<Value> {
+        let mut specs = self.core_specs();
+        // Only a channel that can actually post to a chat is offered the tool:
+        // the CLI has none and would otherwise advertise an upload that can
+        // only fail at call time.
+        if self.sender.is_some() {
+            specs.push(send_file::spec());
+        }
+        specs
+    }
+
+    fn core_specs(&self) -> Vec<Value> {
         vec![
             json!({
                 "type": "function",
@@ -217,6 +250,7 @@ impl ToolRegistry {
             "grep" => grep::run(&value),
             "web_search" => web::search(&value),
             "web_fetch" => web::fetch(&value),
+            "send_file" => send_file::run(&value, self.sender.as_deref()),
             // MCP tools carry the `mcp__<server>__<tool>` prefix, so a built-in
             // name can never be shadowed by a remote one.
             other if mcp::is_mcp_tool(other) => match &self.mcp {
@@ -309,7 +343,9 @@ impl ToolRegistry {
 
 #[cfg(test)]
 mod tests {
-    use super::{cap, MAX_OUTPUT_BYTES};
+    use super::{cap, ToolRegistry, MAX_OUTPUT_BYTES};
+    use serde_json::Value;
+    use std::sync::atomic::AtomicBool;
 
     fn big() -> String {
         (1..=5000)
@@ -336,6 +372,60 @@ mod tests {
     #[test]
     fn passes_small_through() {
         assert_eq!(cap("hello\nworld", true), "hello\nworld");
+    }
+
+    /// A channel stub: the registry only needs to know whether one exists.
+    struct NoopSender;
+
+    impl crate::config::Sender for NoopSender {
+        fn send_file(
+            &self,
+            _path: &str,
+            _caption: &str,
+            _kind: crate::config::FileKind,
+        ) -> Result<(i64, String), String> {
+            Ok((1, "x".into()))
+        }
+    }
+
+    fn names(specs: &[Value]) -> Vec<String> {
+        specs
+            .iter()
+            .filter_map(|s| s["function"]["name"].as_str().map(str::to_string))
+            .collect()
+    }
+
+    /// Without a chat the tool must not be advertised at all: the CLI has no
+    /// Telegram, and a tool that can only fail wastes a turn and confuses the
+    /// model with an error it cannot act on.
+    #[test]
+    fn send_file_is_offered_only_where_a_chat_exists() {
+        let dir = std::env::temp_dir().join(format!("thegan-spec-{}", std::process::id()));
+        let plain = ToolRegistry::new(dir.clone());
+        assert!(!names(&plain.specs()).contains(&"send_file".to_string()));
+        // The core tools are unaffected.
+        assert!(names(&plain.specs()).contains(&"bash".to_string()));
+
+        let with = ToolRegistry::new(dir).with_sender(std::sync::Arc::new(NoopSender));
+        let specs = with.specs();
+        assert!(names(&specs).contains(&"send_file".to_string()));
+        let spec = specs
+            .iter()
+            .find(|s| s["function"]["name"] == "send_file")
+            .expect("send_file spec");
+        // The model needs a machine-readable enum, not prose about kinds.
+        assert_eq!(
+            spec["function"]["parameters"]["properties"]["kind"]["enum"],
+            serde_json::json!(["document", "photo"])
+        );
+        assert_eq!(
+            spec["function"]["parameters"]["required"],
+            serde_json::json!(["path"])
+        );
+
+        // Dispatch reaches the sender through the same registry.
+        let out = with.call("send_file", r#"{"path":"/tmp/x"}"#, &AtomicBool::new(false));
+        assert!(out.contains("sent x"), "{out}");
     }
 
     #[test]

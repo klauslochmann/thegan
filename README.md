@@ -123,6 +123,10 @@ helper.
   overwrites an existing unit, so on a host installed before this change add
   `KillMode=process` to `~/.config/systemd/user/thegan.service` manually and
   run `systemctl --user daemon-reload`.
+- **Files go both ways.** `send_file` uploads a local file or image into the
+  chat as a document or a photo, so "send me that log" ends with a file you can
+  open, not a path. It is available exactly where a chat is: the Telegram
+  service offers it, the local CLI does not.
 - **Web access.** `web_fetch` downloads any http(s) URL and returns its
   readable text (HTML stripped of tags and scripts). `web_search` tries a
   configurable ordered list of backends (`THEGAN_SEARCH_BACKENDS`, default
@@ -275,6 +279,8 @@ environment win; `THEGAN_ENV_FILE` points at a different file.
 | `THEGAN_VISION` | no | `on` (`off` never inlines images; only the saved path is sent) |
 | `THEGAN_UPLOAD_DIR` | no | `$XDG_DATA_HOME/thegan/uploads` |
 | `THEGAN_MAX_UPLOAD_MB` | no | `20` (attachments larger than this are refused) |
+| `THEGAN_SEND_CHAT` | no | the chat from `THEGAN_CHAT` (chat `send_file` uploads to; an unset value reuses the allowed chat, and without a chat the tool is not offered) |
+| `THEGAN_MAX_SEND_MB` | no | `20` (largest file `send_file` will upload) |
 | `THEGAN_API_BASE` | no | — (override the Bot API base, for tests) |
 | `THEGAN_SOCKET` | no | `/tmp/thegan.sock` on Unix, `%TEMP%\thegan.sock` on Windows (socket `--send` talks to) |
 | `THEGAN_LOG` | no | `info` (`quiet`/`info`/`debug`) |
@@ -536,6 +542,31 @@ prefer not to pay for image tokens), set `THEGAN_VISION=off`: Thegan then only
 names the saved path. If a model rejects image input, the turn is retried once
 automatically without the images. Attachments larger than `THEGAN_MAX_UPLOAD_MB`
 (default 20 MB — Telegram's own bot limit) are refused with a short notice.
+
+### Sending files and images
+
+The other direction works with the same tool the agent already uses for
+everything else: `send_file`. Ask for a file and Thegan uploads it into the
+chat instead of naming a path you cannot open on a phone.
+
+```
+send me the config file and a screenshot of the site
+```
+
+The tool takes a `path` (required), a `caption` and a `kind` of `document`
+(default — the file arrives as-is) or `photo` (a `jpg`/`png` is rendered inline
+instead of as a file attachment). It posts through `sendDocument`/`sendPhoto`
+with a hand-rolled multipart body, retries a 5xx or 429 up to three times and
+reports the message id; a rejected upload comes back to the model as text, so it
+can fix the path and try again in the same turn.
+
+`send_file` only exists where a chat does. The Telegram service installs the
+channel and offers the tool; the local CLI does not, so a `thegan` session in a
+terminal never advertises an upload that could only fail — there, the answer
+stays a path. Files up to `THEGAN_MAX_SEND_MB` (default 20, as for receiving)
+can be sent, well inside what the Bot API allows (10 MB for a photo, 50 MB for
+a document), because the file is read into memory on the way out; the upload has
+its own 240-second timeout so it cannot outlive the turn.
 
 ## systemd
 

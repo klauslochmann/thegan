@@ -176,6 +176,15 @@ async fn run() -> Result<(), String> {
                     .map(|c| c.to_string())
                     .unwrap_or_else(|| "any (THEGAN_ALLOW_ANY=1)".to_string())
             );
+            println!(
+                "  send:     {}",
+                cfg.send_chat
+                    .map(|c| format!(
+                        "chat {c}, up to {} MB per file",
+                        cfg.max_send_bytes / 1_048_576
+                    ))
+                    .unwrap_or_else(|| "off (no chat connected)".to_string())
+            );
             println!("  memory:   {}", cfg.memory.dir.display());
         }
         _ => unreachable!("mode validated while parsing"),
@@ -190,5 +199,12 @@ fn prepare(cfg: &Config) -> Result<Agent, String> {
         crate::error!("memory maintain: {e}");
     }
     let jobs_root = crate::tools::spawn::jobs_root(&cfg.memory.dir);
-    Ok(Agent::new(cfg.clone(), ToolRegistry::new(jobs_root)))
+    // `send_file` only exists where a chat does: the Telegram service installs
+    // the uploader, the CLI does not and therefore never advertises the tool.
+    let registry = match cfg.send_chat {
+        Some(_) => ToolRegistry::new(jobs_root)
+            .with_sender(std::sync::Arc::new(telegram::TelegramSender::new(cfg))),
+        None => ToolRegistry::new(jobs_root),
+    };
+    Ok(Agent::new(cfg.clone(), registry))
 }
