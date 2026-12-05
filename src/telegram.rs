@@ -2363,36 +2363,80 @@ async fn tg_post(
     url: &str,
     body: &serde_json::Value,
 ) -> Result<serde_json::Value, String> {
-    let mut attempt = 0;
-    loop {
-        attempt += 1;
+    const ATTEMPTS: usize = 3;
+    let method = url.rsplit('/').next().unwrap_or("request");
+    let chat = body.get("chat_id").and_then(|v| v.as_i64());
+    let mut last_err = String::new();
+    let mut made = 0;
+    for attempt in 1..=ATTEMPTS {
+        made = attempt;
         match client.post(url).json(body).send().await {
             Ok(r) => {
                 let status = r.status();
-                let v: serde_json::Value = r.json().await.map_err(|e| e.to_string())?;
+                // Read the body first: a proxy/Telegram 5xx is often HTML, and
+                // parsing it as JSON before looking at the status turned a
+                // retryable failure into a silent message loss.
+                let text = r.text().await.unwrap_or_default();
+                let value: Option<serde_json::Value> = serde_json::from_str(&text).ok();
                 if status.is_success() {
-                    return Ok(v);
+                    if let Some(v) = value {
+                        return Ok(v);
+                    }
+                    last_err = format!("{status}: invalid JSON response");
+                } else {
+                    let detail = value
+                        .as_ref()
+                        .and_then(|v| v["description"].as_str())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| {
+                            let snippet = crate::log::snippet(&text, 120);
+                            if snippet.is_empty() {
+                                "no response body".to_string()
+                            } else {
+                                snippet
+                            }
+                        });
+                    last_err = format!("{status}: {detail}");
                 }
-                if attempt < 2 && (status.as_u16() == 429 || status.is_server_error()) {
-                    let wait = v["parameters"]["retry_after"].as_u64().unwrap_or(3).min(30);
-                    crate::info!("telegram {status}; retrying in {wait}s");
+                let retryable =
+                    status.is_success() || status.as_u16() == 429 || status.is_server_error();
+                if attempt < ATTEMPTS && retryable {
+                    let wait = value
+                        .as_ref()
+                        .and_then(|v| v["parameters"]["retry_after"].as_u64())
+                        .unwrap_or(attempt as u64)
+                        .clamp(1, 30);
+                    crate::info!(
+                        "telegram {method}: {last_err}; retry {attempt}/{ATTEMPTS} in {wait}s"
+                    );
                     tokio::time::sleep(Duration::from_secs(wait)).await;
                     continue;
                 }
-                return Err(format!(
-                    "{status}: {}",
-                    v["description"].as_str().unwrap_or("unknown error")
-                ));
             }
             Err(e) => {
-                if attempt < 2 {
-                    tokio::time::sleep(Duration::from_secs(2)).await;
+                // reqwest includes the request URL in its error text, and the
+                // Telegram URL carries the bot token. Keep it out of the journal.
+                last_err = e.to_string().replace(url, "<telegram>");
+                if attempt < ATTEMPTS {
+                    let wait = attempt as u64;
+                    crate::info!(
+                        "telegram {method}: {last_err}; retry {attempt}/{ATTEMPTS} in {wait}s"
+                    );
+                    tokio::time::sleep(Duration::from_secs(wait)).await;
                     continue;
                 }
-                return Err(e.to_string());
             }
         }
+        break;
     }
+    if let Some(chat) = chat {
+        crate::error!(
+            "telegram {method} for chat {chat} failed after {made} attempt(s): {last_err}"
+        );
+    } else {
+        crate::error!("telegram {method} failed after {made} attempt(s): {last_err}");
+    }
+    Err(last_err)
 }
 
 /// Send a message, splitting anything longer than Telegram's limit into
@@ -2730,6 +2774,49 @@ mod tests {
             }
         });
         (base, handle)
+    }
+
+    /// A proxy/Telegram 5xx can be HTML, not JSON. The status must drive the
+    /// retry decision; parsing the body first used to drop the message.
+    #[tokio::test]
+    async fn tg_post_retries_non_json_502() {
+        use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming().take(2) {
+                let mut stream = match stream {
+                    Ok(s) => s,
+                    Err(_) => break,
+                };
+                let mut buf = [0u8; 8192];
+                let _ = stream.read(&mut buf);
+                let first = hits_srv.fetch_add(1, Ordering::SeqCst) == 0;
+                let (status, ctype, body) = if first {
+                    ("502 Bad Gateway", "text/html", "<html>bad gateway</html>")
+                } else {
+                    (
+                        "200 OK",
+                        "application/json",
+                        r#"{"ok":true,"result":{"message_id":1}}"#,
+                    )
+                };
+                let head = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(body.as_bytes());
+            }
+        });
+        let client = api_client();
+        let url = format!("{base}/sendMessage");
+        let res = tg_post(&client, &url, &json!({"chat_id": 7, "text": "hi"})).await;
+        assert!(res.is_ok(), "expected retry to succeed, got {res:?}");
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
     }
 
     #[tokio::test]
