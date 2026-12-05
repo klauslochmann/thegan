@@ -508,15 +508,30 @@ impl Agent {
         !self.memory.log_enabled()
     }
 
+    /// Why a memory-writing command cannot run, if it cannot. Shared by both
+    /// channels so `/remember` reports the same reason in Telegram and the CLI.
+    pub fn memory_write_block(&self) -> Option<&'static str> {
+        if self.memory_off() {
+            Some("Memory is disabled (THEGAN_MEMORY=off).")
+        } else if self.memory_log_off() {
+            Some(
+                "The memory log is disabled (THEGAN_MEMORY=core); \
+                 /remember, /forget and /promote need it.",
+            )
+        } else {
+            None
+        }
+    }
+
     /// `/cost [days]` — spend history from `cost.jsonl`.
     pub fn cost_report(&self, days: u64) -> String {
         cost_report(&self.cfg, days)
     }
 
-    /// Messages in the session history (system prompt and injected profile
-    /// included). The `/status` view counts them.
+    /// Conversation messages after the system/profile head. `/new` reports the
+    /// same quantity, so a fresh or just-cleared session shows 0, not 1.
     fn history_len(&self) -> usize {
-        self.history.len()
+        self.history.len().saturating_sub(self.head_len())
     }
 
     /// Everything `/status` prints, as data. The Telegram poll loop keeps a
@@ -556,6 +571,12 @@ impl Agent {
     /// `/mcp` — per-server transport, tool count and connection state.
     pub fn mcp_report(&self) -> String {
         mcp_report(self.tools.mcp_health().as_deref())
+    }
+
+    /// A live handle to the MCP pool, so Telegram can answer `/mcp` without
+    /// waiting for the agent lock. `None` means no usable pool was configured.
+    pub(crate) fn mcp_pool(&self) -> Option<std::sync::Arc<crate::tools::mcp::Pool>> {
+        self.tools.mcp_pool()
     }
 
     /// Provider used by the service's own background tasks (idle curation),
@@ -599,7 +620,11 @@ impl Agent {
                 out.push_str(&format!("  {}. {} [{}]\n", i + 1, name, api.label()));
             }
         }
-        out.push_str("Switch persists across restarts.");
+        if self.cfg.persist_model {
+            out.push_str("Switch persists across restarts.");
+        } else {
+            out.push_str("Switch applies to this CLI session only.");
+        }
         out
     }
 
@@ -870,6 +895,7 @@ mod tests {
             api_key: "k".into(),
             model: model.into(),
             models: models.iter().map(|m| m.to_string()).collect(),
+            persist_model: true,
             allowed_chat: None,
             system_prompt: String::new(),
             language: "en".into(),
@@ -1020,6 +1046,44 @@ mod tests {
         assert!(list.contains("* 2. b/two [google] (active)"), "{list}");
         assert!(list.contains("  1. a/one [openrouter]"), "{list}");
         assert!(list.contains("Switch persists across restarts."), "{list}");
+    }
+
+    #[test]
+    fn cli_model_list_is_session_only() {
+        let mut c = cfg(&["a/one"], "a/one");
+        c.persist_model = false;
+        let jobs = c.memory.dir.join("jobs");
+        let a = Agent::new(c, ToolRegistry::new(jobs));
+        let list = a.model_list();
+        assert!(list.contains("CLI session only"), "{list}");
+        assert!(!list.contains("persists across restarts"), "{list}");
+    }
+
+    #[test]
+    fn memory_write_block_names_the_actual_mode() {
+        let mut c = cfg(&["m"], "m");
+        let jobs = c.memory.dir.join("jobs");
+        let a = Agent::new(c.clone(), ToolRegistry::new(jobs.clone()));
+        assert!(a.memory_write_block().is_some_and(|m| m.contains("off")));
+
+        c.memory.enabled = true;
+        c.memory.log_enabled = false;
+        let a = Agent::new(c.clone(), ToolRegistry::new(jobs.clone()));
+        assert!(a.memory_write_block().is_some_and(|m| m.contains("core")));
+
+        c.memory.log_enabled = true;
+        let a = Agent::new(c, ToolRegistry::new(jobs));
+        assert!(a.memory_write_block().is_none());
+    }
+
+    #[test]
+    fn status_history_excludes_the_system_head() {
+        let c = cfg(&["m"], "m");
+        let jobs = c.memory.dir.join("jobs");
+        let mut a = Agent::new(c, ToolRegistry::new(jobs));
+        assert_eq!(a.status_view(std::time::Instant::now()).history, 0);
+        a.history.push(Message::user("hello"));
+        assert_eq!(a.status_view(std::time::Instant::now()).history, 1);
     }
 
     #[test]

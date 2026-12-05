@@ -357,6 +357,7 @@ mod tests {
             api_key: String::new(),
             model: "m".into(),
             models: vec!["m".into()],
+            persist_model: true,
             allowed_chat: None,
             system_prompt: String::new(),
             language: "en".into(),

@@ -10,6 +10,7 @@ mod web;
 mod write;
 
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use serde_json::{json, Value};
 
@@ -50,12 +51,12 @@ pub struct ToolRegistry {
     /// External MCP servers (`THEGAN_MCP_SERVERS`), connected once at startup.
     /// `None` when nothing is configured, which is the default and keeps the
     /// whole MCP path — and its subprocesses — out of the way.
-    mcp: Option<mcp::Pool>,
+    mcp: Option<Arc<mcp::Pool>>,
 }
 
 impl ToolRegistry {
     pub fn new(jobs_root: std::path::PathBuf) -> Self {
-        let mcp = mcp::Pool::from_env();
+        let mcp = mcp::Pool::from_env().map(Arc::new);
         if let Some(pool) = &mcp {
             pool.report();
         }
@@ -298,6 +299,11 @@ impl ToolRegistry {
     /// One line per configured MCP server, or `None` when none are configured.
     pub(crate) fn mcp_health(&self) -> Option<String> {
         self.mcp.as_ref().map(|pool| pool.health())
+    }
+
+    /// Clone the pool handle for lock-free status reporting.
+    pub(crate) fn mcp_pool(&self) -> Option<Arc<mcp::Pool>> {
+        self.mcp.clone()
     }
 }
 

@@ -50,7 +50,8 @@ pub struct Needs {
     pub agent: bool,
     /// Runs a model call and can take a while (`/compact`, `/jobs`).
     pub blocking: bool,
-    /// Reads or writes the memory log — unavailable with `THEGAN_MEMORY=off`.
+    /// Reads or writes the memory log — unavailable with `THEGAN_MEMORY=off`
+    /// or `core`.
     pub memory: bool,
     /// The Telegram service answers `/stop` from the poll loop itself.
     pub telegram_only: bool,
@@ -111,8 +112,8 @@ pub const SPECS: &[Spec] = &[
     Spec {
         name: "new",
         args: "[forget]",
-        help: "Start a fresh session; durable facts are distilled in the background first. \
-               `forget` skips that. Neither form changes existing memory.",
+        help: "Start a fresh session; durable facts are distilled first. \
+               forget skips that. Neither form changes existing memory.",
         needs: Needs::new(true, false, false, false),
         surfaces: &[Surface::Telegram, Surface::Cli],
     },
@@ -156,7 +157,7 @@ pub const SPECS: &[Spec] = &[
     Spec {
         name: "jobs",
         args: "[all]",
-        help: "List running background jobs (newest first); `all` adds the finished ones.",
+        help: "List running background jobs (newest first); all adds the finished ones.",
         needs: Needs::new(true, true, false, false),
         surfaces: &[Surface::Telegram, Surface::Cli],
     },
@@ -247,6 +248,10 @@ pub fn spec_of(command: &Command) -> Option<&'static Spec> {
 fn alias(name: &str) -> Option<&'static str> {
     if name.eq_ignore_ascii_case("quit") {
         Some("exit")
+    } else if name.eq_ignore_ascii_case("start") {
+        // Telegram clients send /start from their start button. It is the
+        // friendliest possible entry point, so answer with the command list.
+        Some("help")
     } else {
         None
     }
@@ -310,11 +315,6 @@ pub fn parse(line: &str, surface: Surface) -> Option<Result<Command, String>> {
         return (bot.is_none() && is_command_word(name))
             .then(|| Err(format!("unknown command '/{name}' (try /help)")));
     };
-    // A CLI-only command is ordinary text in a chat (nobody says "/exit" to a
-    // bot), while a Telegram-only one is a real mistake worth answering.
-    if !spec.on(surface) && spec.surfaces == [Surface::Cli] {
-        return None;
-    }
     if !known_on(spec.name, surface) {
         return Some(Err(format!(
             "/{} is not available here ({} only).",
@@ -410,12 +410,14 @@ pub fn help(surface: Surface) -> String {
     }
     match surface {
         Surface::Telegram => out.push_str(
-            "\nAnything else is a prompt for the model. Unknown /words are sent to \
-             the model as well.\n",
+            "\nAnything else is a prompt for the model. Unknown command-like /words \
+             are rejected; path-like /text stays a prompt.\n",
         ),
         Surface::Cli => out.push_str(
-            "\nAnything else is a prompt for the model.\n\
-             Ctrl-C stops a running turn; at the prompt it exits.\n",
+            "\nAnything else is a prompt for the model; unknown command-like /words \
+             are rejected.\n\
+             Ctrl-C stops a running turn; at the prompt it exits immediately \
+             (no shutdown distillation).\n",
         ),
     }
     out
@@ -509,13 +511,16 @@ mod tests {
     fn each_surface_offers_its_own_commands() {
         assert!(matches!(tg("/stop"), Some(Ok(Command::Stop))));
         assert!(matches!(cli("/stop"), Some(Err(ref e)) if e.contains("not available here")));
-        // An alias resolves to the same table row: CLI-only text stays text in
-        // a chat, a Telegram command is reported as unavailable.
-        assert!(tg("/quit").is_none());
+        // A known command of the other surface is a clear error, not a prompt
+        // that would cost a model call.
+        assert!(matches!(tg("/quit"), Some(Err(ref e)) if e.contains("not available here")));
         assert!(matches!(cli("/exit"), Some(Ok(Command::Exit))));
         assert!(matches!(cli("/quit"), Some(Ok(Command::Exit))));
-        assert!(tg("/exit").is_none());
+        assert!(matches!(tg("/exit"), Some(Err(ref e)) if e.contains("not available here")));
         assert!(matches!(tg("/help"), Some(Ok(Command::Help))));
+        // Telegram's start button lands on the command list.
+        assert!(matches!(tg("/start"), Some(Ok(Command::Help))));
+        assert!(matches!(cli("/start"), Some(Ok(Command::Help))));
     }
 
     #[test]
@@ -549,6 +554,7 @@ mod tests {
         for (name, help) in menu {
             assert!(!help.is_empty(), "{name} has no description");
             assert!(known_on(name, Surface::Telegram));
+            assert!(!help.contains('`'), "{name} leaks Markdown: {help}");
         }
     }
 }

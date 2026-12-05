@@ -1857,15 +1857,24 @@ impl Pool {
     pub(crate) fn health(&self) -> String {
         let mut names: Vec<&String> = self.specs.keys().collect();
         names.sort();
-        let clients = self.clients.lock().ok();
+        // A tool call holds this lock across its network I/O. `/mcp` must not
+        // block the Telegram poll loop behind it, so report a busy state
+        // instead of waiting for the lock.
+        let clients = self.clients.try_lock();
+        let busy = clients.is_err();
+        let clients = clients.ok();
         let mut out = format!("MCP servers: {}\n", names.len());
         for name in names {
             let spec = &self.specs[name];
             let tools = self.tools.iter().filter(|t| t.server == *name).count();
-            let state = match clients.as_ref().and_then(|c| c.get(name)) {
-                Some(c) if !c.broken => "connected",
-                Some(_) => "broken (reconnects on the next call)",
-                None => "not connected yet",
+            let state = if busy {
+                "busy (a call is in progress)"
+            } else {
+                match clients.as_ref().and_then(|c| c.get(name)) {
+                    Some(c) if !c.broken => "connected",
+                    Some(_) => "broken (reconnects on the next call)",
+                    None => "not connected yet",
+                }
             };
             out.push_str(&format!(
                 "  {name}: {} tool(s), {state}\n    {}\n",

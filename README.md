@@ -59,9 +59,9 @@ From Telegram, you can ask Thegan to:
 - run recurring checks through ordinary systemd timers; and
 - make changes only after asking for confirmation.
 
-Thegan keeps its memory in two plain files, streams replies into Telegram,
-responds to `/stop` while a turn is running and reports the actual model cost
-at the end of every turn. A local CLI is available with the same tools and
+Thegan keeps its memory in two plain files, shows a live status in Telegram
+while a turn runs, responds to `/stop` and reports the actual model cost at
+the end of every turn. A local CLI is available with the same tools and
 memory, without Telegram.
 
 [Documentation](https://thegan.klauslochmann.com/docs.html) · [Releases](https://github.com/klauslochmann/thegan/releases) · [Website](https://thegan.klauslochmann.com/)
@@ -149,12 +149,19 @@ helper.
   CLI, and the `spawn` tool covers work that must outlive a single turn. The one
   exception is memory curation, which the running service performs itself (see
   [Memory](#memory)).
-- **Replies stream.** The model's text is edited into the Telegram message as
-  it arrives, throttled to about one edit per second; the final answer is
-  written in one last edit, converted from Markdown to Telegram HTML (bold, italic, code, links, lists, quotes; tables become monospace blocks; plain text if Telegram rejects it). A "typing…" indicator is refreshed for as long as
-  the turn runs, and the placeholder shows a live status: after `THEGAN_SUMMARY_FIRST` seconds (default 10), then every `THEGAN_SUMMARY_INTERVAL` seconds (default 15) a cheap utility model (`THEGAN_UTILITY_MODEL`, default `google/gemma-4-26b-a4b-it`; empty = raw `⚙ bash …` labels) summarises the tool calls since the last tick in plain language, in `THEGAN_LANGUAGE` (the OS locale when unset, English as the last resort).
-  The stream ends at the server's `[DONE]` marker — never by waiting for the
-  connection to close, which some upstreams keep open.
+- **Live status, then the finished reply.** While a turn runs, the Telegram
+  placeholder shows a live status line: after `THEGAN_SUMMARY_FIRST` seconds
+  (default 10), then every `THEGAN_SUMMARY_INTERVAL` seconds (default 15) a
+  cheap utility model (`THEGAN_UTILITY_MODEL`, default
+  `google/gemma-4-26b-a4b-it`; empty = raw `⚙ bash …` labels) summarises the
+  tool calls since the last tick in plain language, in `THEGAN_LANGUAGE` (the
+  OS locale when unset, English as the last resort). A "typing…" indicator is
+  refreshed for as long as the turn runs. The finished answer then replaces
+  the placeholder in one edit, converted from Markdown to Telegram HTML (bold,
+  italic, code, links, lists, quotes; tables become monospace blocks; plain
+  text if Telegram rejects it). Provider responses are consumed as streams and
+  end at the server's `[DONE]` marker — never by waiting for the connection to
+  close, which some upstreams keep open.
 - **Status footer.** Every finished turn ends with a plain-text status block,
   no emoji: provider and model on the first line, then host, a context-fill
   bar (`[####------]`), used/budget tokens, duration, model calls and the
@@ -201,17 +208,23 @@ memory at the same moments — both cheap, both bounded.
 
 The agent speaks one internal shape (OpenAI-style messages plus function
 tools); each vendor's request, response and streaming format is translated in
-`src/agent/provider/`. Tool calling, streaming and the status footer behave the
-same for all four. Endpoints can be pointed at a proxy or a mock with
+`src/agent/provider/`. Tool calling, streamed provider handling and the status
+footer behave the same for all four. Endpoints can be pointed at a proxy or a mock with
 `THEGAN_OPENROUTER_URL`, `THEGAN_OPENAI_URL`, `THEGAN_ANTHROPIC_URL` or
 `THEGAN_GOOGLE_URL`; Anthropic's required `max_tokens` is `THEGAN_MAX_TOKENS`
 (default 4096).
 
 ## Configuration (environment)
 
+Manual invocations read `~/.config/thegan/env` when it exists (or
+`$XDG_CONFIG_HOME/thegan/env`), so the CLI and a hand-started `--serve` use
+the same file as the systemd unit. Variables already present in the process
+environment win; `THEGAN_ENV_FILE` points at a different file.
+
 | Variable | Required | Default |
 | --- | --- | --- |
-| `TELEGRAM_TOKEN` | for `--serve`/`--curate`/`--check` | — (not read by the local CLI) |
+| `THEGAN_ENV_FILE` | no | `~/.config/thegan/env` (loaded when present; existing environment wins) |
+| `TELEGRAM_TOKEN` | for `--serve`/`--curate`/`--check` | — (not used by the local CLI) |
 | `THEGAN_PROVIDER` | no | `openrouter` (`openrouter`/`openai`/`anthropic`/`google`) |
 | `OPENROUTER_API_KEY` | yes for `openrouter` | — |
 | `OPENAI_API_KEY` | yes for `openai` | — |
@@ -220,7 +233,7 @@ same for all four. Endpoints can be pointed at a proxy or a mock with
 | `THEGAN_MODEL` | no | `deepseek/deepseek-v4.1-flash` |
 | `THEGAN_MODELS` | no | — (comma-separated `[provider:]model` entries offered by `/model`; unset means just `THEGAN_MODEL`) |
 | `THEGAN_MAX_TOKENS` | no | `4096` (Anthropic requires it; Gemini uses it when set) |
-| `THEGAN_CHAT` | for `--serve`/`--curate`/`--check` (unless `THEGAN_ALLOW_ANY=1`) | — (not read by the local CLI) |
+| `THEGAN_CHAT` | for `--serve`/`--curate`/`--check` (unless `THEGAN_ALLOW_ANY=1`) | — (not used by the local CLI) |
 | `THEGAN_ALLOW_ANY` | no | `0` (`1` lets any chat use the bot — dangerous) |
 | `THEGAN_MAX_AGE` | no | `600` (seconds; older Telegram messages are dropped) |
 | `THEGAN_CURATE_AUTO` | no | `1` (curation updates `core.md` fully automatically; `0` stages `core.candidate.md` for `/approve`) |
@@ -284,7 +297,8 @@ thegan
 # long-running Telegram listener
 thegan --serve
 
-# send a message into the history of the running --serve agent
+# send a message into the history of the running --serve agent;
+# this only uses the local socket and needs no model/Telegram config
 thegan --send "continue with the previous task"
 
 # fold the log + staged proposals into a fresh core profile; the running
@@ -304,9 +318,11 @@ thegan --version
 ```
 
 The CLI reads prompts from stdin and writes answers to stdout; tool activity,
-logs and the cost footer go to stderr. It accepts `/new`, `/compact`, `/model`,
-`/memory`, `/cost`, `/status`, `/jobs`, `/mcp`, `/remember`, `/forget`,
-`/promote`, `/approve`, `/reject`, `/help` and `/exit`. Ctrl-C stops a running turn; at the prompt it exits. On `/exit` or
+logs and the cost footer go to stderr. It loads the same env file as the
+service (see above). It accepts `/new`, `/compact`, `/model`, `/memory`,
+`/cost`, `/status`, `/jobs`, `/mcp`, `/remember`, `/forget`, `/promote`,
+`/approve`, `/reject`, `/help` and `/exit`. Ctrl-C stops a running turn; at
+the prompt it exits immediately without shutdown distillation. On `/exit` or
 EOF the CLI performs the same shutdown distillation as the service, with the
 notice on stderr. Because the CLI uses the same memory directory as the
 service, do not run both against the same `THEGAN_MEMORY_DIR` unless you want
@@ -345,8 +361,9 @@ exceeds `THEGAN_LOG_MAX` lines, the oldest non-pinned entries are rotated into
 `log.1.jsonl`.
 
 Durable facts are mined at the three points where history would otherwise be
-lost: **compaction**, **`/new`** and **shutdown** (SIGTERM/SIGINT). On `/new`
-the distillation runs in the background, so the reply is instant. With
+lost: **compaction**, **`/new`** and **shutdown** (SIGTERM/SIGINT). On
+Telegram, `/new` replies instantly and distills in the background; the CLI
+waits for the distillation and prints its result. With
 `THEGAN_IDLE_MINUTES` set, the service also mines what has been said once the
 chat has been quiet for that long and then folds staged proposals into the
 profile — useful when a session simply trails off instead of being closed.
@@ -380,26 +397,31 @@ token usage and tool result sizes. `THEGAN_LOG=quiet` keeps only errors.
 
 ### Chat commands
 
-Both channels parse the same table, so a command behaves the same wherever it
-is typed. An argument that does not fit the command is refused with its usage
-line instead of being silently ignored — `/cost yesterday` and `/new xyz` are
-errors, not a default window or a silent `/new`. Unknown `/words` are treated
-as ordinary prompt text. `/help` lists the commands of the channel you are on.
+Both channels parse the same table, so command names and argument validation
+match; the few channel-specific differences are documented below. An argument
+that does not fit the command is refused with its usage line instead of being
+silently ignored — `/cost yesterday` and `/new xyz` are errors, not a default
+window or a silent `/new`. Unknown command-like `/words` are rejected with a
+hint to `/help`; path-like slash text such as `/tmp/notes` stays ordinary
+prompt text. `/start` is an alias for `/help`. `/help` lists the commands of
+the channel you are on.
 
 - `/stop` — cancel the running turn immediately (works mid-turn). The reply
   names how many queued messages were dropped.
 - `/new [forget]` — start a fresh session. The history is dropped, but durable
-  facts are distilled into memory in the background first; `/new forget` skips
-  that and just clears everything. Neither form changes existing memory, and
-  the reply never announces a distillation that did not start.
+  facts are distilled first; `/new forget` skips that and just clears
+  everything. Telegram replies immediately and distills in the background;
+  the CLI waits and prints the result. Neither form changes existing memory,
+  and the reply never announces a distillation that did not start.
 - `/compact` — compress the history into a summary now, instead of waiting for
   the token threshold.
 - `/model [n|id]` — list the models in `THEGAN_MODELS` and switch between them
   (`/model 2` or `/model provider:model`). Telegram remembers the choice in
-  `$XDG_DATA_HOME/thegan/model` and resumes it on the next start; the CLI keeps
-  it for the running session. `THEGAN_MODEL` is the fallback, used when the
-  saved entry no longer resolves (unknown provider prefix, missing API key).
-  Entries without a `provider:` prefix use `THEGAN_PROVIDER`.
+  `$XDG_DATA_HOME/thegan/model` and resumes it on the next start. The CLI
+  starts from `THEGAN_MODEL` every time and keeps a switch for the running
+  session only. For Telegram, `THEGAN_MODEL` is the fallback when the saved
+  entry no longer resolves (unknown provider prefix, missing API key). Entries
+  without a `provider:` prefix use `THEGAN_PROVIDER`.
 - `/memory` — show the curated profile, its size and the log statistics,
   including whether the log is switched off (`THEGAN_MEMORY=core`).
 - `/cost [days]` — what the last N days (default 7) of model calls cost, per
@@ -408,7 +430,8 @@ as ordinary prompt text. `/help` lists the commands of the channel you are on.
   Calls the provider did not price are counted and named, so the total is never
   read as a complete bill. Day boundaries are UTC, matching the log.
 - `/status` — uptime, active model, the last turn, history size and today's
-  spend.
+  spend. History counts conversation messages after the system/profile head,
+  so a fresh or just-cleared session shows 0.
 - `/jobs [all]` — the `spawn` job list, newest first, with state and a one-line
   description per job; the default is running jobs only, `all` adds the
   finished ones (at most 25 lines). `spawn action=list` has the full detail.
@@ -486,10 +509,12 @@ most `THEGAN_MCP_MAX_TOOLS` (64) tools are accepted from one server; the rest
 are reported and skipped.
 
 Set `THEGAN_MCP_SERVERS` in the environment *file* (the systemd
-`EnvironmentFile`, e.g. `~/.config/thegan/env`). Do not `source` that file in a
-shell: `;` separates servers, and a shell reads it as a command separator, so
-only the first server would survive. If you set the variable directly in a
-shell, quote the whole value (`THEGAN_MCP_SERVERS='a=...;b=...'`).
+`EnvironmentFile`, e.g. `~/.config/thegan/env`). Both the service and manual
+CLI invocations read it without a shell, so semicolons stay literal. Do not
+`source` that file in a shell: `;` separates servers, and a shell reads it as
+a command separator, so only the first server would survive. If you set the
+variable directly in a shell, quote the whole value
+(`THEGAN_MCP_SERVERS='a=...;b=...'`).
 
 Tools, not resources, prompts or sampling: the client speaks `tools/list` and
 `tools/call` and deliberately leaves the rest of the protocol alone.

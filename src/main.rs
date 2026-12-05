@@ -33,7 +33,7 @@ USAGE:
 
 OPTIONS:
     --serve        Run the Telegram long-poll service (requires Telegram config).
-    --send <text>  Send <text> to the running Telegram agent.
+    --send <text>  Send <text> to the running agent (local socket, no config).
     --curate       Fold the memory log into the curated profile (systemd timer).
     --force        With --curate: curate even when nothing is staged.
     --check        Validate the Telegram configuration; no network.
@@ -41,8 +41,9 @@ OPTIONS:
     -V, --version  Print the version and exit.
 
 CONFIG:
-    Environment variables only. Template: contrib/env.example ->
-    ~/.config/thegan/env (chmod 600). Reference:
+    Environment variables. ~/.config/thegan/env is loaded when present
+    (existing environment wins; THEGAN_ENV_FILE overrides the path).
+    Template: contrib/env.example. Reference:
     https://thegan.klauslochmann.com/docs.html
 ";
 
@@ -107,6 +108,26 @@ async fn run() -> Result<(), String> {
     }
     let mode = mode.unwrap_or_else(|| "cli".to_string());
 
+    // Manual CLI/service invocations share the env file the installer writes
+    // for systemd. Existing shell/systemd variables win; --help/--version have
+    // already returned above and stay independent of local configuration.
+    match config::load_env_file() {
+        Ok(Some(path)) => crate::debug!("environment: loaded {}", path.display()),
+        Ok(None) => {}
+        Err(e) => {
+            // A service started by systemd already has its EnvironmentFile
+            // values, and --send needs no config at all. Do not let a file
+            // syntax our small parser does not know break those paths. An
+            // explicitly selected file is always authoritative.
+            let explicit = std::env::var_os("THEGAN_ENV_FILE").is_some_and(|v| !v.is_empty());
+            let service_has_env = std::env::var_os("TELEGRAM_TOKEN").is_some();
+            if explicit || !(mode == "send" || (service_has_env && mode != "cli")) {
+                return Err(e);
+            }
+            crate::error!("env file ignored: {e}");
+        }
+    }
+
     match mode.as_str() {
         // The default: a local terminal session. No Telegram token or chat id
         // is read, and no Telegram connection is opened.
@@ -124,7 +145,6 @@ async fn run() -> Result<(), String> {
         }
         "send" => {
             let text = text.ok_or("usage: thegan --send \"<message>\"")?;
-            Config::from_env()?;
             telegram::send_to_running(&text).await?;
         }
         // Fold the log + staged proposals into a fresh core profile. Meant to

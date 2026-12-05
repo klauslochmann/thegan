@@ -1,7 +1,7 @@
 //! Runtime configuration, read from the environment.
 
 use std::env;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub const DEFAULT_MODEL: &str = "deepseek/deepseek-v4.1-flash";
 pub const DEFAULT_SYSTEM_PROMPT: &str = r#"You are Thegan, a personal assistant running as a small Rust agent on the user's own Linux machine. You talk to the user over Telegram. You help by actually doing things — reading files, running shell commands, editing and writing files — using the tools below, not by describing what someone could do.
@@ -97,6 +97,9 @@ pub struct Config {
     /// (`THEGAN_MODELS`, comma-separated). Empty or missing means the list is
     /// just `model`, so `/model` stays a no-op on a plain setup.
     pub models: Vec<String>,
+    /// Whether `/model` writes the choice for the next start. Telegram does;
+    /// the local CLI is deliberately session-only.
+    pub persist_model: bool,
     pub allowed_chat: Option<i64>,
     pub system_prompt: String,
     /// Language Thegan writes to the user in, as a short code (`de`, `en`).
@@ -208,41 +211,45 @@ impl Config {
             }
         };
         let env_model = env::var("THEGAN_MODEL").unwrap_or_else(|_| DEFAULT_MODEL.to_string());
-        // A `/model` choice persists across restarts; the environment is the
-        // fallback. A stale entry (unknown provider, missing key) is logged and
-        // ignored rather than keeping the bot from starting at all.
-        let (api, api_key, model) = match read_model_choice() {
-            Some(saved) => {
-                // We only ever persist `provider:model`, so a prefix that is
-                // not a known provider means the file was written or edited by
-                // hand: refuse it and stay on the environment model.
-                let known = saved
-                    .split_once(':')
-                    .and_then(|(head, _)| crate::agent::Api::from_name(head))
-                    .is_some();
-                let (name, api) = crate::agent::split_model(&saved, env_api);
-                match (known, api.api_key()) {
-                    (true, Ok(key)) => {
-                        crate::info!("model: resuming saved choice {name} [{}]", api.label());
-                        (api, key, name.to_string())
-                    }
-                    (true, Err(e)) => {
-                        crate::error!(
-                            "model: saved choice {saved:?} is unusable ({e}); \
-                             falling back to {env_model} from the environment"
-                        );
-                        (env_api, env_key, env_model)
-                    }
-                    (false, _) => {
-                        crate::error!(
-                            "model: saved choice {saved:?} has no known provider prefix; \
-                             falling back to {env_model} from the environment"
-                        );
-                        (env_api, env_key, env_model)
+        // Only Telegram resumes the persisted `/model` choice. The CLI is
+        // session-only, so it must start from the environment every time and
+        // must not inherit a switch made in the chat.
+        let (api, api_key, model) = if telegram {
+            match read_model_choice() {
+                Some(saved) => {
+                    // We only ever persist `provider:model`, so a prefix that
+                    // is not a known provider means the file was written or
+                    // edited by hand: refuse it and stay on the env model.
+                    let known = saved
+                        .split_once(':')
+                        .and_then(|(head, _)| crate::agent::Api::from_name(head))
+                        .is_some();
+                    let (name, api) = crate::agent::split_model(&saved, env_api);
+                    match (known, api.api_key()) {
+                        (true, Ok(key)) => {
+                            crate::info!("model: resuming saved choice {name} [{}]", api.label());
+                            (api, key, name.to_string())
+                        }
+                        (true, Err(e)) => {
+                            crate::error!(
+                                "model: saved choice {saved:?} is unusable ({e}); \
+                                 falling back to {env_model} from the environment"
+                            );
+                            (env_api, env_key, env_model)
+                        }
+                        (false, _) => {
+                            crate::error!(
+                                "model: saved choice {saved:?} has no known provider prefix; \
+                                 falling back to {env_model} from the environment"
+                            );
+                            (env_api, env_key, env_model)
+                        }
                     }
                 }
+                None => (env_api, env_key, env_model),
             }
-            None => (env_api, env_key, env_model),
+        } else {
+            (env_api, env_key, env_model)
         };
         let mut models = model_list(&model);
         // A resumed model stays visible (and selectable) even when the
@@ -280,6 +287,7 @@ impl Config {
             api_key,
             model,
             models,
+            persist_model: telegram,
             allowed_chat,
             system_prompt: env::var("THEGAN_PROMPT").unwrap_or_else(|_| {
                 if telegram {
@@ -323,6 +331,161 @@ impl Config {
             memory: MemoryConfig::from_env(),
         })
     }
+}
+
+/// The env file manual invocations read. `THEGAN_ENV_FILE` wins; otherwise
+/// the XDG/user config location is used. The systemd unit points at the same
+/// default path, so a normal shell and the service share one configuration.
+pub fn env_file_path() -> PathBuf {
+    if let Some(path) = env::var_os("THEGAN_ENV_FILE").filter(|v| !v.is_empty()) {
+        return PathBuf::from(path);
+    }
+    if let Some(dir) = env::var_os("XDG_CONFIG_HOME").filter(|v| !v.is_empty()) {
+        return PathBuf::from(dir).join("thegan").join("env");
+    }
+    if let Some(home) = env::var_os("HOME").filter(|v| !v.is_empty()) {
+        return PathBuf::from(home)
+            .join(".config")
+            .join("thegan")
+            .join("env");
+    }
+    #[cfg(windows)]
+    if let Some(dir) = env::var_os("APPDATA").filter(|v| !v.is_empty()) {
+        return PathBuf::from(dir).join("thegan").join("env");
+    }
+    PathBuf::from(".thegan-env")
+}
+
+/// Load the user's env file into this process, without a shell. Existing
+/// environment variables always win, so a systemd `Environment=` override or
+/// an explicit shell export keeps its meaning. Returns the path when a file
+/// was read; a missing default file is not an error.
+pub fn load_env_file() -> Result<Option<PathBuf>, String> {
+    let explicit = env::var_os("THEGAN_ENV_FILE").filter(|v| !v.is_empty());
+    let path = explicit
+        .as_ref()
+        .map(PathBuf::from)
+        .unwrap_or_else(env_file_path);
+    match load_env_file_from(&path)? {
+        true => Ok(Some(path)),
+        false if explicit.is_some() => {
+            Err(format!("THEGAN_ENV_FILE={} does not exist", path.display()))
+        }
+        false => Ok(None),
+    }
+}
+
+fn load_env_file_from(path: &Path) -> Result<bool, String> {
+    let raw = match std::fs::read_to_string(path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    let entries = parse_env_file(&raw).map_err(|e| format!("{}: {e}", path.display()))?;
+    // A key that already exists in the process environment is never touched.
+    // Within the file itself the last assignment wins, like a shell.
+    let mut from_file = std::collections::HashSet::new();
+    for (key, value) in entries {
+        if from_file.contains(&key) {
+            env::set_var(&key, value);
+        } else if env::var_os(&key).is_none() {
+            env::set_var(&key, value);
+            from_file.insert(key);
+        }
+    }
+    Ok(true)
+}
+
+/// Parse the small, shell-free subset of an EnvironmentFile Thegan supports:
+/// `KEY=VALUE`, blank lines, `#` comments, optional `export`, and single- or
+/// double-quoted values. Semicolons and `$` stay literal — no shell is involved.
+fn parse_env_file(raw: &str) -> Result<Vec<(String, String)>, String> {
+    let mut out = Vec::new();
+    for (idx, line) in raw.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+            continue;
+        }
+        let line = line
+            .strip_prefix("export ")
+            .or_else(|| line.strip_prefix("export\t"))
+            .unwrap_or(line);
+        let (key, value) = line
+            .split_once('=')
+            .ok_or_else(|| format!("line {}: expected KEY=VALUE", idx + 1))?;
+        let key = key.trim();
+        let mut chars = key.chars();
+        let valid = matches!(chars.next(), Some(c) if c.is_ascii_alphabetic() || c == '_')
+            && chars.all(|c| c.is_ascii_alphanumeric() || c == '_');
+        if !valid {
+            return Err(format!("line {}: invalid variable name {key:?}", idx + 1));
+        }
+        let value = parse_env_value(value.trim()).map_err(|e| format!("line {}: {e}", idx + 1))?;
+        out.push((key.to_string(), value));
+    }
+    Ok(out)
+}
+
+fn parse_env_value(raw: &str) -> Result<String, String> {
+    if let Some(rest) = raw.strip_prefix('\'') {
+        let end = rest
+            .find('\'')
+            .ok_or_else(|| "unterminated single quote".to_string())?;
+        env_trailing(&rest[end + 1..])?;
+        return Ok(rest[..end].to_string());
+    }
+    if let Some(rest) = raw.strip_prefix('"') {
+        let mut escaped = false;
+        for (i, ch) in rest.char_indices() {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            match ch {
+                '\\' => escaped = true,
+                '"' => {
+                    env_trailing(&rest[i + 1..])?;
+                    return Ok(unescape_env_double(&rest[..i]));
+                }
+                _ => {}
+            }
+        }
+        return Err("unterminated double quote".to_string());
+    }
+    Ok(raw.to_string())
+}
+
+fn env_trailing(rest: &str) -> Result<(), String> {
+    let rest = rest.trim();
+    if rest.is_empty() || rest.starts_with('#') {
+        Ok(())
+    } else {
+        Err(format!("unexpected text after quoted value: {rest:?}"))
+    }
+}
+
+fn unescape_env_double(s: &str) -> String {
+    let mut out = String::new();
+    let mut chars = s.chars();
+    while let Some(ch) = chars.next() {
+        if ch != '\\' {
+            out.push(ch);
+            continue;
+        }
+        match chars.next() {
+            Some('n') => out.push('\n'),
+            Some('r') => out.push('\r'),
+            Some('t') => out.push('\t'),
+            Some('\\') => out.push('\\'),
+            Some('"') => out.push('"'),
+            Some(other) => {
+                out.push('\\');
+                out.push(other);
+            }
+            None => out.push('\\'),
+        }
+    }
+    out
 }
 
 /// Where the `/model` choice is remembered between restarts.
@@ -603,5 +766,45 @@ mod tests {
         assert_eq!(language_name("pt"), "Portuguese");
         // An unknown code passes through unchanged.
         assert_eq!(language_name("xx"), "xx");
+    }
+
+    #[test]
+    fn env_file_parser_handles_quotes_semicolons_and_duplicates() {
+        let raw = "# comment\nPLAIN=value\nexport EXPORTED=yes\nSINGLE='a;b $HOME'\nDOUBLE=\"line\\nnext\"\nEMPTY=\n";
+        let entries = parse_env_file(raw).unwrap();
+        assert_eq!(entries[0], ("PLAIN".into(), "value".into()));
+        assert_eq!(entries[1], ("EXPORTED".into(), "yes".into()));
+        assert_eq!(entries[2], ("SINGLE".into(), "a;b $HOME".into()));
+        assert_eq!(entries[3], ("DOUBLE".into(), "line\nnext".into()));
+        assert_eq!(entries[4], ("EMPTY".into(), String::new()));
+
+        assert!(parse_env_file("NOVALUE").is_err());
+        assert!(parse_env_file("1BAD=x").is_err());
+        assert!(parse_env_file("BAD='unterminated").is_err());
+    }
+
+    #[test]
+    fn env_file_loader_keeps_shell_values_and_last_file_value() {
+        let dir = std::env::temp_dir().join(format!("thegan-env-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("env");
+        let shell_key = format!("THEGAN_TEST_SHELL_{}", std::process::id());
+        let file_key = format!("THEGAN_TEST_FILE_{}", std::process::id());
+        std::env::set_var(&shell_key, "from-shell");
+        std::env::remove_var(&file_key);
+        std::fs::write(
+            &path,
+            format!("{shell_key}=from-file\n{file_key}=first\n{file_key}=second\n"),
+        )
+        .unwrap();
+
+        assert_eq!(load_env_file_from(&path), Ok(true));
+        assert_eq!(std::env::var(&shell_key).as_deref(), Ok("from-shell"));
+        assert_eq!(std::env::var(&file_key).as_deref(), Ok("second"));
+
+        std::env::remove_var(&shell_key);
+        std::env::remove_var(&file_key);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

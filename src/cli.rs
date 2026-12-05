@@ -116,6 +116,19 @@ pub async fn run(mut agent: Agent, cfg: Config) -> Result<(), String> {
                     return Err(e);
                 }
             };
+            // Same memory-write guard as Telegram, with the same wording.
+            if matches!(
+                command,
+                Command::Remember(_) | Command::Forget(_) | Command::Promote(_)
+            ) {
+                if let Some(msg) = agent.memory_write_block() {
+                    if interactive {
+                        eprintln!("{msg}");
+                        continue;
+                    }
+                    return Err(msg.into());
+                }
+            }
             match command {
                 Command::Exit => break,
                 Command::Stop => continue,
@@ -181,14 +194,6 @@ pub async fn run(mut agent: Agent, cfg: Config) -> Result<(), String> {
                 Command::Status => println!("{}", agent.status_report(started)),
                 Command::Jobs { all } => println!("{}", agent.jobs_report(all).await),
                 Command::Mcp => println!("{}", agent.mcp_report()),
-                Command::Remember(_) if agent.memory_log_off() => {
-                    let msg = "the memory log is disabled (THEGAN_MEMORY=core)";
-                    if interactive {
-                        eprintln!("{msg}");
-                        continue;
-                    }
-                    return Err(msg.into());
-                }
                 Command::Remember(text) => match agent.remember(&text) {
                     Ok(note) => println!("{note}"),
                     Err(e) => {
@@ -199,14 +204,6 @@ pub async fn run(mut agent: Agent, cfg: Config) -> Result<(), String> {
                         return Err(e);
                     }
                 },
-                Command::Forget(_) if agent.memory_log_off() => {
-                    let msg = "the memory log is disabled (THEGAN_MEMORY=core)";
-                    if interactive {
-                        eprintln!("{msg}");
-                        continue;
-                    }
-                    return Err(msg.into());
-                }
                 Command::Forget(key) => match agent.forget(&key) {
                     Ok(note) => println!("{note}"),
                     Err(e) => {
@@ -217,14 +214,6 @@ pub async fn run(mut agent: Agent, cfg: Config) -> Result<(), String> {
                         return Err(e);
                     }
                 },
-                Command::Promote(_) if agent.memory_log_off() => {
-                    let msg = "the memory log is disabled (THEGAN_MEMORY=core)";
-                    if interactive {
-                        eprintln!("{msg}");
-                        continue;
-                    }
-                    return Err(msg.into());
-                }
                 Command::Promote(id) => match agent.promote(&id) {
                     Ok(note) => println!("{note}"),
                     Err(e) => {

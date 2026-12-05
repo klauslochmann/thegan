@@ -1,7 +1,7 @@
 //! Telegram channel.
 //!
-//! Long-poll `getUpdates`, reply with `sendMessage`. Replies stream: a
-//! placeholder message is edited as model tokens arrive, then finalized.
+//! Long-poll `getUpdates`, reply with `sendMessage`. While a turn runs, a
+//! placeholder shows a live status line; the finished answer replaces it.
 //! Hand-rolled against the Bot API — no SDK.
 //!
 //! A model turn runs in its own task, so the poll loop stays responsive:
@@ -41,7 +41,7 @@ const MAX_QUEUE: usize = 64;
 /// Grace period for a /stop-cancelled turn to exit before it is aborted, so a
 /// task that ignores the cancel flags can never hold the agent lock forever.
 const STOP_GRACE: Duration = Duration::from_secs(10);
-/// Minimum gap between two message edits while streaming.
+/// Minimum gap between two status-message edits.
 const EDIT_INTERVAL: Duration = Duration::from_millis(1200);
 /// Telegram clears the "typing…" indicator after ~5 s, so we refresh it.
 const TYPING_INTERVAL: Duration = Duration::from_secs(4);
@@ -688,6 +688,9 @@ pub async fn serve(cfg: &Config, agent: Agent) -> Result<(), String> {
         }
     }
 
+    // Live MCP health for the lock-free `/mcp` report. The pool is shared
+    // with the agent's tool registry; health() uses try_lock internally.
+    let mcp_pool = agent.mcp_pool();
     let agent = Arc::new(Mutex::new(agent));
     // Mirror of the few facts the read-only commands need, refreshed at every
     // turn end (and after a model switch), so they can be answered while the
@@ -1063,11 +1066,18 @@ pub async fn serve(cfg: &Config, agent: Agent) -> Result<(), String> {
                     // turn runs: it changes nothing and never waits for the
                     // lock, because its state is mirrored in `view`.
                     let instant = match &command {
-                        Command::Status => mirrored_status(cfg, view),
-                        other => instant_report(other, cfg),
+                        Command::Status => mirrored_status(cfg, view).map(InstantReport::Reply),
+                        other => instant_report(other, cfg, &mcp_pool),
                     };
-                    if let Some(reply) = instant {
-                        let _ = send_message_id(&client, cfg, chat_id, &reply).await;
+                    if let Some(instant) = instant {
+                        match instant {
+                            InstantReport::Reply(reply) => {
+                                let _ = send_message_id(&client, cfg, chat_id, &reply).await;
+                            }
+                            InstantReport::Jobs { all } => {
+                                spawn_jobs_report(cfg, &client, chat_id, all);
+                            }
+                        }
                         continue;
                     }
 
@@ -1083,23 +1093,15 @@ pub async fn serve(cfg: &Config, agent: Agent) -> Result<(), String> {
                         continue;
                     };
 
-                    // Memory guards live in one place now, so a command cannot
-                    // write to a log that is switched off (or claim to).
-                    // `/approve` and `/reject` touch the candidate profile,
-                    // not the log, so they work with the log switched off.
-                    let needs_log = matches!(
-                        command,
-                        Command::Remember(_) | Command::Forget(_) | Command::Promote(_)
-                    );
-                    if a.memory_off() || (needs_log && a.memory_log_off()) {
-                        let note = if a.memory_off() {
-                            "Memory is disabled (THEGAN_MEMORY=off)."
-                        } else {
-                            "The memory log is disabled (THEGAN_MEMORY=core); \
-/remember, /forget and /promote need it."
-                        };
-                        let _ = send_message_id(&client, cfg, chat_id, note).await;
-                        continue;
+                    // Only commands that actually write the memory log are
+                    // blocked by memory settings. `/help`, `/model`, `/new`,
+                    // `/compact`, `/jobs`, `/mcp` and `/memory` stay usable
+                    // with memory off; `/memory` reports that state.
+                    if spec.is_some_and(|s| s.needs.memory) {
+                        if let Some(note) = a.memory_write_block() {
+                            let _ = send_message_id(&client, cfg, chat_id, note).await;
+                            continue;
+                        }
                     }
 
                     match command {
@@ -1285,15 +1287,51 @@ fn busy(spec: Option<&'static crate::commands::Spec>) -> &'static str {
     }
 }
 
-/// The commands that never need the agent lock: their answers are pure
-/// functions of the config (spend, job list, MCP diagnosis), so a running turn
-/// is no reason to make the user wait. `None` means "not an instant command" —
-/// then the caller takes the lock as usual.
-fn instant_report(command: &Command, cfg: &Config) -> Option<String> {
+/// A read-only command that can be answered while a turn holds the agent lock.
+#[derive(Debug)]
+enum InstantReport {
+    Reply(String),
+    /// `/jobs` needs a directory snapshot and possibly a utility-model call,
+    /// so it runs on its own task instead of blocking the poll loop.
+    Jobs {
+        all: bool,
+    },
+}
+
+/// The commands that never need the agent lock: spend, job list and MCP
+/// diagnosis. `None` means "not an instant command" — then the caller takes
+/// the lock as usual.
+fn instant_report(
+    command: &Command,
+    cfg: &Config,
+    mcp_pool: &Option<Arc<crate::tools::mcp::Pool>>,
+) -> Option<InstantReport> {
     match command {
-        Command::Cost(days) => Some(crate::agent::cost_report(cfg, days.unwrap_or(7))),
+        Command::Cost(days) => Some(InstantReport::Reply(crate::agent::cost_report(
+            cfg,
+            days.unwrap_or(7),
+        ))),
+        Command::Mcp => {
+            let health = mcp_pool.as_ref().map(|pool| pool.health());
+            Some(InstantReport::Reply(crate::agent::mcp_report(
+                health.as_deref(),
+            )))
+        }
+        Command::Jobs { all } => Some(InstantReport::Jobs { all: *all }),
         _ => None,
     }
+}
+
+/// Snapshot the job directory and render the report off the poll loop. The
+/// utility-model descriptions can take seconds; `/stop` must stay responsive.
+fn spawn_jobs_report(cfg: &Config, client: &reqwest::Client, chat_id: i64, all: bool) {
+    let root = crate::tools::spawn::jobs_root(&cfg.memory.dir);
+    let cfg_jobs = cfg.clone();
+    let client_jobs = client.clone();
+    tokio::spawn(async move {
+        let reply = crate::tools::spawn::report(&cfg_jobs, &root, all).await;
+        let _ = send_message_id(&client_jobs, &cfg_jobs, chat_id, &reply).await;
+    });
 }
 
 /// `/status` needs the session's history size and last-turn figures. Both live
@@ -1585,7 +1623,7 @@ async fn run_turn(
     let request = user.text_content();
     // A failed placeholder (e.g. a 429 that outlived the retry) must not drop
     // the message: the turn runs anyway and the answer is sent fresh.
-    let msg_id = match send_plain(&client, &cfg, chat_id, "⚙ Working …").await {
+    let msg_id = match send_plain(&client, &cfg, chat_id, working_status(&cfg.language)).await {
         Ok(id) => Some(id),
         Err(e) => {
             crate::error!("could not open reply message ({e}); answering without placeholder");
@@ -1610,7 +1648,7 @@ async fn run_turn(
     let draft = Arc::new(std::sync::Mutex::new(Draft::new(started)));
     {
         let mut d = draft.lock().unwrap_or_else(|e| e.into_inner());
-        d.status = "⚙ Working …".to_string();
+        d.status = working_status(&cfg.language).to_string();
     }
     let tx_tool = tx.clone();
     // Tool labels are collected here; a utility model turns them into one
@@ -1648,10 +1686,12 @@ async fn run_turn(
                 let status = if use_summary {
                     None
                 } else {
-                    Some(format!(
-                        "⚙ {} …",
-                        label.split_whitespace().next().unwrap_or("Arbeit")
-                    ))
+                    let tool = label.split_whitespace().next().unwrap_or("");
+                    Some(if tool.is_empty() {
+                        working_status(&cfg.language).to_string()
+                    } else {
+                        format!("⚙ {tool} …")
+                    })
                 };
                 if use_summary {
                     if let Ok(mut p) = pending_cb.lock() {
@@ -2076,6 +2116,23 @@ struct Draft {
     started: Instant,
 }
 
+/// Static placeholder text in the configured language. Generated status lines
+/// are localized by the utility model; these fallbacks must not leak German
+/// into an English (or other non-German) chat.
+fn working_status(language: &str) -> &'static str {
+    match language {
+        "de" => "⚙ Arbeitet …",
+        _ => "⚙ Working …",
+    }
+}
+
+fn tool_calls_status(language: &str, count: usize) -> String {
+    match language {
+        "de" => format!("{count} Tool-Aufrufe …"),
+        _ => format!("{count} tool calls …"),
+    }
+}
+
 impl Draft {
     fn new(started: Instant) -> Self {
         Self {
@@ -2217,7 +2274,7 @@ Output only the status line.{example}"
             _ => String::new(),
         };
         let line = if line.is_empty() {
-            format!("{} Tool-Aufrufe …", batch.len())
+            tool_calls_status(&cfg.language, batch.len())
         } else {
             crate::log::snippet(&line, 160)
         };
@@ -2598,6 +2655,7 @@ mod tests {
             api_key: "k".into(),
             model: "m".into(),
             models: vec!["m".into()],
+            persist_model: true,
             allowed_chat: None,
             system_prompt: String::new(),
             language: "en".into(),
@@ -2749,6 +2807,59 @@ mod tests {
         assert!(content.text().contains("Attachment saved"));
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn read_only_commands_are_instant() {
+        let cfg = test_config(std::env::temp_dir());
+        let pool: Option<Arc<crate::tools::mcp::Pool>> = None;
+        assert!(matches!(
+            instant_report(&Command::Cost(None), &cfg, &pool),
+            Some(InstantReport::Reply(_))
+        ));
+        assert!(matches!(
+            instant_report(&Command::Mcp, &cfg, &pool),
+            Some(InstantReport::Reply(_))
+        ));
+        assert!(matches!(
+            instant_report(&Command::Jobs { all: true }, &cfg, &pool),
+            Some(InstantReport::Jobs { all: true })
+        ));
+        assert!(instant_report(&Command::Compact, &cfg, &pool).is_none());
+        assert!(instant_report(&Command::New { forget: false }, &cfg, &pool).is_none());
+    }
+
+    #[test]
+    fn memory_policy_only_marks_log_writers() {
+        for command in [
+            Command::Help,
+            Command::Model(None),
+            Command::New { forget: false },
+            Command::Compact,
+            Command::Jobs { all: false },
+            Command::Mcp,
+            Command::Memory,
+        ] {
+            let spec = crate::commands::spec_of(&command).unwrap();
+            assert!(!spec.needs.memory, "{} must stay usable", spec.name);
+        }
+        for command in [
+            Command::Remember("x".into()),
+            Command::Forget("x".into()),
+            Command::Promote("x".into()),
+        ] {
+            let spec = crate::commands::spec_of(&command).unwrap();
+            assert!(spec.needs.memory, "{} writes the log", spec.name);
+        }
+    }
+
+    #[test]
+    fn fallback_status_is_not_hardcoded_german() {
+        assert_eq!(working_status("de"), "⚙ Arbeitet …");
+        assert_eq!(working_status("en"), "⚙ Working …");
+        assert_eq!(tool_calls_status("de", 2), "2 Tool-Aufrufe …");
+        assert_eq!(tool_calls_status("en", 2), "2 tool calls …");
+        assert_eq!(tool_calls_status("fr", 2), "2 tool calls …");
+    }
 }
 
 #[cfg(test)]
@@ -2863,13 +2974,14 @@ mod notice_tests {
     }
 
     /// The busy reply names what to do, and does not pretend a blocking
-    /// command would work: `/compact` and `/jobs` need the whole turn.
+    /// command would work: `/compact` needs the whole turn. Read-only
+    /// reports are handled before this path.
     #[test]
     fn busy_reply_is_specific() {
         use crate::commands::spec;
-        let blocking = busy(spec("jobs"));
+        let blocking = busy(spec("compact"));
         assert!(blocking.contains("/stop"), "{blocking}");
         assert!(busy(None).contains("/stop"));
-        assert!(busy(spec("jobs")).contains("then repeat"));
+        assert!(blocking.contains("then repeat"));
     }
 }
