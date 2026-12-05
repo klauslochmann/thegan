@@ -910,7 +910,6 @@ mod tests {
             boot_notice: false,
             job_notify: false,
             daily_budget: None,
-            idle_minutes: 0,
             cost_max_lines: 1000,
             memory: MemoryConfig {
                 enabled: false,

@@ -138,10 +138,6 @@ pub struct Config {
     /// limit). Reported in the status footer and once per day in the chat; it
     /// never blocks a turn — a hard stop would be worse than a visible overshoot.
     pub daily_budget: Option<f64>,
-    /// Minutes of inactivity after which the service distills the conversation
-    /// tail (`THEGAN_IDLE_MINUTES`, 0 = off). Curation is not tied to idle
-    /// time; it runs on the daily 24h ticker.
-    pub idle_minutes: u64,
     /// Lines kept in `cost.jsonl` before the oldest move to `cost.1.jsonl`
     /// (`THEGAN_COST_MAX`).
     pub cost_max_lines: usize,
@@ -326,7 +322,6 @@ impl Config {
                 .filter(|v| !v.is_empty())
                 .and_then(|v| v.parse::<f64>().ok())
                 .filter(|v| *v > 0.0),
-            idle_minutes: env_usize("THEGAN_IDLE_MINUTES", 0) as u64,
             cost_max_lines: env_usize("THEGAN_COST_MAX", 2_000),
             memory: MemoryConfig::from_env(),
         })

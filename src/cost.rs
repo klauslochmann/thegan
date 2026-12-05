@@ -383,7 +383,6 @@ mod tests {
                 curate_auto: false,
             },
             daily_budget: None,
-            idle_minutes: 0,
             cost_max_lines: 1000,
         }
     }

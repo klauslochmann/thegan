@@ -703,17 +703,54 @@ pub async fn serve(cfg: &Config, agent: Agent) -> Result<(), String> {
         last: None,
     });
     let view = &view;
-    // Curation is the daily job: every 24h the service folds staged proposals
-    // into the profile. Idle time no longer triggers it, so this ticker is the
-    // only automatic curation path — it runs whether THEGAN_CURATE_AUTO
-    // applies the result or stages it for /approve.
+    // Daily maintenance: once every 24h the service mines the new part of the
+    // conversation and then folds staged proposals into the profile. Idle time
+    // never triggers it; the event-driven distillation on compaction, /new and
+    // shutdown stays in place so history that is about to be discarded is not
+    // lost. The ticker runs whenever memory is enabled, whether
+    // THEGAN_CURATE_AUTO applies the curation or stages it for /approve.
     if cfg.memory.enabled {
         let curate_cfg = cfg.clone();
+        let agent = agent.clone();
         tokio::spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_secs(24 * 60 * 60));
             ticker.tick().await;
+            let mut last_len = 0usize;
             loop {
                 ticker.tick().await;
+                // 1. Mine the new tail. Non-blocking: an arriving turn wins,
+                //    and the next daily run picks up the larger tail.
+                if let Ok(mut a) = agent.try_lock() {
+                    let (provider, model) = (a.provider(), a.model().to_string());
+                    if let Some((len, result)) = a.distill_idle(last_len).await {
+                        last_len = len;
+                        match result {
+                            Ok((facts, usage)) if facts > 0 => {
+                                let footer = memory_footer(provider.label(), &model, &usage);
+                                let _ = send_message(&curate_cfg, &distill_notice(facts, &footer))
+                                    .await;
+                            }
+                            // A billed call that found nothing new still
+                            // belongs in the chat; a short-circuited call
+                            // (no tokens, no price) stays silent.
+                            Ok((_, usage)) if usage.total_tokens > 0 || usage.cost.is_some() => {
+                                let footer = memory_footer(provider.label(), &model, &usage);
+                                let _ = send_message(
+                                    &curate_cfg,
+                                    &format!(
+                                        "Memory distilling finished: nothing new to remember.\n{footer}"
+                                    ),
+                                )
+                                .await;
+                            }
+                            Ok(_) => {}
+                            Err(e) => crate::error!("memory: daily distillation failed: {e}"),
+                        }
+                    }
+                } else {
+                    crate::info!("memory: daily distillation skipped; a turn holds the agent");
+                }
+                // 2. Fold staged proposals in, the same job --curate runs.
                 let mem = Memory::new(curate_cfg.memory.clone());
                 if !mem.needs_curation() {
                     crate::info!("memory: no staged proposals; skipping daily curation");
@@ -734,10 +771,6 @@ pub async fn serve(cfg: &Config, agent: Agent) -> Result<(), String> {
     }
     let (send_tx, mut send_rx) = mpsc::channel::<String>(MAX_QUEUE);
     let _socket_task = tokio::spawn(socket_listener(send_tx));
-    // When the last turn ended. The idle task below reads it, the poll loop
-    // refreshes it, so "quiet for N minutes" means what it says.
-    let last_activity = Arc::new(std::sync::Mutex::new(Instant::now()));
-    spawn_idle_task(cfg, &agent, last_activity.clone());
     // Jobs live next to the configured memory dir, so a custom
     // THEGAN_MEMORY_DIR is honored without spawn re-reading the environment.
     let jobs_root = crate::tools::spawn::jobs_root(&cfg.memory.dir);
@@ -988,9 +1021,6 @@ pub async fn serve(cfg: &Config, agent: Agent) -> Result<(), String> {
         }
 
         for update in updates.result {
-            // A real message (not just a Telegram poll) counts as activity, so
-            // the idle maintenance below waits for a genuinely quiet period.
-            touch(&last_activity);
             // Persist before handling the update: at-most-once, so a restart
             // mid-turn can never execute the same command twice.
             offset = update.update_id + 1;
@@ -1369,87 +1399,6 @@ fn turn_timeout() -> Duration {
             .filter(|&s| s > 0)
             .unwrap_or(300),
     )
-}
-
-/// Mark the agent as active, so the idle task keeps waiting.
-fn touch(last: &Arc<std::sync::Mutex<Instant>>) {
-    if let Ok(mut t) = last.lock() {
-        *t = Instant::now();
-    }
-}
-
-/// Background distillation while nobody is talking to the bot
-/// (`THEGAN_IDLE_MINUTES`).
-///
-/// Distillation normally only happens when the history is compacted, `/new` is
-/// used or the service shuts down — a long conversation that ends quietly
-/// leaves its durable facts unrecorded until much later. After N quiet
-/// minutes this task mines what was said since the last idle run. Curation is
-/// deliberately not part of this: it runs on the daily 24h ticker, so idle
-/// time can never rewrite the profile.
-///
-/// It never blocks a turn: the agent is only touched through `try_lock`, so an
-/// arriving message simply wins and the task waits for the next quiet window.
-fn spawn_idle_task(
-    cfg: &Config,
-    agent: &Arc<Mutex<Agent>>,
-    last_activity: Arc<std::sync::Mutex<Instant>>,
-) {
-    let idle = cfg.idle_minutes;
-    if idle == 0 {
-        return;
-    }
-    let cfg = cfg.clone();
-    let agent = agent.clone();
-    tokio::spawn(async move {
-        crate::info!("idle: maintenance after {idle} quiet minute(s)");
-        let mut last_len = 0usize;
-        loop {
-            tokio::time::sleep(Duration::from_secs(30)).await;
-            let quiet = last_activity
-                .lock()
-                .map(|t| t.elapsed())
-                .unwrap_or_default();
-            if quiet < Duration::from_secs(idle * 60) {
-                continue;
-            }
-            // Mark the window as used first: a distillation that fails must
-            // not be retried every 30 seconds.
-            touch(&last_activity);
-            let Some(mut a) = agent.try_lock().ok() else {
-                continue;
-            };
-            let (provider, model) = (a.provider(), a.model().to_string());
-            if let Some((len, result)) = a.distill_idle(last_len).await {
-                // Remember how far the tail was mined; the next idle window
-                // only looks at what came after. A failed distillation is not
-                // retried for the same span.
-                last_len = len;
-                match result {
-                    Ok((facts, usage)) if facts > 0 => {
-                        let footer = memory_footer(provider.label(), &model, &usage);
-                        let _ = send_message(&cfg, &distill_notice(facts, &footer)).await;
-                    }
-                    // A call that ran but found nothing new was still billed:
-                    // the charge belongs in the chat, not only in the log. A
-                    // short-circuited call (no tokens, no price) stays silent.
-                    Ok((_, usage)) if usage.total_tokens > 0 || usage.cost.is_some() => {
-                        let footer = memory_footer(provider.label(), &model, &usage);
-                        let _ = send_message(
-                            &cfg,
-                            &format!(
-                                "Memory distilling finished: nothing new to remember.\n{footer}"
-                            ),
-                        )
-                        .await;
-                    }
-                    Ok(_) => {}
-                    Err(e) => crate::error!("idle: distillation failed: {e}"),
-                }
-            }
-            drop(a);
-        }
-    });
 }
 
 /// Spawn a streamed model turn in the background.
@@ -2685,7 +2634,6 @@ mod tests {
             // Off: tests must not try to reach Telegram on startup.
             boot_notice: false,
             daily_budget: None,
-            idle_minutes: 0,
             cost_max_lines: 1000,
             // Off: no job-directory watcher in tests.
             job_notify: false,
