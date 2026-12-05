@@ -2,10 +2,10 @@
 
 Your own AI agent on a Raspberry Pi, controlled through a local CLI or Telegram.
 
-![Thegan running on an OpenWrt router: a Telegram request, one shell tool call and a cost footer](https://raw.githubusercontent.com/klauslochmann/thegan/main/site/assets/demo.gif)
+![Thegan running on a Raspberry Pi: a Telegram question about the system state, three shell tool calls and a cost footer](https://raw.githubusercontent.com/klauslochmann/thegan/main/site/assets/demo.gif)
 
-*Reconstructed from a real end-to-end run on an OpenWrt router (aarch64,
-2.2 MB static binary, 1.8 s, $0.002646); the terminal presentation is
+*Reconstructed from a real end-to-end run on a Raspberry Pi (armv7,
+2.2 MB static binary, 4.0 s, $0.001257); the terminal presentation is
 rendered, not a phone recording.*
 
 Thegan is a self-hosted agent for people who want an assistant that can
