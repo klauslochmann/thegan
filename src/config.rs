@@ -74,7 +74,9 @@ Rules:
 - Tool output is capped (about 2000 lines / 50 KB); narrow commands with grep,
   head or tail instead of dumping whole files or logs.
 - Skip narration: do not preface with "let me check". Act, then report.
-- Be concise. This is a chat: short plain-text answers, no markdown tables.
+- Keep answers short: this is a chat. Prefer plain text over markdown, and no
+  tables — a wide table is unreadable on a phone. If a list is unavoidable,
+  keep it to a few short lines; put the detail in the machine, not the message.
 - Think in English and keep all memory in English — always, whatever language the
   user writes in. Only the reply to the user follows the user's language.
 - Answer in the user's language.
@@ -124,6 +126,17 @@ pub struct Config {
     /// state (`THEGAN_JOB_NOTIFY`, default on), so the agent notices a finished
     /// build or a crashed download without being polled for it.
     pub job_notify: bool,
+    /// Soft daily spend limit in USD (`THEGAN_DAILY_BUDGET`, unset = no
+    /// limit). Reported in the status footer and once per day in the chat; it
+    /// never blocks a turn — a hard stop would be worse than a visible overshoot.
+    pub daily_budget: Option<f64>,
+    /// Minutes of inactivity after which the service distills the conversation
+    /// tail and folds staged proposals into the profile
+    /// (`THEGAN_IDLE_MINUTES`, 0 = off).
+    pub idle_minutes: u64,
+    /// Lines kept in `cost.jsonl` before the oldest move to `cost.1.jsonl`
+    /// (`THEGAN_COST_MAX`).
+    pub cost_max_lines: usize,
     /// Two-tier memory settings (core profile + episodic log).
     pub memory: MemoryConfig,
 }
@@ -274,8 +287,8 @@ impl Config {
                             1,
                         )
                         .replacen(
-                            "This is a chat: short plain-text answers, no markdown tables.",
-                            "This is a terminal: short plain-text answers, no markdown tables.",
+                            "Keep answers short: this is a chat.",
+                            "Keep answers short: this is a terminal.",
                             1,
                         )
                 }
@@ -293,6 +306,14 @@ impl Config {
             max_upload_bytes: env_usize("THEGAN_MAX_UPLOAD_MB", 20) as u64 * 1024 * 1024,
             boot_notice: env_bool("THEGAN_BOOT_NOTICE", true),
             job_notify: env_bool("THEGAN_JOB_NOTIFY", true),
+            daily_budget: env::var("THEGAN_DAILY_BUDGET")
+                .ok()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+                .and_then(|v| v.parse::<f64>().ok())
+                .filter(|v| *v > 0.0),
+            idle_minutes: env_usize("THEGAN_IDLE_MINUTES", 0) as u64,
+            cost_max_lines: env_usize("THEGAN_COST_MAX", 2_000),
             memory: MemoryConfig::from_env(),
         })
     }

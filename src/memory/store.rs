@@ -150,10 +150,19 @@ pub fn restore_taken(dir: &Path) -> Result<(), String> {
 
 /// Current time as RFC 3339 UTC, computed without any date dependency.
 pub fn now_ts() -> String {
-    let secs = std::time::SystemTime::now()
+    format_ts(now_epoch_secs())
+}
+
+/// Seconds since the Unix epoch.
+pub fn now_epoch_secs() -> i64 {
+    std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
-        .unwrap_or(0) as i64;
+        .unwrap_or(0) as i64
+}
+
+/// Format an epoch timestamp as RFC 3339 UTC.
+pub fn ts_for_epoch(secs: i64) -> String {
     format_ts(secs)
 }
 

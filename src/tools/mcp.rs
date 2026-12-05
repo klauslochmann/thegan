@@ -1841,6 +1841,39 @@ impl Pool {
         self.tools.iter().map(|t| t.spec.clone()).collect()
     }
 
+    /// One line per configured server for `/mcp`: transport, how many tools it
+    /// contributes and whether its session is currently usable. A server that
+    /// is disconnected here is not an error — the next call reconnects — but a
+    /// server that never connects is worth seeing without reading the journal.
+    pub(crate) fn health(&self) -> String {
+        let mut names: Vec<&String> = self.specs.keys().collect();
+        names.sort();
+        let clients = self.clients.lock().ok();
+        let mut out = format!("MCP servers: {}\n", names.len());
+        for name in names {
+            let spec = &self.specs[name];
+            let tools = self
+                .tools
+                .iter()
+                .filter(|t| t.server == *name)
+                .count();
+            let state = match clients.as_ref().and_then(|c| c.get(name)) {
+                Some(c) if !c.broken => "connected",
+                Some(_) => "broken (reconnects on the next call)",
+                None => "not connected yet",
+            };
+            out.push_str(&format!(
+                "  {name}: {} tool(s), {state}\n    {}\n",
+                tools,
+                describe_transport(&spec.transport)
+            ));
+        }
+        if self.dropped > 0 {
+            out.push_str(&format!("{} tool(s) dropped by the cap.\n", self.dropped));
+        }
+        out.trim_end().to_string()
+    }
+
     /// Route a call to the owning server and render the outcome for the model.
     pub(crate) fn call(&self, exposed: &str, args: &Value, cancel: &AtomicBool) -> String {
         let Some(info) = self

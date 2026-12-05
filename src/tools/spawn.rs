@@ -528,9 +528,50 @@ fn list(root: &Path) -> String {
     out
 }
 
+/// Compact job list for the `/jobs` chat command: one line per job, newest
+/// first, truncated so a long history cannot produce an oversized message.
+pub(crate) fn summary(root: &Path) -> String {
+    let entries = match fs::read_dir(root) {
+        Ok(e) => e,
+        Err(_) => return "No jobs.".into(),
+    };
+    let mut dirs: Vec<PathBuf> = entries
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.is_dir())
+        .collect();
+    dirs.sort();
+    if dirs.is_empty() {
+        return "No jobs.".into();
+    }
+    let mut lines: Vec<String> = Vec::new();
+    let mut running = 0usize;
+    for dir in &dirs {
+        let name = dir.file_name().unwrap_or_default().to_string_lossy();
+        let st = status(dir);
+        if st.starts_with("running") {
+            running += 1;
+        }
+        let cmd = fs::read_to_string(dir.join("command"))
+            .map(|c| crate::log::snippet(c.trim_end(), 70))
+            .unwrap_or_default();
+        lines.push(format!("{name}: {st} — {cmd}"));
+    }
+    let total = lines.len();
+    let shown: Vec<String> = lines.into_iter().rev().take(25).collect();
+    let mut out = format!("Jobs: {total} ({running} running)\n");
+    for line in shown {
+        out.push_str(&line);
+        out.push('\n');
+    }
+    if total > 25 {
+        out.push_str(&format!("… {} older job(s) not shown\n", total - 25));
+    }
+    out.push_str(&format!("Dir: {}", root.display()));
+    out
+}
+
 /// running | exited N | stopped (pid gone, no exit code) | unknown
-fn status(dir: &Path) -> String {
-    if let Some(code) = read_exit(dir) {
+fn status(dir: &Path) -> String {    if let Some(code) = read_exit(dir) {
         return format!("exited {code}{}", session_note(dir));
     }
     match read_identity(dir) {

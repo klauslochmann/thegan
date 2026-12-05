@@ -10,6 +10,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use crate::config::Config;
+use crate::cost::{self, Record};
 use crate::memory::Memory;
 use crate::tools::ToolRegistry;
 
@@ -303,6 +304,41 @@ impl Agent {
         );
     }
 
+    /// Account for the cost of every model call a turn made — the turns
+    /// themselves plus the status-summary calls the Telegram layer adds to
+    /// `stats` before this is called. One line in `cost.jsonl`, so `/cost`
+    /// reports spend without re-reading the log.
+    pub fn record_turn_cost(&self, stats: &TurnStats) {
+        cost::append(
+            &self.cfg,
+            &Record {
+                ts: crate::memory::store::now_ts(),
+                source: "turn".to_string(),
+                provider: self.cfg.api.label().to_string(),
+                model: stats.model.clone(),
+                prompt_tokens: stats.prompt_tokens,
+                completion_tokens: stats.completion_tokens,
+                total_tokens: stats.total_tokens,
+                cost: stats.cost_known.then_some(stats.cost),
+                cost_known: stats.cost_known,
+            },
+        );
+    }
+
+    /// Account for a single background model call (compaction, distillation,
+    /// curation).
+    pub fn record_call(&self, source: &str, usage: &provider::Usage) {
+        cost::append(
+            &self.cfg,
+            &Record::new(source, self.cfg.api.label(), &self.cfg.model, usage),
+        );
+    }
+
+    /// Today's spend in USD and how many of those calls had no reported price.
+    pub fn spent_today(&self) -> (f64, usize) {
+        cost::today(&self.cfg.memory.dir)
+    }
+
     fn add_usage(stats: &mut TurnStats, usage: provider::Usage) {
         stats.prompt_tokens += usage.prompt_tokens;
         stats.completion_tokens += usage.completion_tokens;
@@ -336,6 +372,7 @@ impl Agent {
             }
         };
         self.log_usage(0, usage);
+        self.record_call("compact", &usage);
         Self::add_usage(stats, usage);
         crate::info!(
             "compacted to {} messages ({} tok, ${:.6})",
@@ -348,6 +385,7 @@ impl Agent {
             match self.memory.distill(&self.provider, &dropped).await {
                 Ok((facts, usage)) => {
                     self.log_usage(0, usage);
+                    self.record_call("distill", &usage);
                     // Reported once, in the dedicated "Memory distilling
                     // finished" notice; adding it to the turn stats as well
                     // would show the same dollars twice.
@@ -383,9 +421,16 @@ impl Agent {
         }
         let memory = self.memory.clone();
         let provider = self.provider.clone();
+        let cfg = self.cfg.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
         tokio::spawn(async move {
             let result = memory.distill(&provider, &tail).await;
+            if let Ok((_, usage)) = &result {
+                cost::append(
+                    &cfg,
+                    &Record::new("distill", cfg.api.label(), &cfg.model, usage),
+                );
+            }
             if let Err(e) = &result {
                 crate::error!("memory distill on /new failed: {e}");
             }
@@ -403,7 +448,11 @@ impl Agent {
         }
         let head = self.head_len();
         let tail: Vec<Message> = self.history[head.min(self.history.len())..].to_vec();
-        Some(self.memory.distill(&self.provider, &tail).await)
+        let result = self.memory.distill(&self.provider, &tail).await;
+        if let Ok((_, usage)) = &result {
+            self.record_call("distill", usage);
+        }
+        Some(result)
     }
 
     /// Force a compaction now, outside the token threshold. Backs `/compact`.
@@ -413,7 +462,36 @@ impl Agent {
         let before = self.history.len();
         let head = self.head_len();
         let (_, usage) = compact::compact(&self.provider, &mut self.history, head).await?;
+        self.record_call("compact", &usage);
         Ok((before, self.history.len(), usage))
+    }
+
+    /// Distill durable facts out of the conversation tail without dropping it
+    /// — what the idle timer runs after a quiet period. `last_len` is the
+    /// history length at the previous idle run: only the messages that
+    /// appeared since are mined, so an idle period costs one cheap call for
+    /// the new exchange instead of re-reading the whole session. Returns the
+    /// new history length next to the result, or `None` when memory is off or
+    /// nothing has been added since.
+    pub async fn distill_idle(
+        &mut self,
+        last_len: usize,
+    ) -> Option<(usize, Result<(usize, provider::Usage), String>)> {
+        if !self.memory.enabled() || !self.cfg.memory.log_enabled {
+            return None;
+        }
+        let len = self.history.len();
+        let head = self.head_len();
+        let (skip, take) = idle_window(len, head, last_len);
+        if take < 2 {
+            return None;
+        }
+        let tail = self.history[head + skip..].to_vec();
+        let result = self.memory.distill(&self.provider, &tail).await;
+        if let Ok((_, usage)) = &result {
+            self.record_call("distill", usage);
+        }
+        Some((len, result))
     }
 
     // --- thin accessors used by the Telegram command surface -------------
@@ -425,6 +503,78 @@ impl Agent {
     pub fn memory_off(&self) -> bool {
         !self.memory.enabled()
     }
+
+    /// `/cost [days]` — spend history from `cost.jsonl`.
+    pub fn cost_report(&self, days: u64) -> String {
+        let mut out = crate::cost::report(&self.cfg.memory.dir, days);
+        if let Some(budget) = self.cfg.daily_budget {
+            let (today, unknown) = self.spent_today();
+            out.push_str(&format!(
+                "\nToday: {} of {} budget{}",
+                crate::cost::usd(today),
+                crate::cost::usd(budget),
+                if unknown > 0 { " (plus unpriced calls)" } else { "" }
+            ));
+        }
+        out
+    }
+
+    /// `/status` — process uptime, last turn, active model and today's spend.
+    pub fn status_report(&self, started: std::time::Instant) -> String {
+        let up = started.elapsed().as_secs();
+        let (today, unknown) = self.spent_today();
+        let last = match self.last.as_ref() {
+            Some(s) => format!(
+                "{:.1}s, {} call(s), {} tok",
+                s.elapsed_ms as f64 / 1000.0,
+                s.calls,
+                s.total_tokens
+            ),
+            None => "no turn yet".to_string(),
+        };
+        let budget = match self.cfg.daily_budget {
+            Some(b) => format!(" of {} budget", crate::cost::usd(b)),
+            None => String::new(),
+        };
+        format!(
+            "Uptime: {}h{}m | pid {}\nModel: {} [{}]\nLast turn: {}\nHistory: {} message(s)\nToday: {}{}{}",
+            up / 3600,
+            (up % 3600) / 60,
+            std::process::id(),
+            self.cfg.model,
+            self.cfg.api.label(),
+            last,
+            self.history.len(),
+            crate::cost::usd(today),
+            budget,
+            if unknown > 0 { " (plus unpriced calls)" } else { "" }
+        )
+    }
+
+    /// `/jobs` — the `spawn` job list, shortened for a chat message.
+    pub fn jobs_report(&self) -> String {
+        crate::tools::spawn::summary(self.tools.jobs_root())
+    }
+
+    /// `/mcp` — per-server transport, tool count and connection state.
+    pub fn mcp_report(&self) -> String {
+        match self.tools.mcp_health() {
+            Some(text) => text,
+            None => "No MCP servers are configured (THEGAN_MCP_SERVERS).".to_string(),
+        }
+    }
+
+    /// Provider used by the service's own background tasks (idle curation),
+    /// built from the live model choice.
+    pub fn provider(&self) -> Provider {
+        self.provider.clone()
+    }
+
+    /// Model a background task should bill against.
+    pub fn model(&self) -> &str {
+        &self.cfg.model
+    }
+
 
     // --- model switching (`/model`) --------------------------------------
 
@@ -615,6 +765,17 @@ fn strip_user_images(history: &mut [Message]) {
     }
 }
 
+/// Which messages an idle distillation should read: everything after the mark
+/// left by the previous idle run, clamped to the conversation tail. Returns
+/// `(skip, count)` inside the tail. A compaction can shrink the history below
+/// the mark, which makes it meaningless — then the whole tail is mined again.
+fn idle_window(len: usize, head: usize, last_len: usize) -> (usize, usize) {
+    let tail_len = len.saturating_sub(head);
+    let base = if len < last_len { head } else { last_len };
+    let done = base.saturating_sub(head).min(tail_len);
+    (done, tail_len - done)
+}
+
 /// Heuristic: does this provider error mean it cannot accept image input?
 fn looks_like_vision_error(err: &str) -> bool {
     let e = err.to_ascii_lowercase();
@@ -646,6 +807,9 @@ mod tests {
             max_upload_bytes: 1024,
             boot_notice: false,
             job_notify: false,
+            daily_budget: None,
+            idle_minutes: 0,
+            cost_max_lines: 1000,
             memory: MemoryConfig {
                 enabled: false,
                 log_enabled: false,
@@ -663,6 +827,71 @@ mod tests {
     fn agent(models: &[&str], model: &str) -> Agent {
         let jobs = cfg(models, model).memory.dir.join("jobs");
         Agent::new(cfg(models, model), ToolRegistry::new(jobs))
+    }
+
+    /// A finished turn lands in the cost log with its real numbers, and an
+    /// unpriced call stays `cost_known: false` instead of a silent zero.
+    #[test]
+    fn a_turn_is_written_to_the_cost_log() {
+        let dir = std::env::temp_dir().join(format!("thegan-cost-agent-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut c = cfg(&["m"], "m");
+        c.memory.dir = dir.clone();
+        let a = Agent::new(c, ToolRegistry::new(dir.join("jobs")));
+
+        let mut stats = TurnStats {
+            model: "m".into(),
+            calls: 1,
+            tools: 0,
+            context_tokens: 10,
+            prompt_tokens: 100,
+            completion_tokens: 20,
+            total_tokens: 120,
+            cost: 0.0042,
+            cost_known: true,
+            elapsed_ms: 1000,
+        };
+        a.record_turn_cost(&stats);
+        stats.cost = 0.0;
+        stats.cost_known = false;
+        a.record_turn_cost(&stats);
+
+        let recs = crate::cost::read(&dir);
+        assert_eq!(recs.len(), 2);
+        assert_eq!(recs[0].source, "turn");
+        assert_eq!(recs[0].model, "m");
+        assert_eq!(recs[0].total_tokens, 120);
+        assert_eq!(recs[0].cost, Some(0.0042));
+        assert!(recs[0].cost_known);
+        assert_eq!(recs[1].cost, None);
+        assert!(!recs[1].cost_known);
+
+        // The same file backs the "today" figure the footer shows.
+        let (today, unknown) = a.spent_today();
+        assert!((today - 0.0042).abs() < 1e-9, "{today}");
+        assert_eq!(unknown, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The idle mark only ever covers messages the last idle run really saw:
+    /// new messages are mined, a compaction (which drops history below the
+    /// mark) resets it to the whole tail, and a quiet period after an
+    /// unchanged tail mines nothing.
+    #[test]
+    fn idle_window_tracks_the_tail() {
+        // head 1 (system + profile), 4 tail messages, nothing mined yet.
+        assert_eq!(idle_window(5, 1, 0), (0, 4));
+        // Mark at 5: everything up to it is known, 2 new messages follow.
+        assert_eq!(idle_window(7, 1, 5), (4, 2));
+        // Nothing new since the last run.
+        assert_eq!(idle_window(5, 1, 5).1, 0);
+        // Compaction shrank the history to head+2: the mark is meaningless,
+        // so the whole tail is mined again rather than skipping messages.
+        assert_eq!(idle_window(3, 1, 9), (0, 2));
+        // Only the head left: nothing to do.
+        assert_eq!(idle_window(1, 1, 0).1, 0);
+        // A mark below the head cannot produce a negative window.
+        assert_eq!(idle_window(4, 2, 1), (0, 2));
     }
 
     /// A leading `provider:` prefix picks the backend; a bare model id keeps

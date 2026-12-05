@@ -48,7 +48,29 @@ pub(crate) fn status_footer(
         stats.prompt_tokens,
         stats.completion_tokens,
     ));
+    if let Some(budget) = budget_field(cfg) {
+        line.push_str(&budget);
+    }
     Some(format!("{} {}\n{}", provider, stats.model, line))
+}
+
+/// Today's spend against `THEGAN_DAILY_BUDGET`, as a footer suffix. Absent
+/// when no budget is configured — the footer never invents a limit.
+fn budget_field(cfg: &Config) -> Option<String> {
+    let budget = cfg.daily_budget?;
+    let (today, unknown) = crate::cost::today(&cfg.memory.dir);
+    let mut s = format!(
+        " | today {}/{}",
+        crate::cost::usd(today),
+        crate::cost::usd(budget)
+    );
+    if today > budget {
+        s.push_str(" OVER");
+    }
+    if unknown > 0 {
+        s.push_str(" (+unpriced)");
+    }
+    Some(s)
 }
 
 /// Single-line footer for the interactive CLI. The Telegram service keeps the
@@ -78,6 +100,10 @@ pub(crate) fn cli_footer(
             stats.completion_tokens,
         ),
     ))
+    .map(|line| match budget_field(cfg) {
+        Some(b) => format!("{line}{b}"),
+        None => line,
+    })
 }
 
 /// Is the status footer switched off (`THEGAN_STATUS=off`)?

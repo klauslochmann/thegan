@@ -3,6 +3,7 @@
 mod agent;
 mod cli;
 mod config;
+mod cost;
 mod log;
 mod memory;
 mod status;

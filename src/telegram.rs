@@ -639,6 +639,7 @@ async fn wait_for_shutdown() {
 pub async fn serve(cfg: &Config, agent: Agent) -> Result<(), String> {
     let client = api_client();
     set_commands(&client, cfg).await;
+    let started_at = Instant::now();
 
     // Exit cleanly on SIGTERM/SIGINT (Unix) or Ctrl-C (Windows) so the current
     // history can be mined for durable memory first.
@@ -712,6 +713,10 @@ pub async fn serve(cfg: &Config, agent: Agent) -> Result<(), String> {
     }
     let (send_tx, mut send_rx) = mpsc::channel::<String>(MAX_QUEUE);
     let _socket_task = tokio::spawn(socket_listener(send_tx));
+    // When the last turn ended. The idle task below reads it, the poll loop
+    // refreshes it, so "quiet for N minutes" means what it says.
+    let last_activity = Arc::new(std::sync::Mutex::new(Instant::now()));
+    spawn_idle_task(cfg, &agent, last_activity.clone());
     // Jobs live next to the configured memory dir, so a custom
     // THEGAN_MEMORY_DIR is honored without spawn re-reading the environment.
     let jobs_root = crate::tools::spawn::jobs_root(&cfg.memory.dir);
@@ -950,6 +955,9 @@ pub async fn serve(cfg: &Config, agent: Agent) -> Result<(), String> {
         }
 
         for update in updates.result {
+            // A real message (not just a Telegram poll) counts as activity, so
+            // the idle maintenance below waits for a genuinely quiet period.
+            touch(&last_activity);
             // Persist before handling the update: at-most-once, so a restart
             // mid-turn can never execute the same command twice.
             offset = update.update_id + 1;
@@ -1141,6 +1149,47 @@ pub async fn serve(cfg: &Config, agent: Agent) -> Result<(), String> {
                     let _ = send_message_id(&client, cfg, chat_id, &reply).await;
                     continue;
                 }
+
+                // `/cost [days]` — spend history from the cost log.
+                if is_command(text, "cost") {
+                    let days = command_arg(text).parse::<u64>().unwrap_or(7);
+                    let reply = match agent.try_lock().ok().filter(|_| !is_busy(&current)) {
+                        Some(a) => a.cost_report(days),
+                        None => busy().to_string(),
+                    };
+                    let _ = send_message_id(&client, cfg, chat_id, &reply).await;
+                    continue;
+                }
+
+                // `/status` — uptime, last turn, model and today's spend.
+                if is_command(text, "status") {
+                    let reply = match agent.try_lock().ok().filter(|_| !is_busy(&current)) {
+                        Some(a) => a.status_report(started_at),
+                        None => busy().to_string(),
+                    };
+                    let _ = send_message_id(&client, cfg, chat_id, &reply).await;
+                    continue;
+                }
+
+                // `/jobs` — the spawn job list.
+                if is_command(text, "jobs") {
+                    let reply = match agent.try_lock().ok().filter(|_| !is_busy(&current)) {
+                        Some(a) => a.jobs_report(),
+                        None => busy().to_string(),
+                    };
+                    let _ = send_message_id(&client, cfg, chat_id, &reply).await;
+                    continue;
+                }
+
+                // `/mcp` — MCP server health.
+                if is_command(text, "mcp") {
+                    let reply = match agent.try_lock().ok().filter(|_| !is_busy(&current)) {
+                        Some(a) => a.mcp_report(),
+                        None => busy().to_string(),
+                    };
+                    let _ = send_message_id(&client, cfg, chat_id, &reply).await;
+                    continue;
+                }
             }
 
             // A model turn (or `/compact`) runs concurrently — one at a time;
@@ -1200,6 +1249,103 @@ fn turn_timeout() -> Duration {
     )
 }
 
+/// Mark the agent as active, so the idle task keeps waiting.
+fn touch(last: &Arc<std::sync::Mutex<Instant>>) {
+    if let Ok(mut t) = last.lock() {
+        *t = Instant::now();
+    }
+}
+
+/// Background maintenance while nobody is talking to the bot
+/// (`THEGAN_IDLE_MINUTES`).
+///
+/// Distillation normally only happens when the history is compacted, `/new` is
+/// used or the service shuts down — a long conversation that ends quietly
+/// leaves its durable facts unrecorded until much later. After N quiet
+/// minutes this task mines what was said since the last idle run and then
+/// folds staged proposals into the profile, exactly like the daily curation
+/// but triggered by silence instead of the clock.
+///
+/// It never blocks a turn: the agent is only touched through `try_lock`, so an
+/// arriving message simply wins and the task waits for the next quiet window.
+fn spawn_idle_task(
+    cfg: &Config,
+    agent: &Arc<Mutex<Agent>>,
+    last_activity: Arc<std::sync::Mutex<Instant>>,
+) {
+    let idle = cfg.idle_minutes;
+    if idle == 0 {
+        return;
+    }
+    let cfg = cfg.clone();
+    let agent = agent.clone();
+    tokio::spawn(async move {
+        crate::info!("idle: maintenance after {idle} quiet minute(s)");
+        let mut last_len = 0usize;
+        let mut last_warning: Option<Instant> = None;
+        loop {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            let quiet = last_activity
+                .lock()
+                .map(|t| t.elapsed())
+                .unwrap_or_default();            if quiet < Duration::from_secs(idle * 60) {
+                continue;
+            }
+            // Mark the window as used first: a distillation that fails must
+            // not be retried every 30 seconds.
+            touch(&last_activity);
+            let Some(mut a) = agent.try_lock().ok() else {
+                continue;
+            };
+            let (provider, model) = (a.provider(), a.model().to_string());
+            if let Some((len, result)) = a.distill_idle(last_len).await {
+                // Remember how far the tail was mined; the next idle window
+                // only looks at what came after. A failed distillation is not
+                // retried for the same span.
+                last_len = len;
+                match result {
+                    Ok((facts, usage)) if facts > 0 => {
+                        let footer = memory_footer(provider.label(), &model, &usage);
+                        let _ = send_message(&cfg, &distill_notice(facts, &footer)).await;
+                    }
+                    Ok(_) => {}
+                    Err(e) => crate::error!("idle: distillation failed: {e}"),
+                }
+            }
+            // Fold staged proposals in, the same job the daily ticker runs.
+            // With THEGAN_CURATE_AUTO=0 the result stays behind /approve.
+            let mem = Memory::new(cfg.memory.clone());
+            if mem.needs_curation() {
+                let provider = Provider::new(cfg.api, &cfg.api_key, &cfg.model);
+                match mem.curate(&provider).await {
+                    Ok((report, usage)) => {
+                        crate::info!("idle: curation: {report}");
+                        let footer = memory_footer(provider.label(), &cfg.model, &usage);
+                        if cfg.memory.curate_auto {
+                            let _ = send_message(&cfg, &curate_notice(&report, &footer)).await;
+                        } else {
+                            let _ = send_message(
+                                &cfg,
+                                &format!("{report}\n{footer}\nSend /approve to apply, /reject to discard."),
+                            )
+                            .await;
+                        }
+                    }
+                    Err(e) => {
+                        crate::error!("idle: curation failed: {e}");
+                        // One chat warning per hour at most; the log has the rest.
+                        if last_warning.map(|t| t.elapsed() > Duration::from_secs(3600)).unwrap_or(true) {
+                            last_warning = Some(Instant::now());
+                            let _ = send_message(&cfg, &format!("Idle curation failed: {e}")).await;
+                        }
+                    }
+                }
+            }
+            drop(a);
+        }
+    });
+}
+
 /// Spawn a streamed model turn in the background.
 fn spawn_turn(
     cfg: &Config,
@@ -1256,8 +1402,7 @@ fn spawn_compact(
 }
 
 /// On SIGTERM/SIGINT: cancel any running turn (bounded), then distill memory.
-async fn shutdown(
-    client: &reqwest::Client,
+async fn shutdown(    client: &reqwest::Client,
     cfg: &Config,
     agent: &Arc<Mutex<Agent>>,
     current: &mut Option<Running>,
@@ -1342,7 +1487,7 @@ async fn run_turn(
     let request = user.text_content();
     // A failed placeholder (e.g. a 429 that outlived the retry) must not drop
     // the message: the turn runs anyway and the answer is sent fresh.
-    let msg_id = match send_message_id(&client, &cfg, chat_id, "⚙ Arbeite …").await {
+    let msg_id = match send_plain(&client, &cfg, chat_id, "⚙ Arbeite …").await {
         Ok(id) => Some(id),
         Err(e) => {
             crate::error!("could not open reply message ({e}); answering without placeholder");
@@ -1489,6 +1634,9 @@ async fn run_turn(
         }
     };
     if let Some(stats) = stats.as_ref() {
+        // Account for the turn (utility-model cost already folded in) before
+        // the footer is rendered, so `/cost` and the budget line agree.
+        a_cost(&agent, stats).await;
         if let Some(footer) = status_footer(stats, &provider, &cfg) {
             reply.push_str("\n\n");
             reply.push_str(&footer);
@@ -1497,9 +1645,26 @@ async fn run_turn(
     if let Err(e) = finalize(&client, &cfg, chat_id, msg_id, &reply).await {
         crate::error!("could not finalize reply: {e}");
     }
+    // Over budget: one notice per UTC day, so the spend stays visible without
+    // nagging. Never a hard stop — the turn already ran.
+    if let Some(notice) = crate::cost::budget_notice(&cfg, "chat") {
+        let _ = send_message_id(&client, &cfg, chat_id, &notice).await;
+    }
     for (facts, usage) in distillations {
         let message = distill_notice(facts, &memory_footer(&provider, &model, &usage));
         let _ = send_message_id(&client, &cfg, chat_id, &message).await;
+    }
+}
+
+/// Record a finished turn in the cost log. The agent lock is taken briefly;
+/// a poisoned lock is logged and skipped rather than losing the reply.
+async fn a_cost(agent: &Arc<Mutex<Agent>>, stats: &crate::agent::TurnStats) {
+    match agent.try_lock() {
+        Ok(a) => a.record_turn_cost(stats),
+        Err(_) => match tokio::time::timeout(Duration::from_secs(2), agent.lock()).await {
+            Ok(a) => a.record_turn_cost(stats),
+            Err(_) => crate::error!("cost: could not record the turn (agent busy)"),
+        },
     }
 }
 
@@ -1571,6 +1736,10 @@ async fn set_commands(client: &reqwest::Client, cfg: &Config) {
                 { "command": "new", "description": "New session (distills durable facts; add 'forget' to skip)" },
                 { "command": "compact", "description": "Compact the conversation history now" },
                 { "command": "model", "description": "List or switch the model for this session" },
+                { "command": "cost", "description": "Spend history (optional: number of days)" },
+                { "command": "status", "description": "Uptime, model, last turn and today's spend" },
+                { "command": "jobs", "description": "List background jobs and their state" },
+                { "command": "mcp", "description": "Show MCP server health" },
                 { "command": "memory", "description": "Show the curated memory profile" },
                 { "command": "remember", "description": "Remember a durable fact" },
                 { "command": "forget", "description": "Forget memory entries by id or text" },
@@ -1929,6 +2098,17 @@ Beispiel: 'Ich lese die Konfiguration und starte den Dienst neu.'",
                 if let (Ok(mut cost), Some(c)) = (utility_cost.lock(), usage.cost) {
                     *cost += c;
                 }
+                // Status lines are billed too; they get their own cost record
+                // so `/cost` shows what the live status actually costs.
+                crate::cost::append(
+                    &cfg,
+                    &crate::cost::Record::new(
+                        "summary",
+                        provider.label(),
+                        &cfg.utility_model,
+                        &usage,
+                    ),
+                );
                 m.text_content().trim().replace('\n', " ")
             }
             _ => String::new(),
@@ -1974,8 +2154,7 @@ async fn edit_loop(
     }
 }
 
-/// Replace the streamed placeholder with the final text, spilling any
-/// overflow into follow-up messages. `msg_id` is None when the placeholder
+/// Replace the streamed placeholder with the final text, spilling any/// overflow into follow-up messages. `msg_id` is None when the placeholder
 /// could not be sent; the answer then goes out as a fresh message.
 async fn finalize(
     client: &reqwest::Client,
@@ -2056,7 +2235,40 @@ async fn tg_post(
     }
 }
 
+/// Send a message, splitting anything longer than Telegram's limit into
+/// several messages instead of losing it to "message is too long". Command
+/// replies (`/memory`, `/cost`, `/jobs`, `/status`) and notices go through
+/// here, so none of them can silently disappear on length.
 async fn send_message_id(
+    client: &reqwest::Client,
+    cfg: &Config,
+    chat_id: i64,
+    text: &str,
+) -> Result<i64, String> {
+    let parts = split_for_send(text);
+    let mut first = None;
+    for part in &parts {
+        let id = send_plain(client, cfg, chat_id, part).await?;
+        first.get_or_insert(id);
+    }
+    first.ok_or_else(|| "empty message".to_string())
+}
+
+/// Split a command reply or notice into Telegram-sized pieces. Markdown is
+/// preferred (so `code` and links survive) and the result is never empty for
+/// non-empty input; plain text is the fallback when a reply is one long line
+/// without a safe break.
+fn split_for_send(text: &str) -> Vec<String> {
+    let md = crate::tgmd::chunk_md(text, MAX_LEN);
+    if md.iter().all(|p| p.chars().count() <= MAX_LEN) {
+        return md;
+    }
+    chunk(text, MAX_LEN)
+}
+
+/// One `sendMessage` call, no splitting — used by [`send_message_id`] for
+/// every chunk it produces.
+async fn send_plain(
     client: &reqwest::Client,
     cfg: &Config,
     chat_id: i64,
@@ -2093,7 +2305,7 @@ async fn send_rich(
             // silently drop the rest of an over-long part.
             let mut first = None;
             for part in chunk(md, MAX_LEN) {
-                let id = send_message_id(client, cfg, chat_id, &part).await?;
+                let id = send_plain(client, cfg, chat_id, &part).await?;
                 first.get_or_insert(id);
             }
             first.ok_or_else(|| "empty message".to_string())
@@ -2149,6 +2361,31 @@ fn chunk(text: &str, n: usize) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A long command reply must reach Telegram in several messages: the old
+    /// `sendMessage` path sent it whole and Telegram rejected it with
+    /// "message is too long", losing the reply entirely.
+    #[test]
+    fn long_replies_are_split_for_send() {
+        let long = "x".repeat(MAX_LEN * 3 + 17);
+        let parts = split_for_send(&long);
+        assert!(parts.len() >= 4, "got {} part(s)", parts.len());
+        assert!(
+            parts.iter().all(|p| p.chars().count() <= MAX_LEN),
+            "a part exceeds the limit"
+        );
+        assert_eq!(parts.concat().matches('x').count(), long.len());
+
+        // Normal replies stay a single message.
+        assert_eq!(split_for_send("kurz und gut").len(), 1);
+
+        // Markdown survives: a fenced block is closed and reopened across the
+        // split instead of being cut in the middle.
+        let fence = format!("text\n```\n{}\n```\n", "y".repeat(MAX_LEN * 2));
+        let parts = split_for_send(&fence);
+        assert!(parts.len() > 1);
+        assert!(parts.iter().all(|p| p.chars().count() <= MAX_LEN));
+    }
 
     #[test]
     fn draft_render_is_status_plus_clock() {
@@ -2270,6 +2507,9 @@ mod tests {
             max_upload_bytes: 1024 * 1024,
             // Off: tests must not try to reach Telegram on startup.
             boot_notice: false,
+            daily_budget: None,
+            idle_minutes: 0,
+            cost_max_lines: 1000,
             // Off: no job-directory watcher in tests.
             job_notify: false,
             memory: crate::config::MemoryConfig {

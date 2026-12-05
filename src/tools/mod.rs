@@ -289,6 +289,18 @@ impl Default for ToolRegistry {
     }
 }
 
+impl ToolRegistry {
+    /// Where `spawn` keeps its jobs. Used by `/jobs`.
+    pub(crate) fn jobs_root(&self) -> &std::path::Path {
+        &self.jobs_root
+    }
+
+    /// One line per configured MCP server, or `None` when none are configured.
+    pub(crate) fn mcp_health(&self) -> Option<String> {
+        self.mcp.as_ref().map(|pool| pool.health())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{cap, MAX_OUTPUT_BYTES};

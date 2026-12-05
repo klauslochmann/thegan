@@ -249,6 +249,9 @@ same for all four. Endpoints can be pointed at a proxy or a mock with
 | `THEGAN_TURN_TIMEOUT` | no | `300` (seconds; force-stop a stuck turn) |
 | `THEGAN_STATUS` | no | on (`off` hides the status footer) |
 | `THEGAN_JOB_NOTIFY` | no | on (`off`: no notice when a `spawn` job stops running) |
+| `THEGAN_DAILY_BUDGET` | no | — (USD; report-only daily budget for the status footer and `/cost`) |
+| `THEGAN_COST_MAX` | no | `2000` (lines in `cost.jsonl` before the oldest move to `cost.1.jsonl`) |
+| `THEGAN_IDLE_MINUTES` | no | `0` (off; minutes without a turn before facts are distilled and staged proposals folded) |
 | `THEGAN_PRICE_IN` | no | — (USD per 1M prompt tokens; fallback only) |
 | `THEGAN_PRICE_OUT` | no | — (USD per 1M completion tokens; fallback only) |
 | `THEGAN_VISION` | no | `on` (`off` never inlines images; only the saved path is sent) |
@@ -301,8 +304,8 @@ thegan --version
 
 The CLI reads prompts from stdin and writes answers to stdout; tool activity,
 logs and the cost footer go to stderr. It accepts `/new`, `/compact`, `/model`,
-`/memory`, `/remember`, `/forget`, `/promote`, `/approve`, `/reject`, `/help`
-and `/exit`. Ctrl-C stops a running turn; at the prompt it exits. On `/exit` or
+`/memory`, `/cost`, `/status`, `/jobs`, `/mcp`, `/remember`, `/forget`,
+`/promote`, `/approve`, `/reject`, `/help` and `/exit`. Ctrl-C stops a running turn; at the prompt it exits. On `/exit` or
 EOF the CLI performs the same shutdown distillation as the service, with the
 notice on stderr. Because the CLI uses the same memory directory as the
 service, do not run both against the same `THEGAN_MEMORY_DIR` unless you want
@@ -342,7 +345,25 @@ exceeds `THEGAN_LOG_MAX` lines, the oldest non-pinned entries are rotated into
 
 Durable facts are mined at the three points where history would otherwise be
 lost: **compaction**, **`/new`** and **shutdown** (SIGTERM/SIGINT). On `/new`
-the distillation runs in the background, so the reply is instant.
+the distillation runs in the background, so the reply is instant. With
+`THEGAN_IDLE_MINUTES` set, the service also mines what has been said once the
+chat has been quiet for that long and then folds staged proposals into the
+profile — useful when a session simply trails off instead of being closed.
+Only the messages since the last idle run are read, the agent lock is taken
+non-blocking (an arriving message always wins), and `THEGAN_CURATE_AUTO=0`
+still keeps the result behind `/approve`.
+
+### Cost
+
+Every billed model call appends one line to `$THEGAN_MEMORY_DIR/cost.jsonl`
+(`ts`, `source`, `provider`, `model`, tokens, `cost`, `cost_known`) — written
+even with `THEGAN_MEMORY=off`, since spend is not a memory feature. `/cost`
+reads it back; `THEGAN_COST_MAX` rotates the file like the memory log.
+`THEGAN_DAILY_BUDGET` is **report-only**: today's spend appears in the status
+footer and a notice goes to the chat at most once per day when the budget is
+exceeded. It never blocks a turn — a hard stop mid-work would be worse than a
+visible overshoot, and calls without a reported price would make the limit
+meaningless.
 
 ### Logs
 
@@ -371,6 +392,15 @@ token usage and tool result sizes. `THEGAN_LOG=quiet` keeps only errors.
   provider prefix, missing API key). Entries without a `provider:` prefix use
   `THEGAN_PROVIDER`.
 - `/memory` — show the curated profile and log statistics.
+- `/cost [days]` — what the last N days (default 7) of model calls cost, per
+  day and per source (turn, compact, distill, curate, summary), counted from
+  `$THEGAN_MEMORY_DIR/cost.jsonl`. Calls the provider did not price are counted
+  and named, so the total is never read as a complete bill.
+- `/status` — uptime, active model, the last turn's duration and today's spend.
+- `/jobs` — the `spawn` job list with state and command (shortened for a chat
+  message; `spawn action=list` has the full detail).
+- `/mcp` — one line per configured MCP server: transport, tool count and
+  whether its session is currently connected.
 - `/remember <text>` — append a durable fact to the log.
 - `/forget <id|text>` — remove matching log entries.
 - `/promote <id>` — stage a log entry for the curated profile.
