@@ -83,7 +83,10 @@ impl Record {
 /// Never fatal: accounting must not break a turn.
 pub fn append(cfg: &Config, rec: &Record) {
     if let Err(e) = append_inner(cfg, rec) {
-        crate::error!("cost: could not write {}: {e}", path(&cfg.memory.dir).display());
+        crate::error!(
+            "cost: could not write {}: {e}",
+            path(&cfg.memory.dir).display()
+        );
     }
 }
 
@@ -146,7 +149,10 @@ fn rotate(dir: &Path, keep: usize) {
         body.push('\n');
     }
     let tmp = file.with_extension("tmp");
-    if fs::write(&tmp, body).and_then(|_| fs::rename(&tmp, &file)).is_err() {
+    if fs::write(&tmp, body)
+        .and_then(|_| fs::rename(&tmp, &file))
+        .is_err()
+    {
         let _ = fs::remove_file(&tmp);
     }
 }
@@ -243,7 +249,10 @@ pub fn report(dir: &Path, days: u64) -> String {
     let days = days.max(1);
     let records = recent(dir, days);
     if records.is_empty() {
-        return format!("No model calls recorded in the last {days} day(s).\nLog: {}", path(dir).display());
+        return format!(
+            "No model calls recorded in the last {days} day(s).\nLog: {}",
+            path(dir).display()
+        );
     }
     // Day -> (cost, calls, unpriced)
     let mut per_day: Vec<(String, f64, usize, usize)> = Vec::new();
@@ -266,7 +275,11 @@ pub fn report(dir: &Path, days: u64) -> String {
     let unknown: usize = records.iter().filter(|r| !r.cost_known).count();
     let by_source = source_breakdown(&records);
 
-    let mut out = format!("Cost, last {days} day(s) ({} calls, {}):\n", calls, usd(total));
+    let mut out = format!(
+        "Cost, last {days} day(s) ({} calls, {}):\n",
+        calls,
+        usd(total)
+    );
     for (day, cost, calls, unknown) in per_day {
         out.push_str(&format!("  {day}: {} ({calls} call(s)", usd(cost)));
         if unknown > 0 {
@@ -377,7 +390,10 @@ mod tests {
     fn append_and_read_roundtrip() {
         let dir = tmpdir("round");
         let c = cfg(&dir);
-        append(&c, &Record::new("turn", "openrouter", "m", &usage(Some(0.0042))));
+        append(
+            &c,
+            &Record::new("turn", "openrouter", "m", &usage(Some(0.0042))),
+        );
         append(&c, &Record::new("summary", "openrouter", "m", &usage(None)));
         let all = read(&dir);
         assert_eq!(all.len(), 2);
@@ -395,7 +411,10 @@ mod tests {
     fn report_counts_unpriced_calls() {
         let dir = tmpdir("report");
         let c = cfg(&dir);
-        append(&c, &Record::new("turn", "openrouter", "m", &usage(Some(0.02))));
+        append(
+            &c,
+            &Record::new("turn", "openrouter", "m", &usage(Some(0.02))),
+        );
         append(&c, &Record::new("turn", "openrouter", "m", &usage(None)));
         let text = report(&dir, 7);
         assert!(text.contains("$0.0200"), "{text}");
@@ -411,13 +430,19 @@ mod tests {
         let mut c = cfg(&dir);
         c.cost_max_lines = 3;
         for i in 0..5 {
-            append(&c, &Record::new("turn", "p", &format!("m{i}"), &usage(Some(0.01))));
+            append(
+                &c,
+                &Record::new("turn", "p", &format!("m{i}"), &usage(Some(0.01))),
+            );
         }
         let kept = read(&dir);
         assert_eq!(kept.len(), 3, "kept {kept:?}");
         assert_eq!(kept.last().unwrap().model, "m4");
         let archived = fs::read_to_string(archive_path(&dir)).unwrap();
-        assert!(archived.contains("m0") && archived.contains("m1"), "{archived}");
+        assert!(
+            archived.contains("m0") && archived.contains("m1"),
+            "{archived}"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

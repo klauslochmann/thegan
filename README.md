@@ -379,32 +379,53 @@ token usage and tool result sizes. `THEGAN_LOG=quiet` keeps only errors.
 
 ### Chat commands
 
-- `/stop` — cancel the running turn immediately (works mid-turn).
-- `/new` — start a fresh session. The history is dropped, but durable facts are
-  distilled into memory in the background first. `/new forget` skips that and
-  just clears everything.
+Both channels parse the same table, so a command behaves the same wherever it
+is typed. An argument that does not fit the command is refused with its usage
+line instead of being silently ignored — `/cost yesterday` and `/new xyz` are
+errors, not a default window or a silent `/new`. Unknown `/words` are treated
+as ordinary prompt text. `/help` lists the commands of the channel you are on.
+
+- `/stop` — cancel the running turn immediately (works mid-turn). The reply
+  names how many queued messages were dropped.
+- `/new [forget]` — start a fresh session. The history is dropped, but durable
+  facts are distilled into memory in the background first; `/new forget` skips
+  that and just clears everything. Neither form changes existing memory, and
+  the reply never announces a distillation that did not start.
 - `/compact` — compress the history into a summary now, instead of waiting for
   the token threshold.
-- `/model` — list the models in `THEGAN_MODELS` and switch between them
-  (`/model 2` or `/model provider:model`). The choice is remembered in
-  `$XDG_DATA_HOME/thegan/model` and resumed on the next start; `THEGAN_MODEL`
-  is the fallback, used when the saved entry no longer resolves (unknown
-  provider prefix, missing API key). Entries without a `provider:` prefix use
-  `THEGAN_PROVIDER`.
-- `/memory` — show the curated profile and log statistics.
+- `/model [n|id]` — list the models in `THEGAN_MODELS` and switch between them
+  (`/model 2` or `/model provider:model`). Telegram remembers the choice in
+  `$XDG_DATA_HOME/thegan/model` and resumes it on the next start; the CLI keeps
+  it for the running session. `THEGAN_MODEL` is the fallback, used when the
+  saved entry no longer resolves (unknown provider prefix, missing API key).
+  Entries without a `provider:` prefix use `THEGAN_PROVIDER`.
+- `/memory` — show the curated profile, its size and the log statistics,
+  including whether the log is switched off (`THEGAN_MEMORY=core`).
 - `/cost [days]` — what the last N days (default 7) of model calls cost, per
-  day and per source (turn, compact, distill, curate, summary), counted from
-  `$THEGAN_MEMORY_DIR/cost.jsonl`. Calls the provider did not price are counted
-  and named, so the total is never read as a complete bill.
-- `/status` — uptime, active model, the last turn's duration and today's spend.
-- `/jobs` — the `spawn` job list with state and command (shortened for a chat
-  message; `spawn action=list` has the full detail).
+  day and by source (turn, compact, distill, curate, summary, jobs), counted
+  from `$THEGAN_MEMORY_DIR/cost.jsonl` and `cost.1.jsonl` after a rotation.
+  Calls the provider did not price are counted and named, so the total is never
+  read as a complete bill. Day boundaries are UTC, matching the log.
+- `/status` — uptime, active model, the last turn, history size and today's
+  spend.
+- `/jobs [all]` — the `spawn` job list, newest first, with state and a one-line
+  description per job; the default is running jobs only, `all` adds the
+  finished ones (at most 25 lines). `spawn action=list` has the full detail.
 - `/mcp` — one line per configured MCP server: transport, tool count and
-  whether its session is currently connected.
+  whether its session is currently connected. When `THEGAN_MCP_SERVERS` is set
+  but unusable, the answer says so instead of "none configured".
 - `/remember <text>` — append a durable fact to the log.
 - `/forget <id|text>` — remove matching log entries.
 - `/promote <id>` — stage a log entry for the curated profile.
-- `/approve` / `/reject` — apply or discard the candidate profile written by `--curate` (only used with `THEGAN_CURATE_AUTO=0`).
+- `/approve` / `/reject` — apply or discard the candidate profile written by
+  `--curate` (only used with `THEGAN_CURATE_AUTO=0`).
+- `/help` — the commands of the current channel, generated from the parser's own
+  table.
+
+`/status`, `/cost`, `/jobs` and `/mcp` are read-only, so Telegram answers them
+even while a turn is running instead of replying "busy"; `/jobs` is also
+snapshotted before it asks the utility model for descriptions, so a slow model
+never delays `/stop` or the next message.
 
 ### Web search
 

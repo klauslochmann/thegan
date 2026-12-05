@@ -334,11 +334,6 @@ impl Agent {
         );
     }
 
-    /// Today's spend in USD and how many of those calls had no reported price.
-    pub fn spent_today(&self) -> (f64, usize) {
-        cost::today(&self.cfg.memory.dir)
-    }
-
     fn add_usage(stats: &mut TurnStats, usage: provider::Usage) {
         stats.prompt_tokens += usage.prompt_tokens;
         stats.completion_tokens += usage.completion_tokens;
@@ -416,7 +411,9 @@ impl Agent {
     /// Fire-and-forget distillation so `/new` stays instant. The receiver lets
     /// Telegram report the result and provider cost when the background call ends.
     fn spawn_distill(&self, tail: Vec<Message>) -> Option<DistillReceiver> {
-        if !self.memory.enabled() || !self.cfg.memory.distill_on_new || tail.is_empty() {
+        // The log must be writable: a distillation into a disabled log would be
+        // a paid model call that stores nothing.
+        if !self.memory.log_enabled() || !self.cfg.memory.distill_on_new || tail.is_empty() {
             return None;
         }
         let memory = self.memory.clone();
@@ -504,64 +501,61 @@ impl Agent {
         !self.memory.enabled()
     }
 
+    /// True when the memory log is writable. `THEGAN_MEMORY=core` keeps the
+    /// curated profile but switches the log off, and the writing commands must
+    /// say so instead of appearing to succeed.
+    pub fn memory_log_off(&self) -> bool {
+        !self.memory.log_enabled()
+    }
+
     /// `/cost [days]` — spend history from `cost.jsonl`.
     pub fn cost_report(&self, days: u64) -> String {
-        let mut out = crate::cost::report(&self.cfg.memory.dir, days);
-        if let Some(budget) = self.cfg.daily_budget {
-            let (today, unknown) = self.spent_today();
-            out.push_str(&format!(
-                "\nToday: {} of {} budget{}",
-                crate::cost::usd(today),
-                crate::cost::usd(budget),
-                if unknown > 0 { " (plus unpriced calls)" } else { "" }
-            ));
+        cost_report(&self.cfg, days)
+    }
+
+    /// Messages in the session history (system prompt and injected profile
+    /// included). The `/status` view counts them.
+    fn history_len(&self) -> usize {
+        self.history.len()
+    }
+
+    /// Everything `/status` prints, as data. The Telegram poll loop keeps a
+    /// copy of this so the report stays available while a turn holds the lock.
+    pub fn status_view(&self, started: std::time::Instant) -> StatusView {
+        StatusView {
+            started: Some(started),
+            model: self.cfg.model.clone(),
+            provider: self.cfg.api.label().to_string(),
+            history: self.history_len(),
+            last: self.last.clone(),
         }
-        out
+    }
+
+    /// Where `spawn` keeps its jobs (for the `/jobs` report).
+    pub fn jobs_root(&self) -> std::path::PathBuf {
+        self.tools.jobs_root().to_path_buf()
     }
 
     /// `/status` — process uptime, last turn, active model and today's spend.
     pub fn status_report(&self, started: std::time::Instant) -> String {
-        let up = started.elapsed().as_secs();
-        let (today, unknown) = self.spent_today();
-        let last = match self.last.as_ref() {
-            Some(s) => format!(
-                "{:.1}s, {} call(s), {} tok",
-                s.elapsed_ms as f64 / 1000.0,
-                s.calls,
-                s.total_tokens
-            ),
-            None => "no turn yet".to_string(),
-        };
-        let budget = match self.cfg.daily_budget {
-            Some(b) => format!(" of {} budget", crate::cost::usd(b)),
-            None => String::new(),
-        };
-        format!(
-            "Uptime: {}h{}m | pid {}\nModel: {} [{}]\nLast turn: {}\nHistory: {} message(s)\nToday: {}{}{}",
-            up / 3600,
-            (up % 3600) / 60,
-            std::process::id(),
-            self.cfg.model,
-            self.cfg.api.label(),
-            last,
-            self.history.len(),
-            crate::cost::usd(today),
-            budget,
-            if unknown > 0 { " (plus unpriced calls)" } else { "" }
-        )
+        status_report(&self.cfg, &self.status_view(started))
     }
 
-    /// `/jobs` — the `spawn` job list, shortened for a chat message.
-    pub fn jobs_report(&self) -> String {
-        crate::tools::spawn::summary(self.tools.jobs_root())
+    /// `/jobs [all]` — the `spawn` job list. By default only running jobs are
+    /// shown; `all` adds the finished ones (oldest first in both cases). The
+    /// utility model turns each raw command into one readable line (cached per
+    /// command); without it, or when the call fails, the truncated command is
+    /// shown instead. Only the jobs that will be printed are described, so a
+    /// default report never pays for history it does not display. The rows are
+    /// snapshotted before the await so the report stays consistent, and a
+    /// description call that was actually billed is named under the list.
+    pub async fn jobs_report(&self, all: bool) -> String {
+        crate::tools::spawn::report(&self.cfg, self.tools.jobs_root(), all).await
     }
 
     /// `/mcp` — per-server transport, tool count and connection state.
     pub fn mcp_report(&self) -> String {
-        match self.tools.mcp_health() {
-            Some(text) => text,
-            None => "No MCP servers are configured (THEGAN_MCP_SERVERS).".to_string(),
-        }
+        mcp_report(self.tools.mcp_health().as_deref())
     }
 
     /// Provider used by the service's own background tasks (idle curation),
@@ -574,7 +568,6 @@ impl Agent {
     pub fn model(&self) -> &str {
         &self.cfg.model
     }
-
 
     // --- model switching (`/model`) --------------------------------------
 
@@ -710,6 +703,86 @@ impl Agent {
     }
 }
 
+/// `/mcp` — the server report, or a line naming the two ways it can be empty.
+pub fn mcp_report(health: Option<&str>) -> String {
+    match health {
+        Some(text) => text.to_string(),
+        // `THEGAN_MCP_SERVERS` is either unset or set but unusable — saying
+        // "none configured" for a broken value sent the reader looking in the
+        // wrong place, so the environment is checked once more here.
+        None if crate::tools::mcp::Pool::configured_from_env() => {
+            "MCP servers are configured in THEGAN_MCP_SERVERS, but none could be started \u{2014} \
+             check the value and the journal."
+                .to_string()
+        }
+        None => "No MCP servers are configured (THEGAN_MCP_SERVERS).".to_string(),
+    }
+}
+
+/// What `/status` needs to know. Kept separate from [`Agent`] so the Telegram
+/// service can mirror it and answer the read-only commands while a turn holds
+/// the agent lock — `/status` changes nothing, so "busy" is the wrong answer.
+#[derive(Debug, Clone, Default)]
+pub struct StatusView {
+    pub started: Option<std::time::Instant>,
+    pub model: String,
+    pub provider: String,
+    pub history: usize,
+    pub last: Option<TurnStats>,
+}
+
+/// `/status` — uptime, active model, last turn, history size and today's spend.
+/// Pure function of the config and the view, so both channels print the same
+/// thing (and the Telegram mirror can render it without the agent lock).
+pub fn status_report(cfg: &Config, view: &StatusView) -> String {
+    let up = view.started.map(|s| s.elapsed().as_secs()).unwrap_or(0);
+    let (today, unknown) = crate::cost::today(&cfg.memory.dir);
+    let last = match view.last.as_ref() {
+        Some(s) => format!(
+            "{:.1}s, {} call(s), {} tok",
+            s.elapsed_ms as f64 / 1000.0,
+            s.calls,
+            s.total_tokens
+        ),
+        None => "no turn yet".to_string(),
+    };
+    format!(
+        "Uptime: {}h{}m | pid {}\nModel: {} [{}]\nLast turn: {}\nHistory: {} message(s)\n{}",
+        up / 3600,
+        (up % 3600) / 60,
+        std::process::id(),
+        view.model,
+        view.provider,
+        last,
+        view.history,
+        spend_line(cfg, today, unknown)
+    )
+}
+
+/// `/cost [days]` — spend history from `cost.jsonl`, plus today's spend against
+/// the budget when one is configured.
+pub fn cost_report(cfg: &Config, days: u64) -> String {
+    let mut out = crate::cost::report(&cfg.memory.dir, days);
+    let (today, unknown) = crate::cost::today(&cfg.memory.dir);
+    out.push('\n');
+    out.push_str(&spend_line(cfg, today, unknown));
+    out
+}
+
+/// The "today" line both `/status` and `/cost` end with. The day boundary is
+/// UTC — cost records are stamped in UTC, so a local-day figure would not match
+/// the log. Saying so beats a silently surprising number.
+fn spend_line(cfg: &Config, today: f64, unknown: usize) -> String {
+    let mut line = format!("Today (UTC): {}", crate::cost::usd(today));
+    if let Some(budget) = cfg.daily_budget {
+        line.push_str(&format!(" of {} budget", crate::cost::usd(budget)));
+    }
+    if unknown > 0 {
+        line.push_str(" (plus unpriced calls)");
+    }
+    line
+}
+
 /// Split a `THEGAN_MODELS` entry into `(model, api)`. A leading recognised
 /// provider name (`openrouter:`, `openai:`, `anthropic:`, `google:`) selects
 /// the backend; a bare entry — including OpenRouter's `vendor/model` ids —
@@ -729,10 +802,12 @@ pub(crate) fn split_model(entry: &str, default: Api) -> (&str, Api) {
 fn tool_activity(name: &str, args_json: &str) -> String {
     let arg = serde_json::from_str::<Value>(args_json).ok().and_then(|v| {
         let obj = v.as_object()?;
-        ["command", "path", "query", "pattern", "content", "text", "url"]
-            .iter()
-            .find_map(|k| obj.get(*k).and_then(|x| x.as_str()))
-            .map(str::to_string)
+        [
+            "command", "path", "query", "pattern", "content", "text", "url",
+        ]
+        .iter()
+        .find_map(|k| obj.get(*k).and_then(|x| x.as_str()))
+        .map(str::to_string)
     });
     // An MCP tool carries a namespaced name; the log line reads better with
     // `server/tool` than with the raw `mcp__server__tool`.
@@ -829,6 +904,26 @@ mod tests {
         Agent::new(cfg(models, model), ToolRegistry::new(jobs))
     }
 
+    /// `/status` is rendered from the mirrored view, so the two callers (the
+    /// live agent and the poll loop's copy) must agree — and the day boundary
+    /// is labelled, because cost records are stamped in UTC.
+    #[test]
+    fn status_report_is_rendered_from_the_view() {
+        let c = cfg(&["m"], "m");
+        let view = StatusView {
+            started: None,
+            model: "m".into(),
+            provider: "openrouter".into(),
+            history: 7,
+            last: None,
+        };
+        let text = status_report(&c, &view);
+        assert!(text.contains("Model: m [openrouter]"), "{text}");
+        assert!(text.contains("History: 7 message(s)"), "{text}");
+        assert!(text.contains("Today (UTC):"), "{text}");
+        assert!(crate::agent::cost_report(&c, 7).contains("Today (UTC):"));
+    }
+
     /// A finished turn lands in the cost log with its real numbers, and an
     /// unpriced call stays `cost_known: false` instead of a silent zero.
     #[test]
@@ -867,7 +962,7 @@ mod tests {
         assert!(!recs[1].cost_known);
 
         // The same file backs the "today" figure the footer shows.
-        let (today, unknown) = a.spent_today();
+        let (today, unknown) = cost::today(&a.cfg.memory.dir);
         assert!((today - 0.0042).abs() < 1e-9, "{today}");
         assert_eq!(unknown, 1);
         let _ = std::fs::remove_dir_all(&dir);

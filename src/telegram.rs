@@ -16,6 +16,7 @@ use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use serde_json::json;
+use std::sync::Mutex as StdMutex;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 #[cfg(windows)]
 use tokio::net::{TcpListener, TcpStream};
@@ -25,6 +26,7 @@ use tokio::sync::{mpsc, watch, Mutex};
 use tokio::task::JoinHandle;
 
 use crate::agent::{Agent, Message, Part, Provider};
+use crate::cli::Command;
 use crate::config::Config;
 use crate::memory::Memory;
 use crate::status::{distill_notice, memory_footer, status_footer, STOPPED};
@@ -446,7 +448,7 @@ async fn user_message(
         .clone()
         .unwrap_or_else(|| "application/octet-stream".to_string());
     let note = format!(
-        "\n\n[Anhang gespeichert: {} ({}, {} Bytes)]",
+        "\n\n[Attachment saved: {} ({}, {} bytes)]",
         path.display(),
         mime,
         data.len()
@@ -487,7 +489,7 @@ async fn download_attachment(
     if v["ok"].as_bool() != Some(true) {
         return Err(format!(
             "getFile: {}",
-            v["description"].as_str().unwrap_or("unbekannter Fehler")
+            v["description"].as_str().unwrap_or("unknown error")
         ));
     }
     let file_path = v["result"]["file_path"]
@@ -639,6 +641,7 @@ async fn wait_for_shutdown() {
 pub async fn serve(cfg: &Config, agent: Agent) -> Result<(), String> {
     let client = api_client();
     set_commands(&client, cfg).await;
+    learn_username(&client, cfg).await;
     let started_at = Instant::now();
 
     // Exit cleanly on SIGTERM/SIGINT (Unix) or Ctrl-C (Windows) so the current
@@ -686,6 +689,17 @@ pub async fn serve(cfg: &Config, agent: Agent) -> Result<(), String> {
     }
 
     let agent = Arc::new(Mutex::new(agent));
+    // Mirror of the few facts the read-only commands need, refreshed at every
+    // turn end (and after a model switch), so they can be answered while the
+    // agent lock is held by a running turn.
+    let view = StdMutex::new(crate::agent::StatusView {
+        started: Some(started_at),
+        model: cfg.model.clone(),
+        provider: cfg.api.label().to_string(),
+        history: 0,
+        last: None,
+    });
+    let view = &view;
     if cfg.memory.curate_auto {
         let curate_cfg = cfg.clone();
         tokio::spawn(async move {
@@ -905,7 +919,19 @@ pub async fn serve(cfg: &Config, agent: Agent) -> Result<(), String> {
                     }
                     None => std::future::pending::<()>().await,
                 }
-            } => continue,
+            } => {
+                // A finished turn is when the mirror becomes stale; refresh it
+                // here (the lock is free again) so the next `/status` matches
+                // what the agent would print.
+                if let Ok(a) = agent.try_lock() {
+                    // The lock is free exactly when no turn holds it, which is
+                    // also when the mirror can be refreshed.
+                    if let Ok(mut v) = view.lock() {
+                        *v = a.status_view(started_at);
+                    }
+                }
+                continue;
+            },
             Some(text) = send_rx.recv() => {
                 let message = TgMessage {
                     chat: Chat { id: cfg.allowed_chat.unwrap_or(0) },
@@ -985,209 +1011,230 @@ pub async fn serve(cfg: &Config, agent: Agent) -> Result<(), String> {
             if let Some(text) = text.as_deref() {
                 crate::info!("← chat {chat_id}: {}", crate::log::snippet(text, 200));
 
-                // `/stop` cancels the running turn immediately — no lock, so it
-                // works even while a turn is mid-flight or the model stream hangs.
-                if is_command(text, "stop") {
-                    queue.clear();
-                    match current.take() {
-                        Some(r) => {
-                            r.cancel.store(true, Ordering::Relaxed);
-                            let _ = r.stop.send(true);
-                            crate::info!("/stop: cancelling running turn");
-                            // Keep watching it: if it ignores the flags, the
-                            // loop aborts it after STOP_GRACE instead of
-                            // detaching a task that may hold the agent lock.
-                            stopping = Some((r, Instant::now()));
+                // One table in `crate::commands` decides what a leading slash
+                // means: which commands exist on this surface, how many
+                // arguments they take and which of them need the agent lock.
+                // Nothing is inferred from the raw text here.
+                if let Some(parsed) =
+                    crate::commands::parse(text, crate::commands::Surface::Telegram)
+                {
+                    let command = match parsed {
+                        Ok(command) => command,
+                        Err(reply) => {
+                            let _ = send_message_id(&client, cfg, chat_id, &reply).await;
+                            continue;
                         }
-                        None if stopping.is_some() => {
-                            let _ =
-                                send_message_id(&client, cfg, chat_id, "Already stopping.").await;
-                        }
-                        None => {
-                            let _ =
-                                send_message_id(&client, cfg, chat_id, "Nothing is running.").await;
-                        }
-                    }
-                    continue;
-                }
-
-                // `/new` starts a fresh session: drop the history, keep the
-                // prompt and profile. By default the dropped tail is distilled for
-                // durable memory in the background; `/new forget` skips that.
-                if is_command(text, "new") {
-                    let forget = text
-                        .split_whitespace()
-                        .nth(1)
-                        .map(|a| a.eq_ignore_ascii_case("forget"))
-                        .unwrap_or(false);
-                    let mut distill_done = None;
-                    let reply = match agent.try_lock().ok().filter(|_| !is_busy(&current)) {
-                        Some(mut a) => {
-                            let (dropped, done) = a.reset(!forget);
-                            distill_done =
-                                done.map(|rx| (rx, a.provider_label(), a.active_model()));
-                            crate::info!("/new forget={forget}: {dropped} messages dropped");
-                            if forget {
-                                format!("New session. History cleared ({dropped} messages dropped, nothing remembered).")
-                            } else {
-                                format!("New session. History cleared ({dropped} messages dropped; durable facts distilled in the background).")
-                            }
-                        }
-                        None => busy().to_string(),
                     };
-                    let _ = send_message_id(&client, cfg, chat_id, &reply).await;
-                    if let Some((rx, provider, model)) = distill_done {
-                        let client_bg = client.clone();
-                        let cfg_bg = cfg.clone();
-                        tokio::spawn(async move {
-                            let result = rx.await;
-                            let message = match result {
-                                Ok(Ok((facts, usage))) => {
-                                    distill_notice(facts, &memory_footer(&provider, &model, &usage))
+                    let spec = crate::commands::spec_of(&command);
+
+                    // `/stop` is Telegram-specific and needs no lock, so it
+                    // works even while a turn is mid-flight.
+                    if matches!(command, Command::Stop) {
+                        let dropped = queue.len();
+                        queue.clear();
+                        let notice = match current.take() {
+                            Some(r) => {
+                                r.cancel.store(true, Ordering::Relaxed);
+                                let _ = r.stop.send(true);
+                                crate::info!("/stop: cancelling running turn");
+                                // Keep watching it: if it ignores the flags,
+                                // the loop aborts it after STOP_GRACE instead
+                                // of detaching a task that may hold the lock.
+                                stopping = Some((r, Instant::now()));
+                                if dropped > 0 {
+                                    Some(format!("Stopping. {dropped} queued message(s) dropped."))
+                                } else {
+                                    None
                                 }
-                                Ok(Err(e)) => format!("Memory distilling failed: {e}"),
-                                Err(_) => "Memory distilling was cancelled.".to_string(),
-                            };
-                            let _ = send_message_id(&client_bg, &cfg_bg, chat_id, &message).await;
-                        });
-                    }
-                    continue;
-                }
-
-                // `/approve` promotes the curated candidate profile to core.md;
-                // `/reject` discards it.
-                if is_command(text, "approve") || is_command(text, "reject") {
-                    let approve = is_command(text, "approve");
-                    let reply = match agent.try_lock().ok().filter(|_| !is_busy(&current)) {
-                        Some(mut a) if a.memory_off() => {
-                            let _ = &mut a;
-                            "Memory is disabled (THEGAN_MEMORY=off).".to_string()
-                        }
-                        Some(mut a) => if approve { a.approve() } else { a.reject() }
-                            .unwrap_or_else(|e| format!("error: {e}")),
-                        None => busy().to_string(),
-                    };
-                    let _ = send_message_id(&client, cfg, chat_id, &reply).await;
-                    continue;
-                }
-
-                // `/memory` shows the curated profile and log statistics.
-                if is_command(text, "memory") {
-                    let reply = match agent.try_lock().ok().filter(|_| !is_busy(&current)) {
-                        Some(a) => a.memory_status(),
-                        None => busy().to_string(),
-                    };
-                    let _ = send_message_id(&client, cfg, chat_id, &reply).await;
-                    continue;
-                }
-
-                // `/remember <text>` appends a durable fact to the log.
-                if is_command(text, "remember") {
-                    let arg = command_arg(text);
-                    let reply = match agent.try_lock().ok().filter(|_| !is_busy(&current)) {
-                        Some(a) if a.memory_off() => {
-                            "Memory is disabled (THEGAN_MEMORY=off).".to_string()
-                        }
-                        Some(_) if arg.is_empty() => "usage: /remember <text>".to_string(),
-                        Some(a) => a.remember(&arg).unwrap_or_else(|e| format!("error: {e}")),
-                        None => busy().to_string(),
-                    };
-                    let _ = send_message_id(&client, cfg, chat_id, &reply).await;
-                    continue;
-                }
-
-                // `/forget <id|text>` removes matching log entries.
-                if is_command(text, "forget") {
-                    let arg = command_arg(text);
-                    let reply = match agent.try_lock().ok().filter(|_| !is_busy(&current)) {
-                        Some(a) if a.memory_off() => {
-                            "Memory is disabled (THEGAN_MEMORY=off).".to_string()
-                        }
-                        Some(_) if arg.is_empty() => "usage: /forget <id|text>".to_string(),
-                        Some(a) => a.forget(&arg).unwrap_or_else(|e| format!("error: {e}")),
-                        None => busy().to_string(),
-                    };
-                    let _ = send_message_id(&client, cfg, chat_id, &reply).await;
-                    continue;
-                }
-
-                // `/promote <id>` stages a log entry for the curated profile.
-                if is_command(text, "promote") {
-                    let arg = command_arg(text);
-                    let reply = match agent.try_lock().ok().filter(|_| !is_busy(&current)) {
-                        Some(a) if a.memory_off() => {
-                            "Memory is disabled (THEGAN_MEMORY=off).".to_string()
-                        }
-                        Some(_) if arg.is_empty() => "usage: /promote <id>".to_string(),
-                        Some(a) => a.promote(&arg).unwrap_or_else(|e| format!("error: {e}")),
-                        None => busy().to_string(),
-                    };
-                    let _ = send_message_id(&client, cfg, chat_id, &reply).await;
-                    continue;
-                }
-
-                // `/model` lists the configured models; `/model <n|id>`
-                // switches the model — and remembers the choice, so the next
-                // process resumes it.
-                if is_command(text, "model") {
-                    let arg = command_arg(text);
-                    let reply = match agent.try_lock().ok().filter(|_| !is_busy(&current)) {
-                        Some(a) if arg.is_empty() => a.model_list(),
-                        Some(mut a) => match a.set_model(&arg) {
-                            Ok(msg) => {
-                                crate::config::write_model_choice(&format!(
-                                    "{}:{}",
-                                    a.provider_label(),
-                                    a.active_model()
-                                ));
-                                format!("{msg}\nSaved — this is the model after a restart.")
                             }
-                            Err(e) => format!("error: {e}"),
-                        },
-                        None => busy().to_string(),
-                    };
-                    let _ = send_message_id(&client, cfg, chat_id, &reply).await;
-                    continue;
-                }
+                            None if stopping.is_some() => Some("Already stopping.".to_string()),
+                            None if dropped > 0 => Some(format!(
+                                "Nothing is running. {dropped} queued message(s) dropped."
+                            )),
+                            None => Some("Nothing is running.".to_string()),
+                        };
+                        if let Some(notice) = notice {
+                            let _ = send_message_id(&client, cfg, chat_id, &notice).await;
+                        }
+                        continue;
+                    }
 
-                // `/cost [days]` — spend history from the cost log.
-                if is_command(text, "cost") {
-                    let days = command_arg(text).parse::<u64>().unwrap_or(7);
-                    let reply = match agent.try_lock().ok().filter(|_| !is_busy(&current)) {
-                        Some(a) => a.cost_report(days),
-                        None => busy().to_string(),
+                    // A non-blocking report answers immediately, even while a
+                    // turn runs: it changes nothing and never waits for the
+                    // lock, because its state is mirrored in `view`.
+                    let instant = match &command {
+                        Command::Status => mirrored_status(cfg, view),
+                        other => instant_report(other, cfg),
                     };
-                    let _ = send_message_id(&client, cfg, chat_id, &reply).await;
-                    continue;
-                }
+                    if let Some(reply) = instant {
+                        let _ = send_message_id(&client, cfg, chat_id, &reply).await;
+                        continue;
+                    }
 
-                // `/status` — uptime, last turn, model and today's spend.
-                if is_command(text, "status") {
-                    let reply = match agent.try_lock().ok().filter(|_| !is_busy(&current)) {
-                        Some(a) => a.status_report(started_at),
-                        None => busy().to_string(),
-                    };
-                    let _ = send_message_id(&client, cfg, chat_id, &reply).await;
-                    continue;
-                }
+                    if is_busy(&current) {
+                        let _ = send_message_id(&client, cfg, chat_id, busy(spec)).await;
+                        continue;
+                    }
 
-                // `/jobs` — the spawn job list.
-                if is_command(text, "jobs") {
-                    let reply = match agent.try_lock().ok().filter(|_| !is_busy(&current)) {
-                        Some(a) => a.jobs_report(),
-                        None => busy().to_string(),
+                    // From here the command takes the agent lock; a lock that
+                    // is somehow still held must not stall the poll loop.
+                    let Ok(mut a) = agent.try_lock() else {
+                        let _ = send_message_id(&client, cfg, chat_id, busy(spec)).await;
+                        continue;
                     };
-                    let _ = send_message_id(&client, cfg, chat_id, &reply).await;
-                    continue;
-                }
 
-                // `/mcp` — MCP server health.
-                if is_command(text, "mcp") {
-                    let reply = match agent.try_lock().ok().filter(|_| !is_busy(&current)) {
-                        Some(a) => a.mcp_report(),
-                        None => busy().to_string(),
-                    };
-                    let _ = send_message_id(&client, cfg, chat_id, &reply).await;
+                    // Memory guards live in one place now, so a command cannot
+                    // write to a log that is switched off (or claim to).
+                    // `/approve` and `/reject` touch the candidate profile,
+                    // not the log, so they work with the log switched off.
+                    let needs_log = matches!(
+                        command,
+                        Command::Remember(_) | Command::Forget(_) | Command::Promote(_)
+                    );
+                    if a.memory_off() || (needs_log && a.memory_log_off()) {
+                        let note = if a.memory_off() {
+                            "Memory is disabled (THEGAN_MEMORY=off)."
+                        } else {
+                            "The memory log is disabled (THEGAN_MEMORY=core); \
+/remember, /forget and /promote need it."
+                        };
+                        let _ = send_message_id(&client, cfg, chat_id, note).await;
+                        continue;
+                    }
+
+                    match command {
+                        Command::New { forget } => {
+                            if !forget && a.memory_log_off() {
+                                // Say it here rather than dropping the fact
+                                // quietly: `/new` without memory on simply
+                                // clears, and the reply must not promise more.
+                                crate::info!("/new: memory log off, nothing to distil");
+                            }
+                            let (dropped, done) = a.reset(!forget);
+                            let distilling = done.is_some();
+                            let provider = a.provider_label();
+                            let model = a.active_model();
+                            let reply = new_session_reply(dropped, forget, distilling);
+                            if let Ok(mut v) = view.lock() {
+                                v.history = 0;
+                            }
+                            // The lock is released before the (awaited) reply
+                            // send; the background distillation reports on its
+                            // own once the model call returns.
+                            let notify =
+                                distilling.then(|| (client.clone(), cfg.clone(), provider, model));
+                            drop(a);
+                            let _ = send_message_id(&client, cfg, chat_id, &reply).await;
+                            if let Some((bg_client, bg_cfg, provider, model)) = notify {
+                                if let Some(done) = done {
+                                    tokio::spawn(async move {
+                                        let message = match done.await {
+                                            Ok(Ok((facts, usage))) => distill_notice(
+                                                facts,
+                                                &memory_footer(&provider, &model, &usage),
+                                            ),
+                                            Ok(Err(e)) => {
+                                                format!("Memory distilling failed: {e}")
+                                            }
+                                            Err(_) => {
+                                                "Memory distilling was cancelled.".to_string()
+                                            }
+                                        };
+                                        let _ =
+                                            send_message_id(&bg_client, &bg_cfg, chat_id, &message)
+                                                .await;
+                                    });
+                                }
+                            }
+                        }
+                        Command::Compact => {
+                            drop(a);
+                            current = Some(spawn_compact(cfg, &client, &agent, chat_id));
+                        }
+                        Command::Model(None) => {
+                            let reply = a.model_list();
+                            let _ = send_message_id(&client, cfg, chat_id, &reply).await;
+                        }
+                        Command::Model(Some(arg)) => {
+                            let reply = match a.set_model(&arg) {
+                                Ok(msg) => {
+                                    crate::config::write_model_choice(&format!(
+                                        "{}:{}",
+                                        a.provider_label(),
+                                        a.active_model()
+                                    ));
+                                    format!(
+                                        "{msg}\nSaved \u{2014} this applies after a restart too."
+                                    )
+                                }
+                                Err(e) => format!("error: {e}"),
+                            };
+                            if let Ok(mut v) = view.lock() {
+                                v.model = a.active_model();
+                                v.provider = a.provider_label();
+                            }
+                            drop(a);
+                            let _ = send_message_id(&client, cfg, chat_id, &reply).await;
+                        }
+                        Command::Remember(text) => {
+                            let reply = a.remember(&text).unwrap_or_else(|e| format!("error: {e}"));
+                            let _ = send_message_id(&client, cfg, chat_id, &reply).await;
+                        }
+                        Command::Forget(key) => {
+                            let reply = a.forget(&key).unwrap_or_else(|e| format!("error: {e}"));
+                            let _ = send_message_id(&client, cfg, chat_id, &reply).await;
+                        }
+                        Command::Promote(id) => {
+                            let reply = a.promote(&id).unwrap_or_else(|e| format!("error: {e}"));
+                            let _ = send_message_id(&client, cfg, chat_id, &reply).await;
+                        }
+                        Command::Approve => {
+                            let reply = a.approve().unwrap_or_else(|e| format!("error: {e}"));
+                            let _ = send_message_id(&client, cfg, chat_id, &reply).await;
+                        }
+                        Command::Reject => {
+                            let reply = a.reject().unwrap_or_else(|e| format!("error: {e}"));
+                            let _ = send_message_id(&client, cfg, chat_id, &reply).await;
+                        }
+                        Command::Memory => {
+                            let reply = a.memory_status();
+                            let _ = send_message_id(&client, cfg, chat_id, &reply).await;
+                        }
+                        Command::Status => {
+                            let reply = a.status_report(started_at);
+                            let _ = send_message_id(&client, cfg, chat_id, &reply).await;
+                        }
+                        Command::Cost(days) => {
+                            let reply = a.cost_report(days.unwrap_or(7));
+                            let _ = send_message_id(&client, cfg, chat_id, &reply).await;
+                        }
+                        Command::Jobs { all } => {
+                            // The report snapshots the job directory and only
+                            // then talks to the utility model, so the (bounded)
+                            // description call can run on its own task: a slow
+                            // model cannot stall `/stop` or the next message.
+                            let root = a.jobs_root();
+                            let cfg_jobs = cfg.clone();
+                            let client_jobs = client.clone();
+                            tokio::spawn(async move {
+                                let reply =
+                                    crate::tools::spawn::report(&cfg_jobs, &root, all).await;
+                                let _ =
+                                    send_message_id(&client_jobs, &cfg_jobs, chat_id, &reply).await;
+                            });
+                            drop(a);
+                        }
+                        Command::Mcp => {
+                            let reply = a.mcp_report();
+                            let _ = send_message_id(&client, cfg, chat_id, &reply).await;
+                        }
+                        Command::Help => {
+                            let reply = crate::commands::help(crate::commands::Surface::Telegram);
+                            let _ = send_message_id(&client, cfg, chat_id, &reply).await;
+                        }
+                        // Telegram-only or CLI-only arms never reach this match.
+                        Command::Stop | Command::Exit => {}
+                    }
                     continue;
                 }
             }
@@ -1217,12 +1264,7 @@ pub async fn serve(cfg: &Config, agent: Agent) -> Result<(), String> {
                 .await;
                 continue;
             }
-            let is_compact = text.as_deref().is_some_and(|t| is_command(t, "compact"));
-            current = Some(if is_compact {
-                spawn_compact(cfg, &client, &agent, chat_id)
-            } else {
-                spawn_turn(cfg, &client, &agent, chat_id, message)
-            });
+            current = Some(spawn_turn(cfg, &client, &agent, chat_id, message));
         }
     }
 }
@@ -1234,8 +1276,46 @@ fn is_busy(current: &Option<Running>) -> bool {
 }
 
 /// Reply when a command needs the agent while a turn is running.
-fn busy() -> &'static str {
-    "Busy — a turn is running. Send /stop to cancel it."
+fn busy(spec: Option<&'static crate::commands::Spec>) -> &'static str {
+    match spec {
+        Some(spec) if spec.needs.blocking => {
+            "Busy — a turn is running. Send /stop to cancel it, then repeat the command."
+        }
+        _ => "Busy — a turn holds the agent. Send /stop, then try again.",
+    }
+}
+
+/// The commands that never need the agent lock: their answers are pure
+/// functions of the config (spend, job list, MCP diagnosis), so a running turn
+/// is no reason to make the user wait. `None` means "not an instant command" —
+/// then the caller takes the lock as usual.
+fn instant_report(command: &Command, cfg: &Config) -> Option<String> {
+    match command {
+        Command::Cost(days) => Some(crate::agent::cost_report(cfg, days.unwrap_or(7))),
+        _ => None,
+    }
+}
+
+/// `/status` needs the session's history size and last-turn figures. Both live
+/// behind the agent lock, so the poll loop keeps the mirror `view` up to date
+/// and reads it here — non-blocking, and a report that changes nothing.
+fn mirrored_status(cfg: &Config, view: &StdMutex<crate::agent::StatusView>) -> Option<String> {
+    let v = view.lock().ok()?;
+    Some(crate::agent::status_report(cfg, &v))
+}
+
+/// The `/new` reply. It says exactly what happened: a distillation is only
+/// announced when one actually started (memory log on, facts to distil), and a
+/// no-op never invents a cost line.
+fn new_session_reply(dropped: usize, forget: bool, distilling: bool) -> String {
+    let head = format!("New session. History cleared ({dropped} messages dropped");
+    if forget {
+        format!("{head}; nothing remembered).")
+    } else if distilling {
+        format!("{head}; durable facts distilled in the background).")
+    } else {
+        format!("{head}; nothing to distil).")
+    }
 }
 
 /// Hard cap on how long a single turn may run before it is force-stopped.
@@ -1288,7 +1368,8 @@ fn spawn_idle_task(
             let quiet = last_activity
                 .lock()
                 .map(|t| t.elapsed())
-                .unwrap_or_default();            if quiet < Duration::from_secs(idle * 60) {
+                .unwrap_or_default();
+            if quiet < Duration::from_secs(idle * 60) {
                 continue;
             }
             // Mark the window as used first: a distillation that fails must
@@ -1307,6 +1388,19 @@ fn spawn_idle_task(
                     Ok((facts, usage)) if facts > 0 => {
                         let footer = memory_footer(provider.label(), &model, &usage);
                         let _ = send_message(&cfg, &distill_notice(facts, &footer)).await;
+                    }
+                    // A call that ran but found nothing new was still billed:
+                    // the charge belongs in the chat, not only in the log. A
+                    // short-circuited call (no tokens, no price) stays silent.
+                    Ok((_, usage)) if usage.total_tokens > 0 || usage.cost.is_some() => {
+                        let footer = memory_footer(provider.label(), &model, &usage);
+                        let _ = send_message(
+                            &cfg,
+                            &format!(
+                                "Memory distilling finished: nothing new to remember.\n{footer}"
+                            ),
+                        )
+                        .await;
                     }
                     Ok(_) => {}
                     Err(e) => crate::error!("idle: distillation failed: {e}"),
@@ -1334,7 +1428,10 @@ fn spawn_idle_task(
                     Err(e) => {
                         crate::error!("idle: curation failed: {e}");
                         // One chat warning per hour at most; the log has the rest.
-                        if last_warning.map(|t| t.elapsed() > Duration::from_secs(3600)).unwrap_or(true) {
+                        if last_warning
+                            .map(|t| t.elapsed() > Duration::from_secs(3600))
+                            .unwrap_or(true)
+                        {
                             last_warning = Some(Instant::now());
                             let _ = send_message(&cfg, &format!("Idle curation failed: {e}")).await;
                         }
@@ -1402,7 +1499,8 @@ fn spawn_compact(
 }
 
 /// On SIGTERM/SIGINT: cancel any running turn (bounded), then distill memory.
-async fn shutdown(    client: &reqwest::Client,
+async fn shutdown(
+    client: &reqwest::Client,
     cfg: &Config,
     agent: &Arc<Mutex<Agent>>,
     current: &mut Option<Running>,
@@ -1468,7 +1566,7 @@ async fn run_turn(
                 &client,
                 &cfg,
                 chat_id,
-                &format!("Anhang konnte nicht geladen werden: {e}"),
+                &format!("Could not load the attachment: {e}"),
             )
             .await;
             match m.text.clone().filter(|t| !t.is_empty()) {
@@ -1479,7 +1577,7 @@ async fn run_turn(
     };
     if m.text.as_deref().unwrap_or("").is_empty() {
         crate::info!(
-            "← chat {chat_id}: [Anhang] {}",
+            "← chat {chat_id}: [attachment] {}",
             crate::log::snippet(&user.text_content(), 200)
         );
     }
@@ -1487,7 +1585,7 @@ async fn run_turn(
     let request = user.text_content();
     // A failed placeholder (e.g. a 429 that outlived the retry) must not drop
     // the message: the turn runs anyway and the answer is sent fresh.
-    let msg_id = match send_plain(&client, &cfg, chat_id, "⚙ Arbeite …").await {
+    let msg_id = match send_plain(&client, &cfg, chat_id, "⚙ Working …").await {
         Ok(id) => Some(id),
         Err(e) => {
             crate::error!("could not open reply message ({e}); answering without placeholder");
@@ -1512,7 +1610,7 @@ async fn run_turn(
     let draft = Arc::new(std::sync::Mutex::new(Draft::new(started)));
     {
         let mut d = draft.lock().unwrap_or_else(|e| e.into_inner());
-        d.status = "⚙ Arbeite …".to_string();
+        d.status = "⚙ Working …".to_string();
     }
     let tx_tool = tx.clone();
     // Tool labels are collected here; a utility model turns them into one
@@ -1725,53 +1823,49 @@ pub async fn send_message(cfg: &Config, text: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Publish the slash commands so Telegram renders a menu button.
+/// Publish the slash commands so Telegram renders a menu button. The list comes
+/// from the shared table, so the menu cannot advertise a command the parser
+/// rejects (or miss one). A failure is logged rather than ignored: the menu is
+/// the only place a user sees the command surface without asking for it.
 async fn set_commands(client: &reqwest::Client, cfg: &Config) {
     let url = format!("{}/setMyCommands", base(cfg));
-    let _ = client
+    let commands: Vec<serde_json::Value> = crate::commands::telegram_menu()
+        .into_iter()
+        .map(|(command, description)| json!({ "command": command, "description": description }))
+        .collect();
+    let sent = client
         .post(&url)
-        .json(&json!({
-            "commands": [
-                { "command": "stop", "description": "Cancel the running turn immediately" },
-                { "command": "new", "description": "New session (distills durable facts; add 'forget' to skip)" },
-                { "command": "compact", "description": "Compact the conversation history now" },
-                { "command": "model", "description": "List or switch the model for this session" },
-                { "command": "cost", "description": "Spend history (optional: number of days)" },
-                { "command": "status", "description": "Uptime, model, last turn and today's spend" },
-                { "command": "jobs", "description": "List background jobs and their state" },
-                { "command": "mcp", "description": "Show MCP server health" },
-                { "command": "memory", "description": "Show the curated memory profile" },
-                { "command": "remember", "description": "Remember a durable fact" },
-                { "command": "forget", "description": "Forget memory entries by id or text" },
-                { "command": "promote", "description": "Stage a memory entry for the profile" },
-                { "command": "approve", "description": "Apply the curated candidate profile" },
-                { "command": "reject", "description": "Discard the curated candidate profile" }
-            ]
-        }))
+        .json(&json!({ "commands": commands }))
         .send()
         .await;
+    match sent {
+        Ok(r) if r.status().is_success() => {}
+        Ok(r) => crate::error!("setMyCommands: Telegram answered {}", r.status()),
+        Err(e) => crate::error!("setMyCommands failed: {e}"),
+    }
 }
 
-/// Everything after the slash command word, trimmed.
-fn command_arg(text: &str) -> String {
-    text.split_whitespace()
-        .skip(1)
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-/// True if `text` is the slash command `name` (tolerating a `@bot` suffix).
-fn is_command(text: &str, name: &str) -> bool {
-    let Some(token) = text.split_whitespace().next() else {
-        return false;
-    };
-    let Some(rest) = token.strip_prefix('/') else {
-        return false;
-    };
-    rest.split('@')
-        .next()
-        .unwrap_or("")
-        .eq_ignore_ascii_case(name)
+/// Learn the bot's own username once at startup, so a command addressed to a
+/// different bot in a group chat is left alone.
+async fn learn_username(client: &reqwest::Client, cfg: &Config) {
+    let url = format!("{}/getMe", base(cfg));
+    match client.get(&url).send().await {
+        Ok(r) => {
+            if let Ok(v) = r.json::<serde_json::Value>().await {
+                if let Some(name) = v
+                    .get("result")
+                    .and_then(|r| r.get("username"))
+                    .and_then(|u| u.as_str())
+                {
+                    crate::commands::set_bot_username(name);
+                    crate::info!("telegram: @{name}");
+                    return;
+                }
+            }
+            crate::error!("getMe: unexpected answer; @-suffixed commands stay accepted");
+        }
+        Err(e) => crate::error!("getMe failed: {e}"),
+    }
 }
 
 /// Where the Telegram update cursor is remembered between restarts. This is a
@@ -2079,12 +2173,13 @@ async fn summary_loop(
         );
         let msgs = vec![
             crate::agent::Message::system(
-                "Du schreibst eine kurze Statuszeile fuer einen Chat-Nutzer, waehrend ein Agent arbeitet. \
-Fasse die Tool-Aufrufe in klarer, menschlicher Sprache zusammen. \
-Antworte IMMER auf Deutsch, auch wenn die Tool-Namen oder Befehle englisch sind. \
-Hoechstens 120 Zeichen, Gegenwart, keine Befehle, keine Pfade ausser noetig, kein Markdown, keine Anfuehrungszeichen. \
-Gib nur die Statuszeile aus. \
-Beispiel: 'Ich lese die Konfiguration und starte den Dienst neu.'",
+                "You write a short status line for a chat user while an agent works. \
+Summarise the tool calls in clear, human language. \
+Always answer in English, even when tool names or commands are English. \
+At most 120 characters, present tense, no commands, no paths unless needed, \
+no markdown, no quotes. \
+Output only the status line. \
+Example: 'Reading the configuration and restarting the service.'",
             ),
             crate::agent::Message::user(&prompt),
         ];
@@ -2594,7 +2689,7 @@ mod tests {
         assert!(content.has_images(), "image should be inlined");
         let text = content.text();
         assert!(text.contains("schau mal"));
-        assert!(text.contains("Anhang gespeichert"));
+        assert!(text.contains("Attachment saved"));
         match &content {
             crate::agent::Content::Parts(parts) => {
                 let img = parts
@@ -2642,7 +2737,7 @@ mod tests {
             .unwrap();
         let content = user.content.expect("content");
         assert!(!content.has_images());
-        assert!(content.text().contains("Anhang gespeichert"));
+        assert!(content.text().contains("Attachment saved"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
@@ -2696,5 +2791,76 @@ mod notice_tests {
         assert_eq!(again.matches("spawned jobs just finished:").count(), 1);
         assert!(again.contains("- tests: exit 0"));
         assert!(again.ends_with("Have a look."));
+    }
+
+    /// A slash command queues like any other message, so a queued `/compact`
+    /// must still be a `/compact` when it runs — not a prompt for the model.
+    /// The dispatch is one table call, and this pins the recognition half.
+    #[test]
+    fn queued_commands_are_recognised_as_commands() {
+        use crate::commands::{parse, Surface};
+        assert!(matches!(parse("/compact", Surface::Telegram), Some(Ok(_))));
+        assert!(matches!(parse("/help", Surface::Telegram), Some(Ok(_))));
+        assert!(parse("compact", Surface::Telegram).is_none());
+        assert!(matches!(parse("/HELP", Surface::Telegram), Some(Ok(_))));
+        assert!(matches!(
+            parse("/jobs@Thegan161161bot all", Surface::Telegram),
+            Some(Ok(_))
+        ));
+    }
+
+    /// A malformed command is answered with the shared usage line, whichever
+    /// channel asks — the reply is generated from the table, never hand-written.
+    #[test]
+    fn bad_arguments_get_the_table_usage_line() {
+        use crate::commands::{parse, spec, Surface};
+        for (text, name) in [
+            ("/new xyz", "new"),
+            ("/cost abc", "cost"),
+            ("/jobs yesterday", "jobs"),
+            ("/status now", "status"),
+        ] {
+            let reply = match parse(text, Surface::Telegram) {
+                Some(Err(e)) => e,
+                other => panic!("{text} should be rejected, got {other:?}"),
+            };
+            let spec = spec(name).unwrap();
+            assert!(reply.contains(&spec.usage()), "{text}: {reply}");
+        }
+    }
+
+    /// `/new` must not claim a distillation that did not start.
+    #[test]
+    fn new_reply_matches_what_actually_happened() {
+        assert_eq!(
+            new_session_reply(3, false, true),
+            "New session. History cleared (3 messages dropped; durable facts distilled in the background)."
+        );
+        assert_eq!(
+            new_session_reply(3, false, false),
+            "New session. History cleared (3 messages dropped; nothing to distil)."
+        );
+        assert_eq!(
+            new_session_reply(3, true, false),
+            "New session. History cleared (3 messages dropped; nothing remembered)."
+        );
+        // A no-op never reports facts that were not extracted.
+        for reply in [
+            new_session_reply(0, false, false),
+            new_session_reply(0, true, false),
+        ] {
+            assert!(!reply.contains("background"), "{reply}");
+        }
+    }
+
+    /// The busy reply names what to do, and does not pretend a blocking
+    /// command would work: `/compact` and `/jobs` need the whole turn.
+    #[test]
+    fn busy_reply_is_specific() {
+        use crate::commands::spec;
+        let blocking = busy(spec("jobs"));
+        assert!(blocking.contains("/stop"), "{blocking}");
+        assert!(busy(None).contains("/stop"));
+        assert!(busy(spec("jobs")).contains("then repeat"));
     }
 }

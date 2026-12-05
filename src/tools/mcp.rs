@@ -1724,6 +1724,15 @@ impl Pool {
         Some(Self::connect_all(specs))
     }
 
+    /// Whether `THEGAN_MCP_SERVERS` holds anything at all — regardless of
+    /// whether it parsed and connected. `/mcp` needs the difference between
+    /// "nothing configured" and "configured but broken".
+    pub(crate) fn configured_from_env() -> bool {
+        std::env::var("THEGAN_MCP_SERVERS")
+            .map(|v| !v.trim().is_empty())
+            .unwrap_or(false)
+    }
+
     fn connect_all(specs: Vec<ServerSpec>) -> Pool {
         let mut by_name = HashMap::new();
         let mut tools = Vec::new();
@@ -1852,11 +1861,7 @@ impl Pool {
         let mut out = format!("MCP servers: {}\n", names.len());
         for name in names {
             let spec = &self.specs[name];
-            let tools = self
-                .tools
-                .iter()
-                .filter(|t| t.server == *name)
-                .count();
+            let tools = self.tools.iter().filter(|t| t.server == *name).count();
             let state = match clients.as_ref().and_then(|c| c.get(name)) {
                 Some(c) if !c.broken => "connected",
                 Some(_) => "broken (reconnects on the next call)",

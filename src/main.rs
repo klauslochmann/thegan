@@ -2,6 +2,7 @@
 
 mod agent;
 mod cli;
+mod commands;
 mod config;
 mod cost;
 mod log;

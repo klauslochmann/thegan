@@ -42,6 +42,25 @@ impl Memory {
         self.cfg.enabled
     }
 
+    /// Whether the searchable log is writable (`THEGAN_MEMORY=core` turns it
+    /// off while keeping the curated profile). Every write path funnels through
+    /// here, so no channel can silently write to a disabled log.
+    pub fn log_enabled(&self) -> bool {
+        self.cfg.enabled && self.cfg.log_enabled
+    }
+
+    fn require_log(&self) -> Result<(), String> {
+        if self.log_enabled() {
+            Ok(())
+        } else if !self.cfg.enabled {
+            Err("memory is disabled (THEGAN_MEMORY=off)".into())
+        } else {
+            Err("the memory log is disabled (THEGAN_MEMORY=core); \
+/remember, /forget and /promote need it"
+                .into())
+        }
+    }
+
     /// Re-read the core profile from disk if it changed (call at turn start).
     pub fn refresh(&mut self) {
         if self.cfg.enabled {
@@ -69,6 +88,7 @@ impl Memory {
 
     /// Append a durable fact, skipping an exact duplicate seen recently.
     pub fn add(&self, text: &str, tags: Vec<String>, src: &str) -> Result<Entry, String> {
+        self.require_log()?;
         let text = text.trim().to_string();
         if text.is_empty() {
             return Err("empty memory text".into());
@@ -101,6 +121,7 @@ impl Memory {
     /// (at least 3 characters, so an empty or tiny key can never wipe the
     /// log). Pinned entries only go by exact id. Returns how many went.
     pub fn forget(&self, key: &str) -> Result<usize, String> {
+        self.require_log()?;
         let key = key.trim();
         if key.is_empty() {
             return Err("forget needs an id or some text".into());
@@ -129,6 +150,7 @@ impl Memory {
 
     /// Forget exactly one entry by id (the model-facing tool uses this).
     pub fn forget_id(&self, id: &str) -> Result<usize, String> {
+        self.require_log()?;
         let id = id.trim();
         if id.is_empty() {
             return Err("'id' is required".into());
@@ -146,6 +168,7 @@ impl Memory {
 
     /// Set the pinned flag of one entry by id.
     pub fn pin(&self, id: &str, pinned: bool) -> Result<bool, String> {
+        self.require_log()?;
         store::with_lock(&self.cfg.dir, || {
             let mut entries = store::read_log(&self.cfg.dir);
             let mut found = false;
@@ -164,6 +187,7 @@ impl Memory {
 
     /// Move one entry out of the log and into the core proposal file.
     pub fn promote(&self, id: &str) -> Result<String, String> {
+        self.require_log()?;
         store::with_lock(&self.cfg.dir, || {
             let mut entries = store::read_log(&self.cfg.dir);
             let idx = entries
@@ -195,8 +219,15 @@ impl Memory {
             cap(self.core.trim(), 2500)
         };
         format!(
-            "Memory @ {}\n\n--- core profile ({} B) ---\n{}\n\n--- log: {} entries, {} pinned; {} proposal(s) staged{} ---",
+            "Memory @ {} ({})\n\n--- core profile ({} B) ---\n{}\n\n--- log: {} entries, {} pinned; {} proposal(s) staged{} ---",
             self.cfg.dir.display(),
+            if self.cfg.log_enabled {
+                "core + log"
+            } else {
+                // `THEGAN_MEMORY=core`: the profile is used, the log is off —
+                // so `/remember` can never claim to have stored anything.
+                "core only, log disabled (THEGAN_MEMORY=core)"
+            },
             self.core.len(),
             core,
             entries.len(),
@@ -218,7 +249,7 @@ impl Memory {
         provider: &Provider,
         tail: &[Message],
     ) -> Result<(usize, crate::agent::Usage), String> {
-        if !self.cfg.enabled || !self.cfg.log_enabled {
+        if !self.log_enabled() {
             return Ok((0, crate::agent::Usage::default()));
         }
         let convo = render_convo(tail);
@@ -364,17 +395,23 @@ impl Memory {
         if self.cfg.curate_auto {
             store::with_lock(dir, || store::write_core(dir, &new_core))?;
             let _ = store::reject_candidate(dir);
-            Ok((format!(
-                "core.md rewritten ({} B) from {n_log} log entries + {n_props} proposals",
-                new_core.len()
-            ), usage))
+            Ok((
+                format!(
+                    "core.md rewritten ({} B) from {n_log} log entries + {n_props} proposals",
+                    new_core.len()
+                ),
+                usage,
+            ))
         } else {
             store::with_lock(dir, || store::write_candidate(dir, &new_core))?;
-            Ok((format!(
+            Ok((
+                format!(
                 "candidate profile written ({} B) from {n_log} log entries + {n_props} proposals; \
                  review core.candidate.md and /approve it",
                 new_core.len()
-            ), usage))
+            ),
+                usage,
+            ))
         }
     }
 
@@ -747,5 +784,41 @@ mod tests {
     fn extract_json_handles_fences_and_prose() {
         assert_eq!(extract_json("```json\n{\"a\":1}\n```"), "{\"a\":1}");
         assert_eq!(extract_json("sure: {\"a\":1} done"), "{\"a\":1}");
+    }
+
+    /// With the log switched off (or memory off entirely) every writing path
+    /// has to refuse — otherwise `/remember` reports a success that never
+    /// happened and a paid distillation stores nothing.
+    #[test]
+    fn writes_are_refused_when_the_log_is_off() {
+        for (enabled, log_enabled) in [(false, false), (true, false)] {
+            let mut c = cfg(tmp("guard"));
+            c.enabled = enabled;
+            c.log_enabled = log_enabled;
+            let m = Memory::new(c);
+            assert!(!m.log_enabled());
+            let err = m.add("a fact", Vec::new(), "user").unwrap_err();
+            assert!(err.contains("disabled"), "{err}");
+            assert!(m.forget("a fact").is_err());
+            assert!(m.forget_id("abc123").is_err());
+            assert!(m.pin("abc123", true).is_err());
+            assert!(m.promote("abc123").is_err());
+        }
+    }
+
+    /// `/memory` names the mode, so "nothing remembered yet" cannot be
+    /// confused with "nothing can be remembered".
+    #[test]
+    fn status_names_the_mode() {
+        let mut c = cfg(tmp("mode"));
+        c.log_enabled = false;
+        let m = Memory::new(c);
+        let status = m.status();
+        assert!(status.contains("core only"), "{status}");
+
+        let mut c = cfg(tmp("mode-off"));
+        c.enabled = false;
+        c.log_enabled = false;
+        assert!(Memory::new(c).status().contains("disabled"));
     }
 }

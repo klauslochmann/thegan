@@ -132,10 +132,7 @@ fn fmt_tokens(n: u64) -> String {
 ///
 /// An unpriced model can therefore never look free.
 pub(crate) fn cost_field(cost: Option<f64>, prompt_tokens: u64, completion_tokens: u64) -> String {
-    format!(
-        " | {}",
-        cost_value(cost, prompt_tokens, completion_tokens)
-    )
+    format!(" | {}", cost_value(cost, prompt_tokens, completion_tokens))
 }
 
 /// The cost value without the leading separator, so the CLI footer can join it
@@ -168,6 +165,14 @@ pub(crate) fn hostname() -> String {
 
 /// One-line accounting for a memory distillation call.
 pub(crate) fn memory_footer(provider: &str, model: &str, usage: &crate::agent::Usage) -> String {
+    compact_footer(provider, model, usage)
+}
+
+/// One-line accounting for any single model call the user did not see priced
+/// elsewhere: provider, model, host, tokens and the charged amount. Same shape
+/// as [`memory_footer`]; kept as its own name so the command that paid for the
+/// call (`/jobs` descriptions, a curation run) can say so in front of it.
+pub(crate) fn call_footer(provider: &str, model: &str, usage: &crate::agent::Usage) -> String {
     compact_footer(provider, model, usage)
 }
 

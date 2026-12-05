@@ -515,6 +515,11 @@ impl Provider {
         self.backend.label()
     }
 
+    /// Model id this provider was built with, for cost records.
+    pub fn model(&self) -> &str {
+        &self.model
+    }
+
     /// Perform one completion, retrying a transient failure (up to
     /// `THEGAN_RETRIES` times).
     pub async fn complete(
@@ -557,8 +562,7 @@ impl Provider {
             let (inp, out) = (price("THEGAN_PRICE_IN"), price("THEGAN_PRICE_OUT"));
             if inp != 0.0 || out != 0.0 {
                 usage.cost = Some(
-                    (usage.prompt_tokens as f64 * inp
-                        + usage.completion_tokens as f64 * out)
+                    (usage.prompt_tokens as f64 * inp + usage.completion_tokens as f64 * out)
                         / 1_000_000.0,
                 );
             }
@@ -933,8 +937,13 @@ mod tests {
         let mut st = StreamState::default();
         let mut sink = |_: &str| {};
         let data = json!({"choices":[{"delta":{"tool_calls":[{"index":999999999,"id":"x"}]}}]});
-        assert!(b.stream_event(&data.to_string(), &mut st, &mut sink).is_err());
-        assert!(st.tool_calls.is_empty(), "must not allocate the accumulator");
+        assert!(b
+            .stream_event(&data.to_string(), &mut st, &mut sink)
+            .is_err());
+        assert!(
+            st.tool_calls.is_empty(),
+            "must not allocate the accumulator"
+        );
     }
 
     #[test]
@@ -944,7 +953,9 @@ mod tests {
         let mut sink = |_: &str| {};
         let data = json!({"type":"content_block_start","index":999999999,
             "content_block":{"type":"tool_use","id":"t","name":"bash"}});
-        assert!(b.stream_event(&data.to_string(), &mut st, &mut sink).is_err());
+        assert!(b
+            .stream_event(&data.to_string(), &mut st, &mut sink)
+            .is_err());
         assert!(st.tool_calls.is_empty());
     }
 }

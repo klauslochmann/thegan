@@ -11,36 +11,23 @@ use crate::agent::Agent;
 use crate::config::Config;
 use crate::status;
 
-const HELP: &str = "\
-Commands:
-  /new [forget]     Start a fresh session; `forget` skips distillation.
-  /compact          Compress the conversation history now.
-  /model [n|id]     List configured models or switch the active one.
-  /memory           Show the curated memory profile and log statistics.
-  /cost [days]      Show model spend for the last N days (default 7).
-  /status           Uptime, active model, last turn and today's spend.
-  /jobs             List background jobs and their state.
-  /mcp              Show MCP server health.
-  /remember <text>  Append a durable fact to the memory log.
-  /forget <id|text> Remove matching memory entries.
-  /promote <id>     Stage a memory entry for the curated profile.
-  /approve          Apply the candidate profile (THEGAN_CURATE_AUTO=0).
-  /reject           Discard the candidate profile.
-  /help             Show this help.
-  /exit, /quit      Leave the CLI.
-
-Ctrl-C stops a running turn; at the prompt it exits.
-";
-
-enum Command {
+/// One command of the slash-command surface, as parsed by
+/// [`crate::commands`]. Both channels share the enum (and the parser); the CLI
+/// additionally knows `/exit`, which the Telegram service has no use for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Command {
     Exit,
-    New { forget: bool },
+    New {
+        forget: bool,
+    },
     Compact,
     Model(Option<String>),
     Memory,
     Cost(Option<u64>),
     Status,
-    Jobs,
+    Jobs {
+        all: bool,
+    },
     Mcp,
     Remember(String),
     Forget(String),
@@ -48,50 +35,14 @@ enum Command {
     Approve,
     Reject,
     Help,
+    /// Telegram only: cancel the running turn. The CLI stops a turn with
+    /// Ctrl-C, so this never comes out of the CLI parser.
+    Stop,
 }
 
-/// Parse a slash command. `None` means ordinary prompt text.
+/// Parse a slash command for the CLI. `None` means ordinary prompt text.
 fn parse_command(line: &str) -> Option<Result<Command, String>> {
-    let line = line.trim();
-    if !line.starts_with('/') {
-        return None;
-    }
-    let mut parts = line.splitn(2, char::is_whitespace);
-    let name = parts.next().unwrap_or("");
-    let arg = parts.next().unwrap_or("").trim();
-    let need = |what: &str| Err(format!("usage: {what}"));
-    let cmd = match name {
-        "/exit" | "/quit" => Command::Exit,
-        "/help" => Command::Help,
-        "/new" => match arg {
-            "" => Command::New { forget: false },
-            "forget" => Command::New { forget: true },
-            _ => return Some(need("/new [forget]")),
-        },
-        "/compact" => Command::Compact,
-        "/model" => Command::Model((!arg.is_empty()).then(|| arg.to_string())),
-        "/memory" => Command::Memory,
-        "/cost" => Command::Cost(match arg {
-            "" => None,
-            other => match other.parse::<u64>() {
-                Ok(n) => Some(n),
-                Err(_) => return Some(Err(format!("usage: /cost [days] (got {other:?})"))),
-            },
-        }),
-        "/status" => Command::Status,
-        "/jobs" => Command::Jobs,
-        "/mcp" => Command::Mcp,
-        "/remember" if !arg.is_empty() => Command::Remember(arg.to_string()),
-        "/remember" => return Some(need("/remember <text>")),
-        "/forget" if !arg.is_empty() => Command::Forget(arg.to_string()),
-        "/forget" => return Some(need("/forget <id|text>")),
-        "/promote" if !arg.is_empty() => Command::Promote(arg.to_string()),
-        "/promote" => return Some(need("/promote <id>")),
-        "/approve" => Command::Approve,
-        "/reject" => Command::Reject,
-        other => return Some(Err(format!("unknown command '{other}' (try /help)"))),
-    };
-    Some(Ok(cmd))
+    crate::commands::parse(line, crate::commands::Surface::Cli)
 }
 
 /// Run the local REPL until EOF, `/exit` or Ctrl-C at the prompt.
@@ -167,24 +118,31 @@ pub async fn run(mut agent: Agent, cfg: Config) -> Result<(), String> {
             };
             match command {
                 Command::Exit => break,
-                Command::Help => print!("{HELP}"),
+                Command::Stop => continue,
+                Command::Help => print!("{}", crate::commands::help(crate::commands::Surface::Cli)),
                 Command::New { forget } => {
                     let (dropped, done) = agent.reset(!forget);
+                    // The message says what actually happened: a distillation
+                    // only starts when memory is on and there was a history.
                     println!("{dropped} message(s) dropped.");
-                    if let Some(done) = done {
-                        eprint!("distilling memory… ");
-                        match done.await {
-                            Ok(Ok((facts, usage))) => {
-                                let footer = status::memory_footer(
-                                    &agent.provider_label(),
-                                    &agent.active_model(),
-                                    &usage,
-                                );
-                                eprintln!("{facts} fact(s) added.\n{footer}");
+                    match done {
+                        Some(done) => {
+                            eprint!("distilling memory… ");
+                            match done.await {
+                                Ok(Ok((facts, usage))) => {
+                                    let footer = status::memory_footer(
+                                        &agent.provider_label(),
+                                        &agent.active_model(),
+                                        &usage,
+                                    );
+                                    eprintln!("{facts} fact(s) added.\n{footer}");
+                                }
+                                Ok(Err(e)) => eprintln!("failed: {e}"),
+                                Err(_) => eprintln!("failed: distillation task ended"),
                             }
-                            Ok(Err(e)) => eprintln!("failed: {e}"),
-                            Err(_) => eprintln!("failed: distillation task ended"),
                         }
+                        None if forget => {}
+                        None => eprintln!("nothing distilled (memory off or history empty)"),
                     }
                 }
                 Command::Compact => match agent.compact_now().await {
@@ -208,6 +166,8 @@ pub async fn run(mut agent: Agent, cfg: Config) -> Result<(), String> {
                 Command::Model(None) => println!("{}", agent.model_list()),
                 Command::Model(Some(arg)) => match agent.set_model(&arg) {
                     Ok(note) => println!("{note}"),
+                    // The CLI keeps its choice for this session only: the
+                    // persisted file belongs to the Telegram service.
                     Err(e) => {
                         if interactive {
                             eprintln!("{e}");
@@ -219,8 +179,16 @@ pub async fn run(mut agent: Agent, cfg: Config) -> Result<(), String> {
                 Command::Memory => println!("{}", agent.memory_status()),
                 Command::Cost(days) => println!("{}", agent.cost_report(days.unwrap_or(7))),
                 Command::Status => println!("{}", agent.status_report(started)),
-                Command::Jobs => println!("{}", agent.jobs_report()),
+                Command::Jobs { all } => println!("{}", agent.jobs_report(all).await),
                 Command::Mcp => println!("{}", agent.mcp_report()),
+                Command::Remember(_) if agent.memory_log_off() => {
+                    let msg = "the memory log is disabled (THEGAN_MEMORY=core)";
+                    if interactive {
+                        eprintln!("{msg}");
+                        continue;
+                    }
+                    return Err(msg.into());
+                }
                 Command::Remember(text) => match agent.remember(&text) {
                     Ok(note) => println!("{note}"),
                     Err(e) => {
@@ -231,6 +199,14 @@ pub async fn run(mut agent: Agent, cfg: Config) -> Result<(), String> {
                         return Err(e);
                     }
                 },
+                Command::Forget(_) if agent.memory_log_off() => {
+                    let msg = "the memory log is disabled (THEGAN_MEMORY=core)";
+                    if interactive {
+                        eprintln!("{msg}");
+                        continue;
+                    }
+                    return Err(msg.into());
+                }
                 Command::Forget(key) => match agent.forget(&key) {
                     Ok(note) => println!("{note}"),
                     Err(e) => {
@@ -241,6 +217,14 @@ pub async fn run(mut agent: Agent, cfg: Config) -> Result<(), String> {
                         return Err(e);
                     }
                 },
+                Command::Promote(_) if agent.memory_log_off() => {
+                    let msg = "the memory log is disabled (THEGAN_MEMORY=core)";
+                    if interactive {
+                        eprintln!("{msg}");
+                        continue;
+                    }
+                    return Err(msg.into());
+                }
                 Command::Promote(id) => match agent.promote(&id) {
                     Ok(note) => println!("{note}"),
                     Err(e) => {
@@ -316,9 +300,7 @@ pub async fn run(mut agent: Agent, cfg: Config) -> Result<(), String> {
                         crate::log::fresh_stderr_line();
                         eprintln!("{notice}");
                     }
-                    if let Some(footer) =
-                        status::cli_footer(stats, &agent.provider_label(), &cfg)
-                    {
+                    if let Some(footer) = status::cli_footer(stats, &agent.provider_label(), &cfg) {
                         eprintln!("\n{footer}");
                     }
                 }
@@ -377,6 +359,7 @@ mod tests {
     #[test]
     fn parses_commands_and_arguments() {
         assert!(matches!(parse_command("/exit"), Some(Ok(Command::Exit))));
+        assert!(matches!(parse_command("/quit"), Some(Ok(Command::Exit))));
         assert!(matches!(
             parse_command("/new forget"),
             Some(Ok(Command::New { forget: true }))
@@ -390,24 +373,82 @@ mod tests {
             Some(Ok(Command::Remember(ref t))) if t == "a durable fact"
         ));
         assert!(parse_command("/remember").is_some());
-        assert!(matches!(
-            parse_command("/unknown"),
-            Some(Err(ref e)) if e.contains("unknown command")
-        ));
+        // A command-shaped typo is reported; a path-like slash word stays text.
+        assert!(
+            matches!(parse_command("/unknown"), Some(Err(ref e)) if e.contains("unknown command"))
+        );
+        assert!(parse_command("/tmp/notes.txt").is_none());
     }
 
     #[test]
     fn parses_the_operational_commands() {
-        assert!(matches!(parse_command("/status"), Some(Ok(Command::Status))));
-        assert!(matches!(parse_command("/jobs"), Some(Ok(Command::Jobs))));
+        assert!(matches!(
+            parse_command("/status"),
+            Some(Ok(Command::Status))
+        ));
+        assert!(matches!(
+            parse_command("/jobs"),
+            Some(Ok(Command::Jobs { all: false }))
+        ));
+        // `/jobs all` is the history variant; nonsense is rejected instead of
+        // silently falling back to the default.
+        assert!(matches!(
+            parse_command("/jobs all"),
+            Some(Ok(Command::Jobs { all: true }))
+        ));
+        assert!(matches!(
+            parse_command("/jobs yesterday"),
+            Some(Err(ref e)) if e.contains("usage: /jobs")
+        ));
         assert!(matches!(parse_command("/mcp"), Some(Ok(Command::Mcp))));
         // /cost defaults to 7 days, takes a day count, and rejects nonsense
         // instead of silently reporting the default window.
-        assert!(matches!(parse_command("/cost"), Some(Ok(Command::Cost(None)))));
-        assert!(matches!(parse_command("/cost 30"), Some(Ok(Command::Cost(Some(30))))));
+        assert!(matches!(
+            parse_command("/cost"),
+            Some(Ok(Command::Cost(None)))
+        ));
+        assert!(matches!(
+            parse_command("/cost 30"),
+            Some(Ok(Command::Cost(Some(30))))
+        ));
         assert!(matches!(
             parse_command("/cost yesterday"),
             Some(Err(ref e)) if e.contains("usage: /cost")
         ));
+        assert!(matches!(
+            parse_command("/cost 0"),
+            Some(Err(ref e)) if e.contains("usage: /cost")
+        ));
+        // The CLI has no /stop — that is Telegram's.
+        assert!(matches!(
+            parse_command("/stop"),
+            Some(Err(ref e)) if e.contains("not available here")
+        ));
+    }
+
+    /// The CLI help and the shared table must not drift: every command the
+    /// parser accepts shows up in `/help`.
+    #[test]
+    fn help_covers_every_command() {
+        let help = crate::commands::help(crate::commands::Surface::Cli);
+        for name in [
+            "/new",
+            "/compact",
+            "/model",
+            "/memory",
+            "/cost",
+            "/status",
+            "/jobs",
+            "/mcp",
+            "/remember",
+            "/forget",
+            "/promote",
+            "/approve",
+            "/reject",
+            "/help",
+            "/exit",
+        ] {
+            assert!(help.contains(name), "{name} missing from /help:\n{help}");
+        }
     }
 }

@@ -30,6 +30,10 @@ const NOTIFIED: &str = "notified";
 /// having finished. A job that merely crashed still is — that is the case the
 /// watcher exists for.
 const STOPPED: &str = "stopped";
+/// When the job was started, in nanoseconds since the epoch. Written once at
+/// start; the job directory's own mtime cannot order jobs reliably, because
+/// two starts can land in the same filesystem timestamp tick.
+const STARTED: &str = "started";
 
 /// `<memory dir>/jobs`, the one place job directories live.
 pub(crate) fn jobs_root(memory_dir: &Path) -> PathBuf {
@@ -279,6 +283,11 @@ fn start(args: &serde_json::Value, root: &Path) -> String {
         return format!("error: cannot write pid file: {e}");
     }
     let _ = fs::write(dir.join("command"), format!("{command}\n"));
+    // Explicit start time: the report is chronologically ordered, and the
+    // directory mtime alone cannot separate two jobs started in the same tick.
+    if let Ok(ns) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+        let _ = fs::write(dir.join(STARTED), format!("{}\n", ns.as_nanos()));
+    }
     // The wrapper is a direct child; reaping it is cheap and keeps `ps` clean
     // for the common short job. Long jobs are reparented to init on exit of
     // this process — fine, status comes from the exit file, not wait().
@@ -296,7 +305,7 @@ fn start(args: &serde_json::Value, root: &Path) -> String {
 /// empty. A foreign file (a race, or a user's own artifact) keeps the
 /// directory alive instead of being deleted.
 fn cleanup_failed_start(dir: &Path) {
-    for name in ["log", "pid", "pid.tmp", "command", "exit"] {
+    for name in ["log", "pid", "pid.tmp", "command", "exit", STARTED] {
         let _ = fs::remove_file(dir.join(name));
     }
     let _ = fs::remove_dir(dir);
@@ -528,50 +537,389 @@ fn list(root: &Path) -> String {
     out
 }
 
-/// Compact job list for the `/jobs` chat command: one line per job, newest
-/// first, truncated so a long history cannot produce an oversized message.
-pub(crate) fn summary(root: &Path) -> String {
+/// One job as the `/jobs` report needs it, before any prose is attached.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct JobRow {
+    pub name: String,
+    pub status: String,
+    /// The recorded command, plain (no snippet) — the fallback label.
+    pub command: String,
+    /// When the job was started, as far as the directory can tell: its own
+    /// mtime, which the start writes and only the exit/notice markers touch
+    /// afterwards. `None` when the filesystem has no timestamp for it.
+    pub started: Option<std::time::SystemTime>,
+}
+
+impl JobRow {
+    /// The jobs the report shows by default: the ones still alive.
+    pub(crate) fn is_running(&self) -> bool {
+        self.status.starts_with("running")
+    }
+}
+
+/// When the job started: the marker the start wrote, otherwise the directory's
+/// own timestamp (jobs from before the marker, or a lost file). `None` only
+/// when neither exists — then the row sorts first, by name.
+fn started_at(dir: &Path) -> Option<std::time::SystemTime> {
+    if let Ok(text) = fs::read_to_string(dir.join(STARTED)) {
+        if let Ok(ns) = text.trim().parse::<u64>() {
+            if let Some(t) = std::time::UNIX_EPOCH.checked_add(std::time::Duration::from_nanos(ns))
+            {
+                return Some(t);
+            }
+        }
+    }
+    fs::metadata(dir).and_then(|m| m.modified()).ok()
+}
+
+/// Oldest first, the order a job list reads in. `Err` carries the message to
+/// send as-is ("No jobs.").
+pub(crate) fn rows(root: &Path) -> Result<Vec<JobRow>, String> {
     let entries = match fs::read_dir(root) {
         Ok(e) => e,
-        Err(_) => return "No jobs.".into(),
+        Err(_) => return Err("No jobs.".into()),
     };
     let mut dirs: Vec<PathBuf> = entries
         .filter_map(|e| e.ok().map(|e| e.path()))
         .filter(|p| p.is_dir())
         .collect();
-    dirs.sort();
     if dirs.is_empty() {
-        return "No jobs.".into();
+        return Err("No jobs.".into());
     }
-    let mut lines: Vec<String> = Vec::new();
-    let mut running = 0usize;
-    for dir in &dirs {
-        let name = dir.file_name().unwrap_or_default().to_string_lossy();
-        let st = status(dir);
-        if st.starts_with("running") {
-            running += 1;
+    let mut rows: Vec<JobRow> = dirs
+        .drain(..)
+        .map(|dir| {
+            let started = started_at(&dir);
+            JobRow {
+                name: dir.file_name().unwrap_or_default().to_string_lossy().into(),
+                status: status(&dir),
+                command: fs::read_to_string(dir.join("command"))
+                    .map(|c| c.trim_end().to_string())
+                    .unwrap_or_default(),
+                started,
+            }
+        })
+        .collect();
+    // Chronological, oldest first. Jobs without a timestamp (or with the same
+    // one) fall back to the name, so the order stays stable across calls.
+    rows.sort_by(|a, b| a.started.cmp(&b.started).then_with(|| a.name.cmp(&b.name)));
+    Ok(rows)
+}
+
+/// Renders the report. By default only running jobs are listed; `all` adds the
+/// finished ones. Newest first, so the jobs a caller cares about — the ones
+/// that just started — are never the ones dropped by the line cap.
+///
+/// `descriptions` maps a job name to the one-line prose the utility model wrote
+/// for it; a missing or empty entry falls back to the truncated command, so the
+/// report never depends on a model being reachable. `footer` is the accounting
+/// line of a description call that was actually billed.
+pub(crate) fn render(
+    root: &Path,
+    rows: &[JobRow],
+    all: bool,
+    descriptions: &[(String, String)],
+    footer: Option<&str>,
+) -> String {
+    let total = rows.len();
+    let running = rows.iter().filter(|r| r.is_running()).count();
+    // Newest first: the report reads top-down, and the cap below then drops
+    // the oldest entries — the ones a `/jobs` caller least needs.
+    let mut selected: Vec<&JobRow> = rows.iter().filter(|r| all || r.is_running()).collect();
+    selected.reverse();
+    let mut out = if all {
+        format!("Jobs: {total} total ({running} running)\n")
+    } else if total == 0 {
+        "Jobs: 0\n".to_string()
+    } else {
+        format!("Jobs: {running} running ({total} total)\n")
+    };
+    if selected.is_empty() {
+        if total == 0 {
+            out.push_str("No jobs.\n");
+        } else {
+            out.push_str("No running jobs. Use /jobs all for the full history.\n");
         }
-        let cmd = fs::read_to_string(dir.join("command"))
-            .map(|c| crate::log::snippet(c.trim_end(), 70))
-            .unwrap_or_default();
-        lines.push(format!("{name}: {st} — {cmd}"));
     }
-    let total = lines.len();
-    let shown: Vec<String> = lines.into_iter().rev().take(25).collect();
-    let mut out = format!("Jobs: {total} ({running} running)\n");
-    for line in shown {
-        out.push_str(&line);
-        out.push('\n');
+    for row in selected.iter().take(SHOW_MAX) {
+        let label = descriptions
+            .iter()
+            .find(|(name, _)| *name == row.name)
+            .map(|(_, text)| text.as_str())
+            .filter(|t| !t.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| crate::log::snippet(&row.command, 70));
+        out.push_str(&format!(
+            "{}: {} \u{2014} {}\n",
+            row.name, row.status, label
+        ));
     }
-    if total > 25 {
-        out.push_str(&format!("… {} older job(s) not shown\n", total - 25));
+    if selected.len() > SHOW_MAX {
+        // The list is newest first, so what is missing is the oldest part.
+        out.push_str(&format!(
+            "\u{2026} {} older job(s) not shown (newest {SHOW_MAX} listed)\n",
+            selected.len() - SHOW_MAX
+        ));
     }
     out.push_str(&format!("Dir: {}", root.display()));
+    if let Some(footer) = footer {
+        out.push('\n');
+        out.push_str(footer);
+    }
     out
 }
 
+/// `/jobs` end to end, without holding anything the caller cannot afford to
+/// wait for: the job rows are snapshotted first, then the one description call
+/// runs on its own (bounded by `DESCRIBE_TIMEOUT`), then the report renders.
+/// Called from the Telegram poll loop, so nothing here touches the agent lock
+/// and a slow utility model cannot delay `/stop` or the next update.
+pub(crate) async fn report(cfg: &crate::config::Config, root: &Path, all: bool) -> String {
+    let rows = match rows(root) {
+        Ok(rows) => rows,
+        Err(msg) => return msg,
+    };
+    // Only the jobs the report will print are described: a filtered report
+    // never pays for history it does not show. The same cap applies to the
+    // description and to the list, so no visible job keeps a raw command while
+    // an invisible one got prose.
+    let wanted: Vec<String> = rows
+        .iter()
+        .filter(|r| all || r.is_running())
+        .rev()
+        .take(SHOW_MAX)
+        .map(|r| r.name.clone())
+        .collect();
+    let described = describe(cfg, root, &wanted).await;
+    let footer = footer_for(&described);
+    render(root, &rows, all, &described.lines, footer.as_deref())
+}
+
+/// Accounting line for a description call that was billed. `None` when no
+/// model was asked — a cached, skipped or failed call gets neither an invented
+/// figure nor a stray `unknown`.
+fn footer_for(described: &Description) -> Option<String> {
+    let usage = described.usage.as_ref()?;
+    if usage.total_tokens == 0 && usage.cost.is_none() {
+        return None;
+    }
+    Some(crate::status::call_footer(
+        &described.provider,
+        &described.model,
+        usage,
+    ))
+}
+
+/// Cap on how many jobs one report lists (newest first), and the same cap for
+/// the description call: a job that is printed must not keep its raw command
+/// because an unprinted one was described instead.
+pub(crate) const SHOW_MAX: usize = 25;
+
+/// What one `/jobs` description round cost: the lines themselves plus the
+/// usage of the model call, so the caller can print the charge in the chat.
+/// Every field stays empty when no model was asked at all (every description
+/// already cached, no utility model configured, or a failed call) — the report
+/// then carries no accounting line and no invented zero.
+pub(crate) struct Description {
+    /// Job name -> one-line description, for the jobs the caller shows.
+    pub lines: Vec<(String, String)>,
+    /// Usage of the description call, when one was billed.
+    pub usage: Option<crate::agent::Usage>,
+    /// Provider and model of that call, for the accounting line.
+    pub provider: String,
+    pub model: String,
+}
+
+impl Description {
+    /// Nothing was asked, nothing was billed.
+    fn none() -> Self {
+        Self {
+            lines: Vec::new(),
+            usage: None,
+            provider: String::new(),
+            model: String::new(),
+        }
+    }
+}
+
+/// How long the utility model may take for the descriptions before the report
+/// goes out with raw commands instead.
+const DESCRIBE_TIMEOUT: u64 = 20;
+
+/// One-line descriptions for the jobs in `root`, generated with the utility
+/// model. Only jobs whose cached entry is missing or whose command changed cost
+/// a model call; one call covers all of them. Without a utility model, on any
+/// model failure or on timeout, the result is empty and the report falls back
+/// to the raw command — `/jobs` must never hang or fail on a side service.
+/// A call that did happen is reported back with its usage, so the charge can be
+/// named in the chat instead of only in the cost log.
+/// One-line descriptions for the jobs the caller is about to show. `wanted`
+/// is that list, in report order; naming them explicitly means a filtered
+/// report (only running jobs) never pays for jobs it does not print. Only jobs
+/// whose cached entry is missing or whose command changed cost a model call;
+/// one call covers all of them (at most `SHOW_MAX`). Without a utility
+/// model, on any model failure or on timeout, the result is empty and the
+/// report falls back to the raw command — `/jobs` must never hang or fail on a
+/// side service. A call that did happen is reported back with its usage, so the
+/// charge can be named in the chat instead of only in the cost log.
+pub(crate) async fn describe(
+    cfg: &crate::config::Config,
+    root: &Path,
+    wanted: &[String],
+) -> Description {
+    if cfg.utility_model.is_empty() {
+        return Description::none();
+    }
+    let rows = match rows(root) {
+        Ok(r) => r,
+        Err(_) => return Description::none(),
+    };
+    // Oldest first, the report order; only the jobs that will be printed.
+    let wanted: Vec<JobRow> = rows
+        .into_iter()
+        .filter(|row| wanted.contains(&row.name))
+        .take(SHOW_MAX)
+        .collect();
+    let mut cache = read_cache(root);
+    let mut fresh: Vec<JobRow> = Vec::new();
+    for row in &wanted {
+        if cache
+            .get(&row.name)
+            .is_some_and(|(command, text)| *command == row.command && !text.is_empty())
+        {
+            continue;
+        }
+        fresh.push(row.clone());
+    }
+    let mut usage = None;
+    let mut billed = (String::new(), String::new());
+    if !fresh.is_empty() {
+        let pool = crate::agent::Provider::new(cfg.api, &cfg.api_key, &cfg.utility_model);
+        if let Some(batch) = describe_batch(cfg, &pool, &fresh).await {
+            for (row, text) in fresh.iter().zip(batch.0) {
+                if !text.is_empty() {
+                    cache.insert(row.name.clone(), (row.command.clone(), text));
+                }
+            }
+            write_cache(root, &cache);
+            billed = (pool.label().to_string(), pool.model().to_string());
+            usage = Some(batch.1);
+        }
+    }
+    let lines = wanted
+        .iter()
+        .filter_map(|row| {
+            cache
+                .get(&row.name)
+                .filter(|(command, text)| *command == row.command && !text.is_empty())
+                .map(|(_, text)| (row.name.clone(), text.clone()))
+        })
+        .collect();
+    Description {
+        lines,
+        usage,
+        provider: billed.0,
+        model: billed.1,
+    }
+}
+
+/// Ask the utility model for one short German line per job — the lines and the
+/// usage of the call. `None` on a failure the caller should not cache (and
+/// should not bill either: a failed call returns no usage).
+async fn describe_batch(
+    cfg: &crate::config::Config,
+    pool: &crate::agent::Provider,
+    jobs: &[JobRow],
+) -> Option<(Vec<String>, crate::agent::Usage)> {
+    let list = jobs
+        .iter()
+        .map(|j| format!("- {}: {}", j.name, crate::log::snippet(&j.command, 160)))
+        .collect::<Vec<_>>()
+        .join("\n");
+    let msgs = vec![
+        crate::agent::Message::system(
+            "You describe background jobs for a chat user. \
+Output EXACTLY ONE line per job, in this form: 'name: short description'. \
+The description is present tense, English, at most 60 characters, no paths, \
+no markdown and no quotes; do not repeat the job name. \
+Example: 'prim2: checking primes up to 1e11 with 8 threads'. \
+One line per job, nothing else.",
+        ),
+        crate::agent::Message::user(&format!("Jobs:\n{list}")),
+    ];
+    let (message, usage) = tokio::time::timeout(
+        std::time::Duration::from_secs(DESCRIBE_TIMEOUT),
+        pool.complete(&msgs, &[]),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    // Billed work gets its own cost record, so `/cost` shows what `/jobs`
+    // descriptions actually cost.
+    crate::cost::append(
+        cfg,
+        &crate::cost::Record::new("jobs", pool.label(), pool.model(), &usage),
+    );
+    // Parse "name: text" lines; anything unparseable simply stays uncached and
+    // keeps its raw command.
+    let text = message.text_content();
+    let mut out = vec![String::new(); jobs.len()];
+    for line in text.lines() {
+        let Some((name, desc)) = line.split_once(':') else {
+            continue;
+        };
+        let name = name.trim().trim_start_matches('-').trim();
+        let Some(i) = jobs.iter().position(|j| j.name == name) else {
+            continue;
+        };
+        let desc = desc.trim().trim_matches('"').trim().to_string();
+        if !desc.is_empty() && out[i].is_empty() {
+            out[i] = crate::log::snippet(&desc, 80);
+        }
+    }
+    Some((out, usage))
+}
+
+/// Cache of generated job descriptions, so `/jobs` only pays for what is new.
+/// Lives next to the job directories; a corrupt file is simply ignored.
+fn cache_path(root: &Path) -> PathBuf {
+    root.join("descriptions.json")
+}
+
+type Cache = std::collections::HashMap<String, (String, String)>;
+
+fn read_cache(root: &Path) -> Cache {
+    let Ok(text) = fs::read_to_string(cache_path(root)) else {
+        return Cache::new();
+    };
+    let Ok(entries) = serde_json::from_str::<std::collections::HashMap<String, Vec<String>>>(&text)
+    else {
+        return Cache::new();
+    };
+    entries
+        .into_iter()
+        .filter_map(|(name, v)| {
+            let mut it = v.into_iter();
+            let command = it.next()?;
+            let text = it.next()?;
+            Some((name, (command, text)))
+        })
+        .collect()
+}
+
+fn write_cache(root: &Path, cache: &Cache) {
+    let entries: std::collections::HashMap<&str, Vec<&str>> = cache
+        .iter()
+        .map(|(name, (command, text))| (name.as_str(), vec![command.as_str(), text.as_str()]))
+        .collect();
+    if let Ok(text) = serde_json::to_string_pretty(&entries) {
+        let _ = fs::write(cache_path(root), text + "\n");
+    }
+}
+
 /// running | exited N | stopped (pid gone, no exit code) | unknown
-fn status(dir: &Path) -> String {    if let Some(code) = read_exit(dir) {
+fn status(dir: &Path) -> String {
+    if let Some(code) = read_exit(dir) {
         return format!("exited {code}{}", session_note(dir));
     }
     match read_identity(dir) {
@@ -904,6 +1252,110 @@ mod tests {
             );
             assert!(out.contains("error"), "{name}: {out}");
         }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A job directory as the report sees it: a command and a start time.
+    fn job(root: &Path, name: &str, command: &str, started_ns: u64) {
+        fs::create_dir_all(root.join(name)).unwrap();
+        fs::write(root.join(name).join("command"), command).unwrap();
+        fs::write(root.join(name).join(STARTED), format!("{started_ns}\n")).unwrap();
+    }
+
+    /// The report uses the generated description, falls back to the raw
+    /// command when there is none, and lists oldest first.
+    #[test]
+    fn render_prefers_description_and_falls_back() {
+        let root = setup("render");
+        // Deliberately created out of order: `new` first, `old` later, so the
+        // order can only come from the start times.
+        job(&root, "new", "cargo build --release", 2_000);
+        job(&root, "old", "make -j4 all", 1_000);
+        let rows = rows(&root).unwrap();
+        assert_eq!(rows.len(), 2);
+        // Neither job has a process, so the default report lists none of them
+        // but still counts the whole directory.
+        let plain = render(&root, &rows, false, &[], None);
+        assert!(plain.contains("Jobs: 0 running (2 total)"), "{plain}");
+        assert!(
+            plain.contains("No running jobs. Use /jobs all for the full history."),
+            "{plain}"
+        );
+        // `all` shows both, newest first: what just ran is what a caller
+        // usually wants, and the line cap below then drops the oldest.
+        let history = render(&root, &rows, true, &[], None);
+        assert!(history.contains("Jobs: 2 total (0 running)"), "{history}");
+        let old_at = history.find("old: ").unwrap_or(usize::MAX);
+        let new_at = history.find("new: ").unwrap_or(usize::MAX);
+        assert!(new_at < old_at, "{history}");
+        assert!(history.contains("make -j4 all"), "{history}");
+        let described = render(
+            &root,
+            &rows,
+            true,
+            &[("new".to_string(), "Release-Build bauen".to_string())],
+            None,
+        );
+        assert!(
+            described.contains("new: ") && described.contains("Release-Build bauen"),
+            "{described}"
+        );
+        // Only the described job is replaced; the other keeps its command.
+        assert!(described.contains("make -j4 all"), "{described}");
+        // The accounting line for a billed description call is appended, so the
+        // chat shows what the report cost — but only when there was a call.
+        let billed = render(
+            &root,
+            &rows,
+            true,
+            &[("new".to_string(), "Release-Build bauen".to_string())],
+            Some("openrouter m t580 | 10 in / 2 out | $0.0001"),
+        );
+        assert!(billed.ends_with("| $0.0001"), "{billed}");
+        assert!(!described.contains("$0.0001"), "{described}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// Jobs are ordered by their start time, not by their names.
+    #[test]
+    fn rows_are_chronological() {
+        let root = setup("chrono");
+        job(&root, "zzz", "third", 3_000);
+        job(&root, "aaa", "first", 1_000);
+        job(&root, "mmm", "second", 2_000);
+        let names: Vec<String> = rows(&root).unwrap().into_iter().map(|r| r.name).collect();
+        assert_eq!(names, vec!["aaa", "mmm", "zzz"]);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// An empty job directory says so once, without advertising the history
+    /// variant.
+    #[test]
+    fn render_reports_an_empty_directory() {
+        let root = setup("empty");
+        let out = render(&root, &[], false, &[], None);
+        assert!(out.contains("Jobs: 0"), "{out}");
+        assert!(out.contains("No jobs."), "{out}");
+        assert!(!out.contains("/jobs all"), "{out}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A cached description is reused only while the command is unchanged, and
+    /// the cache survives a reload from disk.
+    #[test]
+    fn description_cache_is_keyed_by_command() {
+        let root = setup("cache");
+        let mut cache: Cache = Cache::new();
+        cache.insert("a".to_string(), ("cmd1".to_string(), "text".to_string()));
+        write_cache(&root, &cache);
+        let read = read_cache(&root);
+        assert_eq!(
+            read.get("a"),
+            Some(&("cmd1".to_string(), "text".to_string()))
+        );
+        // Corrupt file: ignored instead of failing the report.
+        fs::write(cache_path(&root), "{not json").unwrap();
+        assert!(read_cache(&root).is_empty());
         let _ = fs::remove_dir_all(&root);
     }
 }
