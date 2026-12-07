@@ -195,6 +195,30 @@ fn compact_footer(provider: &str, model: &str, usage: &crate::agent::Usage) -> S
     line
 }
 
+/// Fold the usage of several background calls (a turn's automatic
+/// distillations) into one footer's worth. The cost stays `None` if any billed
+/// call left it unknown, so the footer never understates a mixed batch.
+pub(crate) fn merge_usage<'a>(
+    usages: impl Iterator<Item = &'a crate::agent::Usage>,
+) -> crate::agent::Usage {
+    let mut merged = crate::agent::Usage::default();
+    let mut cost = 0.0f64;
+    let mut cost_unknown = false;
+    for u in usages {
+        merged.prompt_tokens += u.prompt_tokens;
+        merged.completion_tokens += u.completion_tokens;
+        merged.total_tokens += u.total_tokens;
+        if u.total_tokens > 0 {
+            match u.cost {
+                Some(c) => cost += c,
+                None => cost_unknown = true,
+            }
+        }
+    }
+    merged.cost = if cost_unknown { None } else { Some(cost) };
+    merged
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

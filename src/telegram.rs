@@ -29,7 +29,7 @@ use crate::agent::{Agent, Message, Part, Provider};
 use crate::cli::Command;
 use crate::config::Config;
 use crate::memory::Memory;
-use crate::status::{distill_notice, memory_footer, status_footer, STOPPED};
+use crate::status::{distill_notice, memory_footer, merge_usage, status_footer, STOPPED};
 
 const MAX_LEN: usize = 4000;
 /// Markdown chunk size; HTML escaping/tags add overhead below Telegram's 4096.
@@ -1708,9 +1708,16 @@ async fn run_turn(
     if let Some(notice) = crate::cost::budget_notice(&cfg, "chat") {
         let _ = send_message_id(&client, &cfg, chat_id, &notice).await;
     }
-    for (facts, usage) in distillations {
-        let message = distill_notice(facts, &memory_footer(&provider, &model, &usage));
-        let _ = send_message_id(&client, &cfg, chat_id, &message).await;
+    // A single turn can run several distillations (one per automatic
+    // compaction). Report them as one line instead of a burst of notices, and
+    // stay silent for pure short-circuits (no facts, no tokens).
+    if !distillations.is_empty() {
+        let facts: usize = distillations.iter().map(|(f, _)| *f).sum();
+        let usage = merge_usage(distillations.iter().map(|(_, u)| u));
+        if facts > 0 || usage.total_tokens > 0 {
+            let message = distill_notice(facts, &memory_footer(&provider, &model, &usage));
+            let _ = send_message_id(&client, &cfg, chat_id, &message).await;
+        }
     }
 }
 

@@ -353,12 +353,16 @@ impl Agent {
 
     /// Best-effort compaction: a failure is logged and the turn goes on.
     async fn maybe_compact(&mut self, tokens: u64, stats: &mut TurnStats) {
-        crate::info!(
-            "compacting history ({} messages, {tokens} tok)",
-            self.history.len()
-        );
+        let before = self.history.len();
+        crate::info!("compacting history ({before} messages, {tokens} tok)");
         let head = self.head_len();
-        let (dropped, usage) = match compact::compact(&self.provider, &mut self.history, head).await
+        let (dropped, usage) = match compact::compact(
+            &self.provider,
+            &mut self.history,
+            head,
+            self.cfg.compact_threshold,
+        )
+        .await
         {
             Ok(result) => result,
             Err(e) => {
@@ -369,12 +373,18 @@ impl Agent {
         self.log_usage(0, usage);
         self.record_call("compact", &usage);
         Self::add_usage(stats, usage);
+        let after = self.history.len();
         crate::info!(
-            "compacted to {} messages ({} tok, ${:.6})",
-            self.history.len(),
+            "compacted to {after} messages ({} tok, ${:.6})",
             usage.total_tokens,
             usage.cost.unwrap_or(0.0)
         );
+        // A summarization call that kept the whole history cannot bring the
+        // context back under the threshold, so the next model call would
+        // compact again — the thrashing the tail budget exists to prevent.
+        if after >= before && usage.total_tokens > 0 {
+            crate::warn!("compaction made no progress ({before} -> {after} messages)");
+        }
         // The dropped span is the last chance to salvage durable facts.
         if !dropped.is_empty() {
             match self.memory.distill(&self.provider, &dropped).await {
@@ -458,7 +468,13 @@ impl Agent {
     pub async fn compact_now(&mut self) -> Result<(usize, usize, provider::Usage), String> {
         let before = self.history.len();
         let head = self.head_len();
-        let (_, usage) = compact::compact(&self.provider, &mut self.history, head).await?;
+        let (_, usage) = compact::compact(
+            &self.provider,
+            &mut self.history,
+            head,
+            self.cfg.compact_threshold,
+        )
+        .await?;
         self.record_call("compact", &usage);
         Ok((before, self.history.len(), usage))
     }
