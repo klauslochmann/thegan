@@ -502,7 +502,12 @@ impl Provider {
             .connect_timeout(Duration::from_secs(15))
             .tcp_keepalive(Duration::from_secs(keepalive_secs()))
             .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
+            .unwrap_or_else(|e| {
+                crate::error!(
+                    "provider: http client build failed ({e}); using a client without the configured timeouts"
+                );
+                reqwest::Client::new()
+            });
         Self {
             client,
             backend: Arc::from(api.backend(api_key, model)),
@@ -595,7 +600,13 @@ impl Provider {
 
         if !resp.status().is_success() {
             let status = resp.status();
-            let text = resp.text().await.unwrap_or_default();
+            let text = match resp.text().await {
+                Ok(t) => t,
+                Err(e) => {
+                    crate::error!("provider: could not read the error body: {e}");
+                    format!("<body unavailable: {e}>")
+                }
+            };
             return Err(format!("{} {status}: {text}", self.backend.label()));
         }
 
@@ -664,7 +675,11 @@ impl Provider {
             let status = resp.status();
             let text = match tokio::time::timeout(Duration::from_secs(10), resp.text()).await {
                 Ok(Ok(t)) => t,
-                _ => String::new(),
+                Ok(Err(e)) => {
+                    crate::error!("provider: could not read the error body: {e}");
+                    format!("<body unavailable: {e}>")
+                }
+                Err(_) => "<body read timed out after 10s>".to_string(),
             };
             return Err(format!("{} {status}: {text}", self.backend.label()));
         }

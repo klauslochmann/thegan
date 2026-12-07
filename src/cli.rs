@@ -60,7 +60,8 @@ pub async fn run(mut agent: Agent, cfg: Config) -> Result<(), String> {
         let cancel = cancel.clone();
         tokio::spawn(async move {
             loop {
-                if tokio::signal::ctrl_c().await.is_err() {
+                if let Err(e) = tokio::signal::ctrl_c().await {
+                    crate::error!("ctrl-c handler failed, stopping the signal task: {e}");
                     break;
                 }
                 if !busy.load(Ordering::Relaxed) {
@@ -151,7 +152,7 @@ pub async fn run(mut agent: Agent, cfg: Config) -> Result<(), String> {
                                     eprintln!("{facts} fact(s) added.\n{footer}");
                                 }
                                 Ok(Err(e)) => eprintln!("failed: {e}"),
-                                Err(_) => eprintln!("failed: distillation task ended"),
+                                Err(e) => eprintln!("failed: distillation task ended: {e}"),
                             }
                         }
                         None if forget => {}
@@ -268,7 +269,7 @@ pub async fn run(mut agent: Agent, cfg: Config) -> Result<(), String> {
             )
             .await;
         busy.store(false, Ordering::Relaxed);
-        let streamed = streamed.into_inner().unwrap_or_default();
+        let streamed = streamed.into_inner().unwrap_or_else(|e| e.into_inner());
         if !streamed.is_empty() && !streamed.ends_with('\n') {
             println!();
         }

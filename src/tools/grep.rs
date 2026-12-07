@@ -63,8 +63,14 @@ fn walk(dir: &Path, pattern: &str, out: &mut String, matches: &mut usize, depth:
     if depth > MAX_DEPTH || *matches >= MAX_MATCHES {
         return;
     }
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
+    let entries = match std::fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) => {
+            // Surface the failure so an incomplete search is distinguishable
+            // from a genuine "no matches".
+            out.push_str(&format!("[could not read {}: {e}]\n", dir.display()));
+            return;
+        }
     };
     for entry in entries.flatten() {
         if *matches >= MAX_MATCHES {

@@ -33,7 +33,13 @@ pub fn set_bot_username(name: &str) {
 }
 
 fn bot_username() -> Option<String> {
-    BOT_USERNAME.lock().ok().and_then(|s| s.clone())
+    match BOT_USERNAME.lock() {
+        Ok(s) => s.clone(),
+        Err(e) => {
+            crate::error!("bot username lock poisoned, ignoring the @-mention guard: {e}");
+            None
+        }
+    }
 }
 
 /// The channels a command is available on.

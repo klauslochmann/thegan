@@ -990,7 +990,9 @@ fn stop(args: &serde_json::Value, root: &Path) -> String {
     }
     // Write the marker before signalling: the service watcher must see an
     // intentional stop as its own terminal state, not as a crash.
-    let _ = fs::write(dir.join(STOPPED), "stopped by request\n");
+    if let Err(e) = fs::write(dir.join(STOPPED), "stopped by request\n") {
+        return format!("error: could not record the stop marker: {e}");
+    }
     let pgid = id.pgid.unwrap_or(id.pid);
     match kill_job(id.pid, pgid) {
         Ok(()) => format!("job '{name}' (pid {}) killed", id.pid),
