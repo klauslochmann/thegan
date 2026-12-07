@@ -58,6 +58,13 @@ pub fn debug(args: std::fmt::Arguments<'_>) {
     }
 }
 
+pub fn warn(args: std::fmt::Arguments<'_>) {
+    if level() >= Level::Info {
+        fresh_stderr_line();
+        eprintln!("thegan: ~ {args}");
+    }
+}
+
 pub fn error(args: std::fmt::Arguments<'_>) {
     fresh_stderr_line();
     eprintln!("thegan: ! {args}");
@@ -76,6 +83,11 @@ macro_rules! debug {
 #[macro_export]
 macro_rules! error {
     ($($arg:tt)*) => { $crate::log::error(format_args!($($arg)*)) };
+}
+
+#[macro_export]
+macro_rules! warn {
+    ($($arg:tt)*) => { $crate::log::warn(format_args!($($arg)*)) };
 }
 
 /// Collapse whitespace and cut to `max` bytes, for one-line log messages.

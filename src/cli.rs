@@ -293,13 +293,18 @@ pub async fn run(mut agent: Agent, cfg: Config) -> Result<(), String> {
                         eprintln!("\n{footer}");
                     }
                 }
-                for (facts, usage) in agent.take_completed_distillations() {
-                    let footer = status::memory_footer(
-                        &agent.provider_label(),
-                        &agent.active_model(),
-                        &usage,
-                    );
-                    eprintln!("{}", status::distill_notice(facts, &footer));
+                let distillations = agent.take_completed_distillations();
+                if !distillations.is_empty() {
+                    let facts: usize = distillations.iter().map(|(f, _)| *f).sum();
+                    let usage = status::merge_usage(distillations.iter().map(|(_, u)| u));
+                    if facts > 0 || usage.total_tokens > 0 {
+                        let footer = status::memory_footer(
+                            &agent.provider_label(),
+                            &agent.active_model(),
+                            &usage,
+                        );
+                        eprintln!("{}", status::distill_notice(facts, &footer));
+                    }
                 }
             }
             Err(e) if e == status::STOPPED => {
