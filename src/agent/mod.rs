@@ -71,7 +71,10 @@ impl Agent {
                 cfg.system_prompt,
                 dir.display()
             ),
-            Err(_) => cfg.system_prompt.clone(),
+            Err(e) => {
+                crate::debug!("current_dir failed: {e}");
+                cfg.system_prompt.clone()
+            }
         };
 
         let mut history = vec![Message::system(&system)];

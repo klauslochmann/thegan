@@ -123,8 +123,16 @@ impl Backend for Google {
                     if let Some(calls) = &m.tool_calls {
                         for tc in calls {
                             names.insert(tc.id.clone(), tc.function.name.clone());
-                            let args: Value = serde_json::from_str(&tc.function.arguments)
-                                .unwrap_or_else(|_| json!({}));
+                            let args: Value = match serde_json::from_str(&tc.function.arguments) {
+                                Ok(v) => v,
+                                Err(e) => {
+                                    crate::error!(
+                                        "google: tool call {} has invalid JSON arguments: {e}",
+                                        tc.function.name
+                                    );
+                                    json!({})
+                                }
+                            };
                             parts.push(json!({
                                 "functionCall": { "name": tc.function.name, "args": args }
                             }));
@@ -133,12 +141,15 @@ impl Backend for Google {
                     contents.push(json!({"role": "model", "parts": parts}));
                 }
                 "tool" => {
-                    let name = m
-                        .tool_call_id
-                        .as_ref()
-                        .and_then(|id| names.get(id))
-                        .cloned()
-                        .unwrap_or_else(|| "unknown".into());
+                    let name = match m.tool_call_id.as_ref().and_then(|id| names.get(id)) {
+                        Some(name) => name.clone(),
+                        None => {
+                            crate::error!(
+                                "google: tool result has no matching call id; sending name \"unknown\""
+                            );
+                            "unknown".into()
+                        }
+                    };
                     let part = json!({
                         "functionResponse": {
                             "name": name,

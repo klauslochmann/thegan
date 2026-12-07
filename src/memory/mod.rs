@@ -289,15 +289,18 @@ impl Memory {
                 Err(e) => crate::error!("memory add failed: {e}"),
             }
         }
-        let core_proposals = parsed.core.len();
+        let mut staged = 0usize;
         for line in parsed.core {
             let line = line.trim();
             if !line.is_empty() {
-                let _ = store::append_proposed(&self.cfg.dir, &format!("- {line}"));
+                match store::append_proposed(&self.cfg.dir, &format!("- {line}")) {
+                    Ok(()) => staged += 1,
+                    Err(e) => crate::error!("memory: could not stage a proposal: {e}"),
+                }
             }
         }
-        if added > 0 || core_proposals > 0 {
-            crate::info!("memory: distilled {added} fact(s), staged proposals");
+        if added > 0 || staged > 0 {
+            crate::info!("memory: distilled {added} fact(s), staged {staged} proposal(s)");
         }
         Ok((added, usage))
     }
@@ -331,7 +334,9 @@ impl Memory {
         }
         match self.curate_inner(provider, &entries, &proposals).await {
             Ok((report, usage)) => {
-                store::finish_taken(dir);
+                if let Err(e) = store::finish_taken(dir) {
+                    crate::error!("memory: could not clear the taken proposals: {e}");
+                }
                 Ok((report, usage))
             }
             Err(e) => {

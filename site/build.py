@@ -98,7 +98,7 @@ NAV = f"""<header class="nav"><div class="wrap"><a class="brand" href="/" aria-l
 FOOT = f"""<footer><div class="wrap"><div><b style="color:var(--fg)">thegan</b> — a minimal AI agent in Rust with a local CLI and Telegram interface.<br>Dual-licensed MIT OR Apache-2.0 · © Klaus Lochmann</div>
 <div><a href="/">Home</a><a href="/docs.html">Docs</a><a href="/memory.html">Memory design</a><a href="/case.html">Router case</a><a href="{REPO}" rel="noopener">Source</a><a href="{REPO}/issues" rel="noopener">Issues</a></div></div></footer>"""
 
-JS = r'''<script>document.querySelectorAll("pre.cp,article pre").forEach(function(p){var w=document.createElement("div");w.className="cpw";p.parentNode.insertBefore(w,p);w.appendChild(p);var b=document.createElement("button");b.type="button";b.className="cpb";b.textContent="Copy";b.setAttribute("aria-label","Copy to clipboard");b.onclick=function(){var t=p.innerText.replace(/\s+$/,"");var d=function(){b.textContent="Copied ✓";b.classList.add("ok");setTimeout(function(){b.textContent="Copy";b.classList.remove("ok")},1800)};if(navigator.clipboard&&window.isSecureContext){navigator.clipboard.writeText(t).then(d)}else{var a=document.createElement("textarea");a.value=t;document.body.appendChild(a);a.select();document.execCommand("copy");a.remove();d()}};w.appendChild(b)});</script>'''
+JS = r'''<script>document.querySelectorAll("pre.cp,article pre").forEach(function(p){var w=document.createElement("div");w.className="cpw";p.parentNode.insertBefore(w,p);w.appendChild(p);var b=document.createElement("button");b.type="button";b.className="cpb";b.textContent="Copy";b.setAttribute("aria-label","Copy to clipboard");b.onclick=function(){var t=p.innerText.replace(/\s+$/,"");var done=function(){b.textContent="Copied ✓";b.classList.add("ok");setTimeout(function(){b.textContent="Copy";b.classList.remove("ok")},1800)};var failed=function(){b.textContent="Copy failed";setTimeout(function(){b.textContent="Copy"},1800)};var fallback=function(){var a=document.createElement("textarea");a.value=t;document.body.appendChild(a);a.select();var ok=false;try{ok=document.execCommand("copy")}catch(e){ok=false}a.remove();if(ok){done()}else{failed()}};if(navigator.clipboard&&window.isSecureContext){navigator.clipboard.writeText(t).then(done,fallback)}else{fallback()}};w.appendChild(b)});</script>'''
 
 def head(title, desc, path, extra="", og_type="website"):
     url = BASE + path
@@ -579,12 +579,15 @@ im.save(os.path.join(OUT,"og.png"),optimize=True)
 # and corrupts it. The README uses the GIF from raw.githubusercontent.com,
 # which serves binary correctly.
 _svg=os.path.join(os.path.dirname(os.path.abspath(__file__)),"assets","demo.svg")
+_assets=os.path.join(OUT,"assets")
 if os.path.isfile(_svg):
     import shutil
-    os.makedirs(os.path.join(OUT,"assets"), exist_ok=True)
-    shutil.copy2(_svg, os.path.join(OUT,"assets","demo.svg"))
-    _stale=os.path.join(OUT,"assets","demo.gif")
-    if os.path.exists(_stale): os.remove(_stale)
-    _stale=os.path.join(OUT,"assets","demo-poster.png")
-    if os.path.exists(_stale): os.remove(_stale)
+    os.makedirs(_assets, exist_ok=True)
+    shutil.copy2(_svg, os.path.join(_assets,"demo.svg"))
+else:
+    print("WARNING: site/assets/demo.svg is missing; the home page references /assets/demo.svg")
+# Clean up stale assets unconditionally, so dist cannot keep obsolete files.
+for _stale in ("demo.gif","demo-poster.png"):
+    _p=os.path.join(_assets,_stale)
+    if os.path.exists(_p): os.remove(_p)
 print("built",os.listdir(OUT))

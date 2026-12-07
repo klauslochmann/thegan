@@ -333,7 +333,13 @@ impl Config {
         // An empty THEGAN_SEND_CHAT means "use the allowed chat": one variable
         // less for the normal one-chat setup, while an explicit id keeps the
         // files going somewhere else than the commands come from.
-        let send_chat = send_chat(telegram).or(allowed_chat);
+        let send_chat = match send_chat(telegram) {
+            Ok(v) => v.or(allowed_chat),
+            Err(e) => {
+                problems.push(e);
+                None
+            }
+        };
         if !problems.is_empty() {
             return Err(format!(
                 "incomplete configuration:\n  - {}\n\
@@ -384,12 +390,7 @@ impl Config {
             max_send_bytes: env_usize("THEGAN_MAX_SEND_MB", 20) as u64 * 1024 * 1024,
             boot_notice: env_bool("THEGAN_BOOT_NOTICE", true),
             job_notify: env_bool("THEGAN_JOB_NOTIFY", true),
-            daily_budget: env::var("THEGAN_DAILY_BUDGET")
-                .ok()
-                .map(|v| v.trim().to_string())
-                .filter(|v| !v.is_empty())
-                .and_then(|v| v.parse::<f64>().ok())
-                .filter(|v| *v > 0.0),
+            daily_budget: daily_budget_from_env(),
             cost_max_lines: env_usize("THEGAN_COST_MAX", 2_000),
             memory: MemoryConfig::from_env(),
         })
@@ -617,26 +618,44 @@ fn allowed_chat() -> Result<Option<i64>, String> {
 /// Telegram service can send, so the CLI always reports `None` and the tool
 /// stays unadvertised. An unset value falls back to the allowed chat (the
 /// usual case: the one chat that may talk to the bot), which keeps `send_file`
-/// working without a second variable for the normal setup.
-fn send_chat(telegram: bool) -> Option<i64> {
+/// working without a second variable for the normal setup. A present but
+/// malformed value is a configuration error, never a silent fallback.
+fn send_chat(telegram: bool) -> Result<Option<i64>, String> {
     if !telegram {
+        return Ok(None);
+    }
+    let Ok(v) = env::var("THEGAN_SEND_CHAT") else {
+        return Ok(None);
+    };
+    let v = v.trim();
+    if v.is_empty() {
+        // An empty value means "use the allowed chat"; only a malformed one is
+        // an error, so a typo can never silently redirect files to another chat.
+        return Ok(None);
+    }
+    v.parse::<i64>()
+        .map(Some)
+        .map_err(|_| format!("THEGAN_SEND_CHAT={v:?} is not a valid chat id"))
+}
+
+/// `THEGAN_DAILY_BUDGET` — a positive USD figure. A value that is set but
+/// malformed is reported instead of being silently treated as "no limit".
+fn daily_budget_from_env() -> Option<f64> {
+    let Ok(raw) = env::var("THEGAN_DAILY_BUDGET") else {
+        return None;
+    };
+    let raw = raw.trim();
+    if raw.is_empty() {
         return None;
     }
-    let parsed = env::var("THEGAN_SEND_CHAT")
-        .ok()
-        .map(|v| v.trim().to_string())
-        .filter(|v| !v.is_empty())
-        .map(|v| {
-            v.parse::<i64>()
-                .map_err(|_| format!("THEGAN_SEND_CHAT={v:?} is not a valid chat id"))
-        });
-    match parsed {
-        Some(Ok(id)) => Some(id),
-        Some(Err(e)) => {
-            crate::error!("{e}; send_file is disabled");
+    match raw.parse::<f64>() {
+        Ok(v) if v > 0.0 => Some(v),
+        _ => {
+            crate::error!(
+                "THEGAN_DAILY_BUDGET={raw:?} is not a positive number; no budget limit is applied"
+            );
             None
         }
-        None => None,
     }
 }
 

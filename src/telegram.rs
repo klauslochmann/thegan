@@ -660,7 +660,16 @@ pub async fn serve(cfg: &Config, agent: Agent) -> Result<(), String> {
     let mut offset: i64 = match saved {
         Some(o) => o,
         None => {
-            let next = last_update_id(&client, cfg).await.map_or(0, |id| id + 1);
+            let next = match last_update_id(&client, cfg).await {
+                Ok(Some(id)) => id + 1,
+                Ok(None) => 0,
+                Err(e) => {
+                    crate::error!(
+                        "telegram: could not look up the newest update ({e}); starting at 0 and replaying the backlog"
+                    );
+                    0
+                }
+            };
             write_offset(next);
             next
         }
@@ -770,7 +779,11 @@ pub async fn serve(cfg: &Config, agent: Agent) -> Result<(), String> {
         });
     }
     let (send_tx, mut send_rx) = mpsc::channel::<String>(MAX_QUEUE);
-    let _socket_task = tokio::spawn(socket_listener(send_tx));
+    let _socket_task = tokio::spawn(async move {
+        if let Err(e) = socket_listener(send_tx).await {
+            crate::error!("send socket listener stopped: {e}");
+        }
+    });
     // Jobs live next to the configured memory dir, so a custom
     // THEGAN_MEMORY_DIR is honored without spawn re-reading the environment.
     let jobs_root = crate::tools::spawn::jobs_root(&cfg.memory.dir);
@@ -1997,7 +2010,7 @@ fn write_offset(offset: i64) {
 }
 
 /// The id of the newest queued update, if any (used to skip a fresh backlog).
-async fn last_update_id(client: &reqwest::Client, cfg: &Config) -> Option<i64> {
+async fn last_update_id(client: &reqwest::Client, cfg: &Config) -> Result<Option<i64>, String> {
     let url = format!("{}/getUpdates", base(cfg));
     let resp = client
         .post(&url)
@@ -2005,9 +2018,9 @@ async fn last_update_id(client: &reqwest::Client, cfg: &Config) -> Option<i64> {
         .timeout(Duration::from_secs(15))
         .send()
         .await
-        .ok()?;
-    let updates: Updates = resp.json().await.ok()?;
-    updates.result.last().map(|u| u.update_id)
+        .map_err(|e| e.to_string())?;
+    let updates: Updates = resp.json().await.map_err(|e| e.to_string())?;
+    Ok(updates.result.last().map(|u| u.update_id))
 }
 
 /// Keep Telegram's "typing…" indicator lit while a turn is in flight.

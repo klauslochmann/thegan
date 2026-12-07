@@ -53,7 +53,7 @@ fn timeout_secs() -> u64 {
         .unwrap_or(20)
 }
 
-fn client(ua: &str) -> reqwest::Client {
+fn client(ua: &str) -> Result<reqwest::Client, String> {
     // A fresh client per call is deliberate: each web call runs on its own
     // short-lived runtime (see block_on), and a cached client would keep
     // pooled connections and timers registered with the *first* call's
@@ -63,7 +63,7 @@ fn client(ua: &str) -> reqwest::Client {
         .timeout(Duration::from_secs(timeout_secs()))
         .connect_timeout(Duration::from_secs(10))
         .build()
-        .expect("build http client")
+        .map_err(|e| format!("build http client: {e}"))
 }
 
 /// Run a future to completion on its own thread with a fresh runtime.
@@ -222,7 +222,7 @@ fn google_cx() -> Option<String> {
 }
 
 async fn run_search(query: &str, count: usize) -> Result<String, String> {
-    let client = client(API_UA);
+    let client = client(API_UA)?;
     let mut tried: Vec<&str> = Vec::new();
     let mut failed: Vec<String> = Vec::new();
 
@@ -295,13 +295,11 @@ async fn tavily(client: &reqwest::Client, query: &str, count: usize) -> Result<V
             text.chars().take(200).collect::<String>()
         ));
     }
-    Ok(parse_tavily(&text, count))
+    parse_tavily(&text, count)
 }
 
-fn parse_tavily(text: &str, count: usize) -> Vec<Hit> {
-    let Ok(v) = serde_json::from_str::<Value>(text) else {
-        return Vec::new();
-    };
+fn parse_tavily(text: &str, count: usize) -> Result<Vec<Hit>, String> {
+    let v: Value = serde_json::from_str(text).map_err(|e| format!("tavily: invalid JSON: {e}"))?;
     let mut out = Vec::new();
     if let Some(arr) = v.get("results").and_then(Value::as_array) {
         for r in arr.iter().take(count) {
@@ -312,7 +310,7 @@ fn parse_tavily(text: &str, count: usize) -> Vec<Hit> {
             });
         }
     }
-    out
+    Ok(out)
 }
 
 // --- Google Programmable Search (Custom Search JSON API) ----------------------
@@ -339,13 +337,11 @@ async fn google(client: &reqwest::Client, query: &str, count: usize) -> Result<V
             text.chars().take(200).collect::<String>()
         ));
     }
-    Ok(parse_google(&text, count))
+    parse_google(&text, count)
 }
 
-fn parse_google(text: &str, count: usize) -> Vec<Hit> {
-    let Ok(v) = serde_json::from_str::<Value>(text) else {
-        return Vec::new();
-    };
+fn parse_google(text: &str, count: usize) -> Result<Vec<Hit>, String> {
+    let v: Value = serde_json::from_str(text).map_err(|e| format!("google: invalid JSON: {e}"))?;
     let mut out = Vec::new();
     if let Some(arr) = v.get("items").and_then(Value::as_array) {
         for r in arr.iter().take(count) {
@@ -356,7 +352,7 @@ fn parse_google(text: &str, count: usize) -> Vec<Hit> {
             });
         }
     }
-    out
+    Ok(out)
 }
 
 fn format_hits(source: &str, hits: &[Hit]) -> String {
@@ -392,13 +388,11 @@ async fn searxng(
         return Err(format!("searxng HTTP {}", resp.status()));
     }
     let text = resp.text().await.map_err(|e| e.to_string())?;
-    Ok(parse_searx(&text, count))
+    parse_searx(&text, count)
 }
 
-fn parse_searx(text: &str, count: usize) -> Vec<Hit> {
-    let Ok(v) = serde_json::from_str::<Value>(text) else {
-        return Vec::new();
-    };
+fn parse_searx(text: &str, count: usize) -> Result<Vec<Hit>, String> {
+    let v: Value = serde_json::from_str(text).map_err(|e| format!("searxng: invalid JSON: {e}"))?;
     let mut out = Vec::new();
     if let Some(arr) = v.get("results").and_then(Value::as_array) {
         for r in arr.iter().take(count) {
@@ -409,7 +403,7 @@ fn parse_searx(text: &str, count: usize) -> Vec<Hit> {
             });
         }
     }
-    out
+    Ok(out)
 }
 
 // --- DuckDuckGo Instant Answer API -----------------------------------------
@@ -420,14 +414,15 @@ async fn ddg_instant(client: &reqwest::Client, query: &str) -> Result<Vec<Hit>, 
         enc(query)
     );
     let resp = client.get(&url).send().await.map_err(|e| e.to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!("duckduckgo HTTP {}", resp.status()));
+    }
     let text = resp.text().await.map_err(|e| e.to_string())?;
-    Ok(parse_ddg(&text))
+    parse_ddg(&text)
 }
 
-fn parse_ddg(text: &str) -> Vec<Hit> {
-    let Ok(v) = serde_json::from_str::<Value>(text) else {
-        return Vec::new();
-    };
+fn parse_ddg(text: &str) -> Result<Vec<Hit>, String> {
+    let v: Value = serde_json::from_str(text).map_err(|e| format!("duckduckgo: invalid JSON: {e}"))?;
     let mut out = Vec::new();
     let abstract_text = str_of(&v, "AbstractText");
     if !abstract_text.is_empty() {
@@ -442,7 +437,7 @@ fn parse_ddg(text: &str) -> Vec<Hit> {
             push_topic(t, &mut out);
         }
     }
-    out
+    Ok(out)
 }
 
 fn push_topic(t: &Value, out: &mut Vec<Hit>) {
@@ -477,14 +472,15 @@ async fn wikipedia(
         enc(query)
     );
     let resp = client.get(&url).send().await.map_err(|e| e.to_string())?;
+    if !resp.status().is_success() {
+        return Err(format!("wikipedia HTTP {}", resp.status()));
+    }
     let text = resp.text().await.map_err(|e| e.to_string())?;
-    Ok(parse_wikipedia(&text, count))
+    parse_wikipedia(&text, count)
 }
 
-fn parse_wikipedia(text: &str, count: usize) -> Vec<Hit> {
-    let Ok(v) = serde_json::from_str::<Value>(text) else {
-        return Vec::new();
-    };
+fn parse_wikipedia(text: &str, count: usize) -> Result<Vec<Hit>, String> {
+    let v: Value = serde_json::from_str(text).map_err(|e| format!("wikipedia: invalid JSON: {e}"))?;
     let mut out = Vec::new();
     if let Some(arr) = v.pointer("/query/search").and_then(Value::as_array) {
         for r in arr.iter().take(count) {
@@ -499,7 +495,7 @@ fn parse_wikipedia(text: &str, count: usize) -> Vec<Hit> {
             });
         }
     }
-    out
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -557,7 +553,7 @@ fn truncate(text: &str, max_chars: usize) -> String {
 }
 
 async fn fetch_url(url: &str) -> Result<(String, String), String> {
-    let client = client(UA);
+    let client = client(UA)?;
     let resp = client
         .get(url)
         .header(
@@ -885,7 +881,7 @@ mod tests {
         let body = r#"{"query":{"search":[
             {"title":"OpenWrt","snippet":"an <span class=\"searchmatch\">open</span>-source project"}
         ]}}"#;
-        let hits = parse_wikipedia(body, 5);
+        let hits = parse_wikipedia(body, 5).expect("valid JSON");
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].title, "OpenWrt");
         assert_eq!(hits[0].url, "https://en.wikipedia.org/wiki/OpenWrt");
@@ -897,7 +893,7 @@ mod tests {
         let body = r#"{"Heading":"OpenWrt","AbstractText":"an OS","AbstractURL":"https://ex/1",
             "RelatedTopics":[{"Text":"OpenWrt - wiki","FirstURL":"https://ex/2"},
             {"Name":"x","Topics":[{"Text":"nested","FirstURL":"https://ex/3"}]}]}"#;
-        let hits = parse_ddg(body);
+        let hits = parse_ddg(body).expect("valid JSON");
         let urls: Vec<&str> = hits.iter().map(|h| h.url.as_str()).collect();
         assert_eq!(urls, ["https://ex/1", "https://ex/2", "https://ex/3"]);
         assert_eq!(hits[1].title, "OpenWrt");
@@ -906,7 +902,7 @@ mod tests {
     #[test]
     fn parses_searx() {
         let body = r#"{"results":[{"title":"T","url":"https://u","content":"c"}]}"#;
-        let hits = parse_searx(body, 5);
+        let hits = parse_searx(body, 5).expect("valid JSON");
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].url, "https://u");
     }
@@ -916,7 +912,7 @@ mod tests {
         let body = r#"{"query":"q","results":[
             {"title":"A","url":"https://a","content":"snippet a","score":0.9},
             {"title":"B","url":"https://b","content":"snippet b"}]}"#;
-        let hits = parse_tavily(body, 5);
+        let hits = parse_tavily(body, 5).expect("valid JSON");
         let urls: Vec<&str> = hits.iter().map(|h| h.url.as_str()).collect();
         assert_eq!(urls, ["https://a", "https://b"]);
         assert_eq!(hits[0].title, "A");
@@ -929,13 +925,13 @@ mod tests {
             {"title":"A","link":"https://a","snippet":"snippet a"},
             {"title":"B","link":"https://b","snippet":"snippet b"}],
             "searchInformation":{"totalResults":"2"}}"#;
-        let hits = parse_google(body, 5);
+        let hits = parse_google(body, 5).expect("valid JSON");
         let urls: Vec<&str> = hits.iter().map(|h| h.url.as_str()).collect();
         assert_eq!(urls, ["https://a", "https://b"]);
         assert_eq!(hits[0].title, "A");
         assert_eq!(hits[1].snippet, "snippet b");
         // An error payload (no `items`) yields no hits rather than panicking.
-        assert!(parse_google(r#"{"error":{"code":403}}"#, 5).is_empty());
+        assert!(parse_google(r#"{"error":{"code":403}}"#, 5).unwrap().is_empty());
     }
 
     #[test]

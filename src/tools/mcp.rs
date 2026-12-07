@@ -1026,12 +1026,15 @@ impl Drop for HttpTransport {
             else {
                 return;
             };
-            let _ = client
+            if let Err(e) = client
                 .delete(&url)
                 .header("mcp-session-id", sid)
                 .timeout(Duration::from_secs(2))
                 .send()
-                .await;
+                .await
+            {
+                crate::debug!("mcp: session DELETE failed: {e}");
+            }
         });
     }
 }
@@ -1415,7 +1418,9 @@ impl Session {
         // request. It has no id and no reply; a failure is not fatal, since
         // plenty of servers ignore it.
         let note = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
-        let _ = self.transport.notify(note);
+        if let Err(e) = self.transport.notify(note) {
+            crate::debug!("mcp {}: notifications/initialized failed: {e}", spec.name);
+        }
         Ok(())
     }
 
@@ -1756,7 +1761,16 @@ impl Pool {
                 Ok(t) => t,
                 Err(e) => {
                     crate::error!("mcp: {} lists no tools: {e}", spec.name);
-                    Vec::new()
+                    // Register the client as broken so `/mcp` and the next call
+                    // report the server as unusable instead of "connected, 0 tools".
+                    by_name.insert(
+                        spec.name.clone(),
+                        Client {
+                            session,
+                            broken: true,
+                        },
+                    );
+                    continue;
                 }
             };
             let count = listed.len();

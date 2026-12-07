@@ -98,7 +98,13 @@ fn run_with_timeout(
                 }
                 std::thread::sleep(Duration::from_millis(40));
             }
-            Err(e) => return Err(e.to_string()),
+            Err(e) => {
+                // The wait itself failed: still tear the process group down and
+                // reap the child, as every other exit path here does.
+                kill_group(pgid);
+                let _ = child.wait();
+                return Err(e.to_string());
+            }
         }
     }
 
@@ -182,10 +188,15 @@ fn kill_group(pgid: u32) {
 /// Windows equivalent: kill the process tree with `taskkill /T`.
 #[cfg(windows)]
 fn kill_group(pid: u32) {
-    let _ = Command::new("taskkill")
+    match Command::new("taskkill")
         .args(["/F", "/T", "/PID"])
         .arg(pid.to_string())
-        .status();
+        .status()
+    {
+        Ok(s) if s.success() => {}
+        Ok(s) => crate::error!("bash: taskkill {pid} exited with {s}"),
+        Err(e) => crate::error!("bash: taskkill {pid} failed: {e}"),
+    }
 }
 
 /// Read to EOF, keeping only the last `MAX_RAW_BYTES` bytes. Trimming is
@@ -204,7 +215,10 @@ fn drain(reader: &mut impl Read) -> Vec<u8> {
                     buf.drain(..drop);
                 }
             }
-            Err(_) => break,
+            Err(e) => {
+                crate::error!("bash: could not read the command output: {e}");
+                break;
+            }
         }
     }
     if buf.len() > MAX_RAW_BYTES {

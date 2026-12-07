@@ -127,20 +127,24 @@ fn rotate(dir: &Path, keep: usize) {
         return;
     }
     let (old, recent) = lines.split_at(lines.len() - keep);
+    let archive = archive_path(dir);
     let mut archived = String::new();
     for line in old {
         archived.push_str(line);
         archived.push('\n');
     }
-    // Append: each rotation over the cap moves a few more lines into the
-    // archive, so nothing is lost by rotating twice.
-    if fs::OpenOptions::new()
+    // Append first, so a failed main-file rewrite can be rolled back by
+    // truncating the archive again — a retry then never duplicates entries.
+    // Each rotation over the cap moves a few more lines into the archive, so
+    // nothing is lost by rotating twice either.
+    let archive_len = fs::metadata(&archive).map(|m| m.len()).unwrap_or(0);
+    if let Err(e) = fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(archive_path(dir))
+        .open(&archive)
         .and_then(|mut f| f.write_all(archived.as_bytes()))
-        .is_err()
     {
+        crate::error!("cost: could not append to the archive: {e}; rotation skipped");
         return;
     }
     let mut body = String::new();
@@ -149,18 +153,32 @@ fn rotate(dir: &Path, keep: usize) {
         body.push('\n');
     }
     let tmp = file.with_extension("tmp");
-    if fs::write(&tmp, body)
-        .and_then(|_| fs::rename(&tmp, &file))
-        .is_err()
-    {
+    if let Err(e) = fs::write(&tmp, body).and_then(|_| fs::rename(&tmp, &file)) {
+        // Roll the archive back to its previous length: the lines are then
+        // neither duplicated on the next rotation nor lost from the main file.
         let _ = fs::remove_file(&tmp);
+        if let Err(r) = fs::OpenOptions::new()
+            .write(true)
+            .open(&archive)
+            .and_then(|f| f.set_len(archive_len))
+        {
+            crate::error!("cost: rotation failed ({e}); archive rollback also failed: {r}");
+        } else {
+            crate::error!("cost: rotation failed, archive rolled back: {e}");
+        }
     }
 }
 
 /// Every record, oldest first. A corrupt line is skipped, not fatal.
 pub fn read(dir: &Path) -> Vec<Record> {
-    let Ok(raw) = fs::read_to_string(path(dir)) else {
-        return Vec::new();
+    let raw = match fs::read_to_string(path(dir)) {
+        Ok(raw) => raw,
+        Err(e) => {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                crate::error!("cost: could not read the log: {e}");
+            }
+            return Vec::new();
+        }
     };
     raw.lines()
         .filter(|l| !l.trim().is_empty())

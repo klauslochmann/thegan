@@ -116,9 +116,9 @@ fn summary_role(tail: &[Message]) -> &'static str {
 /// the context back under the limit instead of repeating as a no-op.
 ///
 /// Returns the messages that were replaced by the summary together with the
-/// usage of the summarization call (empty span and zero usage when there was
-/// nothing to compact, or when the model returned no usable summary — in that
-/// case the history is left untouched and no cost is charged to the caller).
+/// usage of the summarization call. Nothing to compact yields an empty span
+/// and zero usage; an unusable (empty) summary leaves the history untouched
+/// but still returns the call's usage, because that completion was billed.
 pub async fn compact(
     provider: &Provider,
     history: &mut Vec<Message>,
@@ -155,7 +155,11 @@ pub async fn compact(
     let (summary, usage) = provider.complete(&request, &[]).await?;
     let text = summary.text_content();
     if text.trim().is_empty() {
-        return Err("model returned an empty summary; history kept as is".into());
+        // The completion was billed even though the summary is unusable. Keep
+        // the history and hand the usage back so the caller can still account
+        // for it, matching the documented contract above.
+        crate::debug!("compact: model returned an empty summary; history kept as is");
+        return Ok((Vec::new(), usage));
     }
 
     let head: Vec<Message> = history[..keep_head].to_vec();

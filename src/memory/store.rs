@@ -126,8 +126,12 @@ pub fn take_proposed(dir: &Path) -> Result<String, String> {
 }
 
 /// A curation finished: the taken proposals are folded in, discard them.
-pub fn finish_taken(dir: &Path) {
-    let _ = fs::remove_file(taken_path(dir));
+pub fn finish_taken(dir: &Path) -> Result<(), String> {
+    match fs::remove_file(taken_path(dir)) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 /// A curation failed: put the taken proposals back for the next run.
@@ -143,7 +147,11 @@ pub fn restore_taken(dir: &Path) -> Result<(), String> {
             .open(proposed_path(dir))
             .map_err(|e| e.to_string())?;
         f.write_all(taken.as_bytes()).map_err(|e| e.to_string())?;
-        let _ = fs::remove_file(taken_path(dir));
+        if let Err(e) = fs::remove_file(taken_path(dir)) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                crate::error!("memory: could not clear the taken proposals: {e}");
+            }
+        }
         Ok(())
     })
 }
@@ -209,7 +217,15 @@ pub fn normalize(s: &str) -> String {
 
 /// Read the curated core profile; empty string if it does not exist yet.
 pub fn read_core(dir: &Path) -> String {
-    fs::read_to_string(core_path(dir)).unwrap_or_default()
+    match fs::read_to_string(core_path(dir)) {
+        Ok(text) => text,
+        Err(e) => {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                crate::error!("memory: could not read the core profile: {e}");
+            }
+            String::new()
+        }
+    }
 }
 
 /// Replace the core profile atomically (write a temp file, then rename).
