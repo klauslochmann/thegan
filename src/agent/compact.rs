@@ -13,6 +13,13 @@
 //! prose loses paths, and a path is exactly what lets the model re-read a file
 //! instead of inventing its contents. The ledger accumulates across
 //! compactions, so a file touched early is still named many summaries later.
+//!
+//! The serialization and prompt frame follow Pi's compaction: the span is
+//! rendered as a transcript (`[User]`, `[Assistant tool calls]`, `[Tool
+//! result]`) with tool results truncated to `TOOL_RESULT_MAX_CHARS`, and the
+//! instruction sits after a `<conversation>` block and a `<previous-summary>`
+//! one. Without the truncation the summarization request grows to the size of
+//! the context it is meant to shrink — which is what happened here before.
 
 use super::provider::{Content, Message, Provider, Usage};
 
@@ -27,32 +34,93 @@ const LEDGER_PREFIX: &str = "[files]";
 /// the list is bounded; the oldest entry is dropped first.
 const LEDGER_MAX: usize = 40;
 
-/// The checkpoint format. Fixed sections, because a free-form "dense notes"
-/// summary lets the model choose what matters, and it chooses its own claims.
-const SUMMARY_PROMPT: &str = "The messages above are one conversation to summarize. \
-Write a structured checkpoint that another agent can continue from. Use exactly \
-these sections:\n\n\
-## Goal\n[what the user is trying to accomplish; several items if the session \
-covers several tasks]\n\n\
-## Constraints & Preferences\n[stated requirements, or \"(none)\"]\n\n\
-## Progress\n### Done\n- [x] …\n### In Progress\n- [ ] …\n### Blocked\n- …\n\n\
-## Key Decisions\n- **[decision]**: [brief reason]\n\n\
-## Next Steps\n1. [what should happen next]\n\n\
-## Critical Context\n[data, examples or references needed to continue]\n\n\
-Keep every section short and concrete. Preserve exact file paths, function \
-names and error messages verbatim. Reply with the summary only.\n\n";
+/// The summary system prompt, taken from Pi. The summary is a checkpoint, not a
+/// turn: the model must not answer the conversation it is reading.
+const SUMMARY_SYSTEM_PROMPT: &str = r#"You are a context summarization assistant. Your task is to read a conversation between a user and an AI assistant, then produce a structured summary following the exact format specified.
 
-/// Used when the span already contains a checkpoint: fold the new messages in
-/// instead of writing a fresh one, so earlier facts are not re-derived (and
-/// re-guessed) from memory.
-const UPDATE_PROMPT: &str = "The messages above include an existing checkpoint. \
-Update it with what the new messages established.\n\n\
-- PRESERVE every fact that is still true; do not drop information to save \
-space.\n\
-- ADD what is new; move work from In Progress to Done when it finished.\n\
-- Keep the same sections, and the same exact file paths, function names and \
-error messages.\n\
-Reply with the updated summary only.\n\n";
+Do NOT continue the conversation. Do NOT respond to any questions in the conversation. ONLY output the structured summary."#;
+
+/// The checkpoint format, taken verbatim from Pi: fixed sections, and an
+/// explicit instruction to keep exact paths, names and error messages.
+const SUMMARY_PROMPT: &str = r#"The messages above are a conversation to summarize. Create a structured context checkpoint summary that another LLM will use to continue the work.
+
+Use this EXACT format:
+
+## Goal
+[What is the user trying to accomplish? Can be multiple items if the session covers different tasks.]
+
+## Constraints & Preferences
+- [Any constraints, preferences, or requirements mentioned by user]
+- [Or "(none)" if none were mentioned]
+
+## Progress
+### Done
+- [x] [Completed tasks/changes]
+
+### In Progress
+- [ ] [Current work]
+
+### Blocked
+- [Issues preventing progress, if any]
+
+## Key Decisions
+- **[Decision]**: [Brief rationale]
+
+## Next Steps
+1. [Ordered list of what should happen next]
+
+## Critical Context
+- [Any data, examples, or references needed to continue]
+- [Or "(none)" if not applicable]
+
+Keep each section concise. Preserve exact file paths, function names, and error messages."#;
+
+/// The update variant, taken from Pi: fold new messages into the previous
+/// checkpoint instead of re-deriving it from memory.
+const UPDATE_PROMPT: &str = r#"The messages above are NEW conversation messages to incorporate into the existing summary provided in <previous-summary> tags.
+
+Update the existing structured summary with new information. RULES:
+- PRESERVE all existing information from the previous summary
+- ADD new progress, decisions, and context from the new messages
+- UPDATE the Progress section: move items from "In Progress" to "Done" when completed
+- UPDATE "Next Steps" based on what was accomplished
+- PRESERVE exact file paths, function names, and error messages
+- If something is no longer relevant, you may remove it
+
+Use this EXACT format:
+
+## Goal
+[Preserve existing goals, add new ones if the task expanded]
+
+## Constraints & Preferences
+- [Preserve existing, add new ones discovered]
+
+## Progress
+### Done
+- [x] [Include previously done items AND newly completed items]
+
+### In Progress
+- [ ] [Current work - update based on progress]
+
+### Blocked
+- [Current blockers - remove if resolved]
+
+## Key Decisions
+- **[Decision]**: [Brief rationale] (preserve all previous, add new)
+
+## Next Steps
+1. [Update based on current state]
+
+## Critical Context
+- [Preserve important context, add new if needed]
+
+Keep each section concise. Preserve exact file paths, function names, and error messages."#;
+
+/// Tool output is truncated to this many characters when the span is serialized
+/// for the summary (Pi's `TOOL_RESULT_MAX_CHARS`). Tool results from `read` and
+/// `bash` are the largest contributor to context size, and the full text is not
+/// needed to write a checkpoint.
+const TOOL_RESULT_MAX_CHARS: usize = 2000;
 
 /// Minimum number of most recent messages kept verbatim, so the model still
 /// sees the latest exchange.
@@ -78,6 +146,66 @@ fn msg_tokens(m: &Message) -> u64 {
         }
     }
     (bytes as u64).div_ceil(4)
+}
+
+/// Serialize a span the way Pi does before summarizing: `[User]`, `[Assistant]`,
+/// `[Assistant tool calls]` and `[Tool result]` lines, tool results truncated.
+/// The point is that the model reads a transcript to summarize, not a
+/// conversation to answer.
+fn serialize(span: &[Message]) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    for m in span {
+        let text = m.text_content();
+        match m.role.as_str() {
+            "user" if !text.is_empty() => {
+                parts.push(format!("[User]: {text}"));
+            }
+            "assistant" => {
+                if !text.is_empty() {
+                    parts.push(format!("[Assistant]: {text}"));
+                }
+                if let Some(calls) = m.tool_calls.as_ref().filter(|c| !c.is_empty()) {
+                    let rendered: Vec<String> = calls.iter().map(render_call).collect();
+                    parts.push(format!("[Assistant tool calls]: {}", rendered.join("; ")));
+                }
+            }
+            "tool" if !text.is_empty() => {
+                parts.push(format!("[Tool result]: {}", truncate_for_summary(&text)));
+            }
+            _ => {}
+        }
+    }
+    parts.join("\n\n")
+}
+
+/// One tool call as `name(k=json(v), k=json(v))`, Pi's rendering.
+fn render_call(call: &super::provider::ToolCall) -> String {
+    let parsed: serde_json::Value =
+        serde_json::from_str(&call.function.arguments).unwrap_or(serde_json::Value::Null);
+    let mut pairs: Vec<String> = Vec::new();
+    if let serde_json::Value::Object(map) = &parsed {
+        for (key, value) in map {
+            pairs.push(format!("{key}={value}"));
+        }
+    }
+    format!("{}({})", call.function.name, pairs.join(", "))
+}
+
+/// Truncate a tool result for the summary, Pi-style: keep the head and say how
+/// much was dropped.
+fn truncate_for_summary(text: &str) -> String {
+    if text.len() <= TOOL_RESULT_MAX_CHARS {
+        return text.to_string();
+    }
+    let dropped = text.len() - TOOL_RESULT_MAX_CHARS;
+    let mut end = TOOL_RESULT_MAX_CHARS;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!(
+        "{}\n\n[... {dropped} more characters truncated]",
+        &text[..end]
+    )
 }
 
 /// Tool outputs in the kept tail are re-capped to this many bytes during
@@ -293,32 +421,43 @@ pub async fn compact(
     };
 
     let span = &history[keep_head..split];
-    let iterative = span
+    // Pi keeps the previous checkpoint apart from the messages to summarize and
+    // hands it in <previous-summary>; Thegan's earlier checkpoint rides inside
+    // the span as a marked message, so pull it out and serialize the rest.
+    let previous: Option<String> = span
         .iter()
-        .any(|m| m.text_content().starts_with(SUMMARY_MARKER));
-    let mut prompt = String::from(if iterative { UPDATE_PROMPT } else { SUMMARY_PROMPT });
+        .find(|m| m.text_content().starts_with(SUMMARY_MARKER))
+        .map(|m| m.text_content());
+    let messages: Vec<Message> = span
+        .iter()
+        .filter(|m| !m.text_content().starts_with(SUMMARY_MARKER))
+        .cloned()
+        .collect();
+
+    // Pi's prompt frame: the serialized conversation, then the previous summary
+    // when there is one, then the instruction.
+    let mut prompt = format!(
+        "<conversation>\n{}\n</conversation>\n\n",
+        serialize(&messages)
+    );
+    if let Some(prev) = &previous {
+        prompt.push_str(&format!(
+            "<previous-summary>\n{prev}\n</previous-summary>\n\n"
+        ));
+    }
+    prompt.push_str(if previous.is_some() {
+        UPDATE_PROMPT
+    } else {
+        SUMMARY_PROMPT
+    });
     // Tell the summarizer what has already been touched, so it can keep the
     // paths it does not repeat from the span.
     if let Some(line) = render_ledger(&ledger_of(span)) {
-        prompt.push_str(&format!("{line}\n\n"));
-    }
-    for m in span {
-        let content = m.text_content();
-        if !content.is_empty() {
-            prompt.push_str(&format!("{}: {}\n", m.role, content));
-        }
-        if let Some(calls) = &m.tool_calls {
-            for c in calls {
-                prompt.push_str(&format!(
-                    "assistant called {} {}\n",
-                    c.function.name, c.function.arguments
-                ));
-            }
-        }
+        prompt.push_str(&format!("\n\n{line}\n"));
     }
 
     let request = vec![
-        Message::system("You compress conversation history."),
+        Message::system(SUMMARY_SYSTEM_PROMPT),
         Message::user(&prompt),
     ];
     let (summary, usage) = provider.complete(&request, &[]).await?;
@@ -368,6 +507,7 @@ mod tests {
             content: Some("x".into()),
             tool_calls: None,
             tool_call_id: None,
+            reasoning_content: None,
         }
     }
 
@@ -533,5 +673,54 @@ mod tests {
         let mut tail = vec![Message::tool("c1", &big)];
         recap_tail(&mut tail);
         assert!(tail[0].text_content().contains('ä'));
+    }
+
+    /// The serialized span is a transcript, not a conversation, and a tool
+    /// result past the cap does not survive whole — Pi's shape.
+    #[test]
+    fn serialize_matches_pi_shape_and_truncates_tool_results() {
+        let big = "x".repeat(TOOL_RESULT_MAX_CHARS + 500);
+        let span = vec![
+            Message {
+                role: "user".into(),
+                content: Some("hello".into()),
+                tool_calls: None,
+                tool_call_id: None,
+                reasoning_content: None,
+            },
+            Message {
+                role: "assistant".into(),
+                content: Some("checking".into()),
+                tool_calls: Some(vec![tool("read", r#"{"path":"a.rs"}"#)]),
+                tool_call_id: None,
+                reasoning_content: None,
+            },
+            Message::tool("c", &big),
+        ];
+        let s = serialize(&span);
+        assert!(s.contains("[User]: hello"), "{s}");
+        assert!(s.contains("[Assistant]: checking"), "{s}");
+        assert!(
+            s.contains(r#"[Assistant tool calls]: read(path="a.rs")"#),
+            "{s}"
+        );
+        assert!(s.contains("[Tool result]: "), "{s}");
+        assert!(s.contains("more characters truncated]"), "{s}");
+        assert!(
+            !s.contains(&big),
+            "a tool result past the cap must not survive whole"
+        );
+    }
+
+    #[test]
+    fn truncate_for_summary_keeps_the_head_and_counts_the_rest() {
+        assert_eq!(truncate_for_summary("short"), "short");
+        let long = "a".repeat(TOOL_RESULT_MAX_CHARS + 42);
+        let cut = truncate_for_summary(&long);
+        assert!(cut.starts_with(&"a".repeat(TOOL_RESULT_MAX_CHARS)));
+        assert!(cut.contains("[... 42 more characters truncated]"));
+        // A cut that would split a multi-byte char must not panic.
+        let multi = "ä".repeat(TOOL_RESULT_MAX_CHARS);
+        assert!(truncate_for_summary(&multi).starts_with('ä'));
     }
 }

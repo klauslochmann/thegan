@@ -243,6 +243,7 @@ impl Backend for Google {
                 Some(tool_calls)
             },
             tool_call_id: None,
+            reasoning_content: None,
         };
         Ok((message, usage_from(&v)))
     }

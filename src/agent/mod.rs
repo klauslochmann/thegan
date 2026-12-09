@@ -426,8 +426,11 @@ impl Agent {
         self.record_call("compact", &usage);
         Self::add_usage(stats, usage);
         let after = self.history.len();
+        // The token count here is the summarization call's usage, not the size
+        // of the rebuilt context — say so, or it reads as "and the history is
+        // still that big".
         crate::info!(
-            "compacted to {after} messages ({} tok, ${:.6})",
+            "compacted to {after} messages (summary call {} tok, ${:.6})",
             usage.total_tokens,
             usage.cost.unwrap_or(0.0)
         );

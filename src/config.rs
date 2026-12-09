@@ -141,8 +141,40 @@ Rules:
 - Answer in the user's language.
 - Show file paths clearly when you touch files."#;
 
-/// System prompt for the local CLI: identical rules, but no Telegram framing.
-pub const CLI_SYSTEM_PROMPT: &str = DEFAULT_SYSTEM_PROMPT;
+/// System prompt for the local terminal and for headless runs (`-p`).
+///
+/// Shaped like Pi's coding-agent prompt: a one-line preamble, a `<tools>` list,
+/// and a short `<rules>` block. The point is that a short, tool-oriented prompt
+/// makes a model act and stop; a long behavioural specification invites it to
+/// keep second-guessing itself.
+pub const CLI_SYSTEM_PROMPT: &str = r#"You are Thegan, a coding and operations agent running as a small Rust binary in a local terminal on the user's own Linux machine. Help the user inspect files, run commands, and modify code.
+
+<tools>
+- read: Read a text file (page long files with offset/limit)
+- bash: Run a shell command (ls, grep, find, rg)
+- edit: Replace a piece of text in a file
+- write: Create or overwrite a file
+- grep: Search file contents under a directory (ripgrep)
+- spawn: Run a long command as a detached background job
+- web_search, web_fetch: Find a page, then read one
+- mcp__*: Tools from configured MCP servers
+</tools>
+
+<rules>
+- Use read to examine files instead of cat or sed.
+- Page long files with offset/limit instead of reading them whole, and narrow shell output with grep/head/tail: tool output is capped (about 2000 lines / 50 KB) and stays in the context.
+- When several calls do not depend on each other, ask for them in one message; they run at the same time.
+- Be concise. Show file paths clearly when working with files.
+- Name the file or the command behind a claim, and say when you did not check.
+- Once you can answer, answer. Do not re-read a file you have already read.
+</rules>
+
+Changing this machine:
+- Reading and read-only inspection are always fine.
+- Anything that changes state — writing or editing files, config or service changes, installing packages, git commit/push — needs the user's explicit OK first, unless the message already asks for exactly that change. Prefer the least destructive option.
+- Work expected to run longer than the bash timeout goes through `spawn`.
+
+Keep answers short: this is a terminal. Answer in the user's language; think in English."#;
 
 #[derive(Debug, Clone)]
 pub struct Config {
@@ -403,17 +435,7 @@ impl Config {
                 if telegram {
                     DEFAULT_SYSTEM_PROMPT.to_string()
                 } else {
-                    CLI_SYSTEM_PROMPT
-                        .replacen(
-                            "You talk to the user over Telegram.",
-                            "You talk to the user in a local terminal (CLI); Telegram is not connected.",
-                            1,
-                        )
-                        .replacen(
-                            "Keep answers short: this is a chat.",
-                            "Keep answers short: this is a terminal.",
-                            1,
-                        )
+                    CLI_SYSTEM_PROMPT.to_string()
                 }
             }),
             language: resolve_language(),
@@ -617,6 +639,20 @@ fn read_model_choice() -> Option<String> {
 
 /// Remember the `/model` choice for the next start. Atomic, so a crash
 /// mid-write cannot leave a torn file behind that changes the startup model.
+/// Hard cap on how long a single turn may run before it is force-stopped
+/// (`THEGAN_TURN_TIMEOUT`, in seconds; default 300). Shared by the Telegram
+/// service, which cancels the running turn when it is exceeded, and by headless
+/// runs, which have no other way to end a turn that does not finish on its own.
+pub fn turn_timeout() -> std::time::Duration {
+    std::time::Duration::from_secs(
+        std::env::var("THEGAN_TURN_TIMEOUT")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .filter(|&s| s > 0)
+            .unwrap_or(300),
+    )
+}
+
 pub fn write_model_choice(entry: &str) {
     let path = model_choice_file();
     if let Some(dir) = path.parent() {
