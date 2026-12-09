@@ -450,7 +450,7 @@ pub struct Usage {
 
 /// Partial tool call assembled while a stream is running.
 #[derive(Default)]
-pub(crate) struct ToolAccum {
+pub struct ToolAccum {
     pub id: String,
     pub kind: String,
     pub name: String,
@@ -459,7 +459,7 @@ pub(crate) struct ToolAccum {
 
 /// State accumulated across a streaming response, shared by all backends.
 #[derive(Default)]
-pub(crate) struct StreamState {
+pub struct StreamState {
     pub content: String,
     pub tool_calls: Vec<ToolAccum>,
     pub usage: Usage,
@@ -546,7 +546,12 @@ pub(crate) fn finalize(st: StreamState) -> Result<(Message, Usage), String> {
 }
 
 /// One provider's wire format.
-pub(crate) trait Backend: Send + Sync {
+///
+/// Public so a host can drive the agent loop against its own transport — a
+/// test double, or an HTTP client it already owns — instead of the one
+/// [`Provider::new`] builds. The HTTP client stays Thegan's either way, so an
+/// implementation only has to speak the wire format.
+pub trait Backend: Send + Sync {
     fn label(&self) -> &'static str;
     /// Request URL (`stream` selects the streaming endpoint where it differs).
     fn url(&self, stream: bool) -> String;
@@ -576,6 +581,15 @@ pub struct Provider {
 
 impl Provider {
     pub fn new(api: Api, api_key: &str, model: &str) -> Self {
+        Self::with_backend(api.backend(api_key, model), model)
+    }
+
+    /// Build a provider around a caller-supplied [`Backend`].
+    ///
+    /// The HTTP client is still Thegan's, with `THEGAN_HEADERS` and
+    /// `THEGAN_INSECURE_TLS` applied, so a test double only has to speak the
+    /// wire format and not HTTP at all.
+    pub fn with_backend(backend: Box<dyn Backend>, model: impl Into<String>) -> Self {
         // A connect timeout keeps a black-holed TCP handshake from hanging the
         // request; per-request deadlines are layered on in `complete` and
         // `stream_complete`.
@@ -602,8 +616,8 @@ impl Provider {
         });
         Self {
             client,
-            backend: Arc::from(api.backend(api_key, model)),
-            model: model.to_string(),
+            backend: Arc::from(backend),
+            model: model.into(),
         }
     }
 

@@ -3,7 +3,7 @@
 mod compact;
 mod provider;
 
-pub use provider::{Api, Content, Message, Part, Provider, Usage};
+pub use provider::{Api, Backend, Content, Message, Part, Provider, StreamState, ToolAccum, Usage};
 
 use serde_json::Value;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -83,6 +83,18 @@ impl Agent {
     /// string plus a line the host did not author.
     pub fn with_system_prompt(cfg: Config, tools: ToolRegistry, system_prompt: String) -> Self {
         let provider = Provider::new(cfg.api, &cfg.api_key, &cfg.model);
+        Self::with_provider(cfg, tools, provider, system_prompt)
+    }
+
+    /// Build the agent around a caller-supplied [`Provider`] — one built from
+    /// a custom [`provider::Backend`], say a test double. The prompt is used
+    /// verbatim, as in [`Agent::with_system_prompt`].
+    pub fn with_provider(
+        cfg: Config,
+        tools: ToolRegistry,
+        provider: Provider,
+        system_prompt: String,
+    ) -> Self {
         crate::debug!("provider: {} / {}", provider.label(), cfg.model);
         let memory = Memory::new(cfg.memory.clone());
 
