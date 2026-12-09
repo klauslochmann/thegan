@@ -309,6 +309,7 @@ ENV = [
 ("THEGAN_COST_MAX","no","2000","Lines kept in cost.jsonl before the oldest move to cost.1.jsonl."),
 ("THEGAN_TOOLS","no","—","Comma-separated allow-list of tool names the agent may use; unset means every tool the process can offer. A trailing * matches a family, so mcp__* reaches every MCP tool. --tools overrides it."),
 ("THEGAN_NO_TOOLS","no","—","Comma-separated deny-list, applied after the allow-list so it always wins. --no-tools overrides it."),
+("THEGAN_RG","no","—","ripgrep binary used by the grep tool. Unset searches PATH and a few well-known locations, including the copy Pi installs; without ripgrep grep falls back to a built-in substring scanner and says so in its output."),
 ("THEGAN_LOG","no","info","quiet, info or debug."),
 ("THEGAN_MEMORY","no","core+log","off, core or core+log."),
 ("THEGAN_MEMORY_DIR","no","$XDG_DATA_HOME/thegan","Where core.md and log.jsonl live."),

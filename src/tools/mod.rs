@@ -10,7 +10,7 @@
 
 mod bash;
 mod edit;
-mod grep;
+pub(crate) mod grep;
 pub(crate) mod mcp;
 mod read;
 mod send_file;
@@ -260,12 +260,17 @@ impl ToolRegistry {
                 "type": "function",
                 "function": {
                     "name": "grep",
-                    "description": "Search files under a directory (or a single file) for a substring. Skips binary/huge files and stops after 500 matches.",
+                    "description": "Search file contents for a pattern. Returns matching lines with file paths and line numbers. Respects .gitignore. Output is truncated to 100 matches or 50KB (whichever is hit first). Long lines are truncated to 500 chars.",
                     "parameters": {
                         "type": "object",
                         "properties": {
-                            "pattern": { "type": "string" },
-                            "path": { "type": "string" }
+                            "pattern": { "type": "string", "description": "Search pattern (regex or literal string)" },
+                            "path": { "type": "string", "description": "Directory or file to search (default: current directory)" },
+                            "glob": { "type": "string", "description": "Filter files by glob pattern, relative to path, e.g. '*.ts', 'src/**/*.ts' or '**/*.spec.ts'. A pattern without '/' matches file names at any depth" },
+                            "ignoreCase": { "type": "boolean", "description": "Case-insensitive search (default: false)" },
+                            "literal": { "type": "boolean", "description": "Treat pattern as literal string instead of regex (default: false)" },
+                            "context": { "type": "integer", "description": "Number of lines to show before and after each match (default: 0)" },
+                            "limit": { "type": "integer", "description": "Maximum number of matches to return (default: 100)" }
                         },
                         "required": ["pattern"]
                     }

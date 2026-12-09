@@ -276,6 +276,7 @@ environment win; `THEGAN_ENV_FILE` points at a different file.
 | `THEGAN_COST_MAX` | no | `2000` (lines in `cost.jsonl` before the oldest move to `cost.1.jsonl`) |
 | `THEGAN_TOOLS` | no | — (comma-separated allow-list of tool names; unset means every tool, and a trailing `*` matches a family such as `mcp__*`) |
 | `THEGAN_NO_TOOLS` | no | — (comma-separated deny-list, applied after `THEGAN_TOOLS`; `--no-tools` overrides it) |
+| `THEGAN_RG` | no | — (ripgrep for the `grep` tool; unset searches `PATH` and a few well-known locations, including the copy Pi installs. Without ripgrep `grep` falls back to a built-in substring scanner and says so in its output) |
 | `THEGAN_PRICE_IN` | no | — (USD per 1M prompt tokens; fallback only) |
 | `THEGAN_PRICE_OUT` | no | — (USD per 1M completion tokens; fallback only) |
 | `THEGAN_VISION` | no | `on` (`off` never inlines images; only the saved path is sent) |
