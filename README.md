@@ -208,6 +208,18 @@ The two things it does more than "minimal": it **compacts** the history with an
 extra model call once the context grows large, and it **distills** durable
 memory at the same moments — both cheap, both bounded.
 
+Compaction is where a long run can quietly lose its evidence, so it is built to
+keep pointers instead of vouching for claims. The trigger is the model's window
+(`THEGAN_CONTEXT_WINDOW`) minus a reserve, not a fixed number against an unknown
+limit. The span is replaced by a **structured checkpoint** (goal, constraints,
+progress, decisions, next steps, critical context) and, when a checkpoint is
+already there, the update preserves what is still true instead of writing a
+fresh summary. A **file ledger** written by the code — which files were read,
+which were changed — accumulates across compactions, so the model can re-read a
+file instead of reconstructing its contents. Tool outputs in the kept tail are
+shortened only when the tail is actually over budget; a result that fits is
+kept whole.
+
 ## Providers
 
 `thegan` speaks to four vendors. Pick one with `THEGAN_PROVIDER` (default
