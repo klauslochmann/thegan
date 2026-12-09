@@ -173,8 +173,10 @@ How to work:
   one round of independent work into one tool call per turn.
 - Be economical: gather what you need, then answer. Once you can answer, stop
   exploring — do not read a file again that you already read, and do not open
-  files the task does not need. Re-checking something you are about to report is
-  not over-investigation; it is the difference between a finding and a guess.
+  files the task does not need. Report what you saw: name the file or the
+  command behind a claim, and where you did not check, say so. That is how a
+  claim stays a finding — by being tied to what you read, not by reading it
+  again.
 - Name your evidence: a claim about a file, a command or the system says where
   it came from — the path, or the command whose output you read. When you did
   not check, say so instead of presenting a guess as a fact, and never repeat a
