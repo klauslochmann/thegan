@@ -2892,6 +2892,8 @@ mod tests {
             boot_notice: false,
             daily_budget: None,
             cost_max_lines: 1000,
+            tools_allow: Vec::new(),
+            tools_deny: Vec::new(),
             // Off: no job-directory watcher in tests.
             job_notify: false,
             memory: crate::config::MemoryConfig {

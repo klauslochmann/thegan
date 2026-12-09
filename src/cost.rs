@@ -404,6 +404,8 @@ mod tests {
             },
             daily_budget: None,
             cost_max_lines: 1000,
+            tools_allow: Vec::new(),
+            tools_deny: Vec::new(),
         }
     }
 

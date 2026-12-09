@@ -1,6 +1,9 @@
-//! Tool registry. Every tool is always enabled — thegan has no permission layer.
+//! Tool registry. Every tool is enabled unless a filter says otherwise — thegan
+//! has no permission layer, but `THEGAN_TOOLS`/`--tools` and
+//! `THEGAN_NO_TOOLS`/`--no-tools` narrow the advertised set (a headless review
+//! run wants `read`, `grep` and `bash`, not `write`).
 //!
-//! One exception is not a permission but a capability: `send_file` exists
+//! One exception is not a filter either, it is a capability: `send_file` exists
 //! only where a chat does. The serving channel installs a
 //! [`crate::config::Sender`] at startup, and without one the tool is left out
 //! of the advertised list instead of failing when the model calls it.
@@ -50,10 +53,61 @@ pub(crate) fn check_regular_file(path: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Built-in tool names, for validating a filter before a run starts. A typo in
+/// `--tools` would otherwise silently hide every tool.
+pub(crate) const BUILTIN_NAMES: &[&str] = &[
+    "bash",
+    "spawn",
+    "read",
+    "write",
+    "edit",
+    "grep",
+    "web_search",
+    "web_fetch",
+    "send_file",
+    "memory",
+];
+
+/// Filter entries that name no tool we know: neither a built-in, nor a
+/// wildcard, nor an MCP name (`mcp__<server>__<tool>`). Returned in the order
+/// they were given so the error message reads like the argument.
+pub fn unknown_tool_names(allow: &[String], deny: &[String]) -> Vec<String> {
+    allow
+        .iter()
+        .chain(deny)
+        .filter(|name| {
+            let n = name.as_str();
+            !(BUILTIN_NAMES.contains(&n)
+                || n.starts_with("mcp__")
+                || n.contains('*')
+                || n.contains('?'))
+        })
+        .cloned()
+        .collect()
+}
+
+/// A filter entry against a tool name. `*` matches everything, a trailing `*`
+/// matches a prefix (so `mcp__*` reaches every MCP tool of every server), and
+/// anything else must match exactly.
+fn filter_matches(pattern: &str, name: &str) -> bool {
+    if pattern == "*" {
+        return true;
+    }
+    match pattern.strip_suffix('*') {
+        Some(prefix) => name.starts_with(prefix),
+        None => pattern == name,
+    }
+}
+
 pub struct ToolRegistry {
     /// `<memory dir>/jobs`; passed to the spawn tool so it follows the loaded
     /// configuration instead of re-reading `THEGAN_MEMORY_DIR`.
     jobs_root: std::path::PathBuf,
+    /// Tool names to offer (`THEGAN_TOOLS`/`--tools`). Empty means every tool.
+    allow: Vec<String>,
+    /// Tool names to leave out (`THEGAN_NO_TOOLS`/`--no-tools`). Wins over
+    /// `allow`.
+    deny: Vec<String>,
     /// External MCP servers (`THEGAN_MCP_SERVERS`), connected once at startup.
     /// `None` when nothing is configured, which is the default and keeps the
     /// whole MCP path — and its subprocesses — out of the way.
@@ -72,9 +126,28 @@ impl ToolRegistry {
         }
         ToolRegistry {
             jobs_root,
+            allow: Vec::new(),
+            deny: Vec::new(),
             mcp,
             sender: None,
         }
+    }
+
+    /// Narrow the tools the model is offered and allowed to call. The registry
+    /// is the only place the filter is applied, so the advertised schemas and
+    /// the dispatch cannot drift apart.
+    pub fn with_filter(mut self, allow: Vec<String>, deny: Vec<String>) -> Self {
+        self.allow = allow;
+        self.deny = deny;
+        self
+    }
+
+    /// Whether `name` survives the filter. Unknown names are refused rather
+    /// than passed to a tool, so a typo cannot look like a model failure.
+    pub fn enabled(&self, name: &str) -> bool {
+        let allowed = self.allow.is_empty() || self.allow.iter().any(|p| filter_matches(p, name));
+        let denied = self.deny.iter().any(|p| filter_matches(p, name));
+        allowed && !denied
     }
 
     /// Install the channel that `send_file` uploads through. Called by the
@@ -85,11 +158,11 @@ impl ToolRegistry {
         self
     }
 
-    /// JSON schemas advertised to the model.
+    /// JSON schemas advertised to the model, after the filter.
     pub fn specs(&self) -> Vec<Value> {
         let mut specs = self.builtin_specs();
         if let Some(pool) = &self.mcp {
-            specs.extend(pool.specs());
+            specs.extend(pool.specs().into_iter().filter(|s| spec_enabled(self, s)));
         }
         specs
     }
@@ -102,6 +175,7 @@ impl ToolRegistry {
         if self.sender.is_some() {
             specs.push(send_file::spec());
         }
+        specs.retain(|s| spec_enabled(self, s));
         specs
     }
 
@@ -237,6 +311,11 @@ impl ToolRegistry {
         if cancel.load(Ordering::Relaxed) {
             return "[cancelled]".into();
         }
+        // The filter is enforced here as well as in `specs`: a model that
+        // echoes a tool call from an earlier turn must not slip past it.
+        if !self.enabled(name) {
+            return format!("error: tool '{name}' is switched off");
+        }
         let value: Value = match serde_json::from_str(args) {
             Ok(v) => v,
             Err(e) => return format!("error: invalid JSON arguments: {e}"),
@@ -268,6 +347,14 @@ impl ToolRegistry {
         // bash keeps the tail (errors live at the bottom); the rest keep the head.
         cap(&raw, name == "bash")
     }
+}
+
+/// Whether one advertised spec survived the registry's filter.
+fn spec_enabled(reg: &ToolRegistry, spec: &Value) -> bool {
+    spec["function"]["name"]
+        .as_str()
+        .map(|n| reg.enabled(n))
+        .unwrap_or(false)
 }
 
 /// Trim tool output to the line and byte caps, keeping the chosen end and
@@ -426,6 +513,55 @@ mod tests {
         // Dispatch reaches the sender through the same registry.
         let out = with.call("send_file", r#"{"path":"/tmp/x"}"#, &AtomicBool::new(false));
         assert!(out.contains("sent x"), "{out}");
+    }
+
+    #[test]
+    fn a_filter_narrows_the_advertised_tools_and_the_dispatch() {
+        let dir = std::env::temp_dir().join(format!("thegan-filter-{}", std::process::id()));
+        // Allow-list: only what is named survives.
+        let only_read = ToolRegistry::new(dir.clone())
+            .with_filter(vec!["read".into(), "grep".into()], Vec::new());
+        let mut offered = names(&only_read.specs());
+        offered.sort();
+        assert_eq!(offered, vec!["grep".to_string(), "read".to_string()]);
+        assert!(only_read.enabled("read"));
+        assert!(!only_read.enabled("bash"));
+        // A disabled tool is refused instead of executed.
+        let out = only_read.call("bash", r#"{"command":"true"}"#, &AtomicBool::new(false));
+        assert!(out.contains("switched off"), "{out}");
+
+        // Deny-list: everything except what is named.
+        let no_write = ToolRegistry::new(dir.clone())
+            .with_filter(Vec::new(), vec!["write".into(), "edit".into()]);
+        assert!(no_write.enabled("read"));
+        assert!(!no_write.enabled("write"));
+        assert!(!names(&no_write.specs()).contains(&"edit".to_string()));
+
+        // Deny wins over allow.
+        let both = ToolRegistry::new(dir.clone())
+            .with_filter(vec!["read".into(), "bash".into()], vec!["bash".into()]);
+        assert!(both.enabled("read"));
+        assert!(!both.enabled("bash"));
+
+        // A trailing wildcard reaches a family, `*` reaches everything.
+        let mcp_only =
+            ToolRegistry::new(dir.clone()).with_filter(vec!["mcp__*".into()], Vec::new());
+        assert!(mcp_only.enabled("mcp__fs__read_file"));
+        assert!(!mcp_only.enabled("read"));
+        assert!(ToolRegistry::new(dir)
+            .with_filter(vec!["*".into()], Vec::new())
+            .enabled("web_fetch"));
+    }
+
+    /// A typo must be caught before the run, not by the model discovering that
+    /// it has no tools left.
+    #[test]
+    fn unknown_filter_names_are_reported() {
+        let unknown = super::unknown_tool_names(
+            &["read".into(), "reed".into()],
+            &["mcp__x__y".into(), "web*".into()],
+        );
+        assert_eq!(unknown, vec!["reed".to_string()]);
     }
 
     #[test]

@@ -203,6 +203,14 @@ pub struct Config {
     /// Lines kept in `cost.jsonl` before the oldest move to `cost.1.jsonl`
     /// (`THEGAN_COST_MAX`).
     pub cost_max_lines: usize,
+    /// Tool names the agent may use (`THEGAN_TOOLS`, comma-separated; `--tools`
+    /// overrides). Empty means every tool the process can offer: the
+    /// built-ins, the MCP servers, `memory`, and — only where a chat exists —
+    /// `send_file`.
+    pub tools_allow: Vec<String>,
+    /// Tool names the agent must not use (`THEGAN_NO_TOOLS`; `--no-tools`).
+    /// Wins over `tools_allow`.
+    pub tools_deny: Vec<String>,
     /// Two-tier memory settings (core profile + episodic log).
     pub memory: MemoryConfig,
 }
@@ -392,6 +400,8 @@ impl Config {
             job_notify: env_bool("THEGAN_JOB_NOTIFY", true),
             daily_budget: daily_budget_from_env(),
             cost_max_lines: env_usize("THEGAN_COST_MAX", 2_000),
+            tools_allow: env_list("THEGAN_TOOLS"),
+            tools_deny: env_list("THEGAN_NO_TOOLS"),
             memory: MemoryConfig::from_env(),
         })
     }
@@ -718,6 +728,21 @@ fn env_usize(key: &str, default: usize) -> usize {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(default)
+}
+
+/// A comma-separated list setting. Empty entries are dropped, so a trailing
+/// comma, a blank value or an unset variable all mean "no filter" instead of
+/// a filter that matches no tool at all.
+fn env_list(key: &str) -> Vec<String> {
+    env::var(key)
+        .map(|v| {
+            v.split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
 }
 
 fn env_bool(key: &str, default: bool) -> bool {

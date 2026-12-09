@@ -133,10 +133,11 @@ impl Agent {
         }
     }
 
-    /// Tool schemas: the built-ins plus `memory` when it is enabled.
+    /// Tool schemas: the built-ins plus `memory` when it is enabled — and
+    /// offered only if the tool filter did not switch it off.
     fn specs(&self) -> Vec<Value> {
         let mut specs = self.tools.specs();
-        if self.memory.enabled() {
+        if self.memory.enabled() && self.tools.enabled("memory") {
             specs.push(crate::memory::tool_spec());
         }
         specs
@@ -145,6 +146,9 @@ impl Agent {
     /// Run one tool by name, routing `memory` to the memory layer.
     fn call_tool(&self, name: &str, args: &str, cancel: &AtomicBool) -> String {
         if name == "memory" {
+            if !self.tools.enabled("memory") {
+                return "error: tool 'memory' is switched off".to_string();
+            }
             return self.memory.call(args);
         }
         // Tools block the thread (sync process wait). `block_in_place` hands this
@@ -932,6 +936,8 @@ mod tests {
             job_notify: false,
             daily_budget: None,
             cost_max_lines: 1000,
+            tools_allow: Vec::new(),
+            tools_deny: Vec::new(),
             memory: MemoryConfig {
                 enabled: false,
                 log_enabled: false,
