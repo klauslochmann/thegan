@@ -364,6 +364,12 @@ fn prepare(cfg: &Config) -> Result<Agent, String> {
         None => ToolRegistry::new(jobs_root),
     }
     .with_filter(cfg.tools_allow.clone(), cfg.tools_deny.clone());
+    // Refuse a filter that leaves nothing to call, before the run starts. A
+    // wildcard that matches no tool (say `mcp__*` without MCP servers) would
+    // otherwise look exactly like a model that refuses to work.
+    if let Some(problem) = registry.filter_problem(cfg.memory.enabled.then_some("memory")) {
+        return Err(problem);
+    }
     Ok(Agent::new(cfg.clone(), registry))
 }
 

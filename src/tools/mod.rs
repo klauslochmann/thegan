@@ -150,6 +150,56 @@ impl ToolRegistry {
         allowed && !denied
     }
 
+    /// The names this registry advertises, in order.
+    pub fn names(&self) -> Vec<String> {
+        spec_names(&self.specs())
+    }
+
+    /// Every name the process *could* offer, ignoring the filter. Used to tell
+    /// a filter that narrows things from one that leaves nothing behind.
+    pub fn all_names(&self) -> Vec<String> {
+        let mut specs = self.core_specs();
+        if self.sender.is_some() {
+            specs.push(send_file::spec());
+        }
+        if let Some(pool) = &self.mcp {
+            specs.extend(pool.specs());
+        }
+        spec_names(&specs)
+    }
+
+    /// A filter that leaves nothing to call is always a mistake — the run would
+    /// start with no tool at all, and an empty value already means "no filter".
+    /// This is what catches a wildcard that matches nothing, `--tools 'mcp__*'`
+    /// on a host without MCP servers say; without it the typo looks exactly
+    /// like a model that refuses to work.
+    ///
+    /// `extra` names tools the caller adds on top of the registry, in practice
+    /// `memory`, which the agent offers itself.
+    pub fn filter_problem(&self, extra: Option<&str>) -> Option<String> {
+        if self.allow.is_empty() && self.deny.is_empty() {
+            return None;
+        }
+        if !self.names().is_empty() {
+            return None;
+        }
+        // Nothing advertised. A tool the caller adds itself still counts, so
+        // ask about that one before calling the filter a mistake.
+        if extra.is_some_and(|name| self.enabled(name)) {
+            return None;
+        }
+        let mut available = self.all_names();
+        if let Some(name) = extra {
+            available.push(name.to_string());
+        }
+        Some(format!(
+            "the tool filter leaves no tool enabled\n  allowed:   {}\n  denied:    {}\n  available: {}",
+            listed(&self.allow, "(all)"),
+            listed(&self.deny, "(none)"),
+            available.join(", ")
+        ))
+    }
+
     /// Install the channel that `send_file` uploads through. Called by the
     /// Telegram service before the agent is built; the CLI never calls it and
     /// therefore never sees the tool.
@@ -352,6 +402,23 @@ impl ToolRegistry {
         // bash keeps the tail (errors live at the bottom); the rest keep the head.
         cap(&raw, name == "bash")
     }
+}
+
+/// A list for a message, or the word for "nothing was given".
+fn listed(names: &[String], empty: &str) -> String {
+    if names.is_empty() {
+        empty.to_string()
+    } else {
+        names.join(", ")
+    }
+}
+
+/// The tool names of a list of advertised specs.
+fn spec_names(specs: &[Value]) -> Vec<String> {
+    specs
+        .iter()
+        .filter_map(|s| s["function"]["name"].as_str().map(str::to_string))
+        .collect()
 }
 
 /// Whether one advertised spec survived the registry's filter.
@@ -567,6 +634,38 @@ mod tests {
             &["mcp__x__y".into(), "web*".into()],
         );
         assert_eq!(unknown, vec!["reed".to_string()]);
+    }
+
+    /// A filter that keeps nothing must be refused before the run starts, not
+    /// discovered by a model that has no tools left to call.
+    #[test]
+    fn a_filter_that_keeps_nothing_is_reported() {
+        let dir = std::env::temp_dir().join(format!("thegan-empty-{}", std::process::id()));
+        // No filter: nothing to report.
+        assert!(ToolRegistry::new(dir.clone()).filter_problem(None).is_none());
+        // A narrow filter is fine.
+        let fine = ToolRegistry::new(dir.clone()).with_filter(vec!["read".into()], Vec::new());
+        assert!(fine.filter_problem(None).is_none());
+        assert!(fine.names().contains(&"read".to_string()));
+
+        // A wildcard that matches no tool: the exact trap a plain name check
+        // cannot see, because `*` and `?` are legal in a filter entry.
+        let broken = ToolRegistry::new(dir.clone()).with_filter(vec!["zzz*".into()], Vec::new());
+        assert!(broken.names().is_empty());
+        assert!(broken.all_names().contains(&"bash".to_string()));
+        let problem = broken.filter_problem(None).expect("a problem");
+        assert!(problem.contains("no tool enabled"), "{problem}");
+        assert!(problem.contains("zzz*"), "{problem}");
+
+        // Everything denied.
+        let denied = ToolRegistry::new(dir.clone()).with_filter(Vec::new(), vec!["*".into()]);
+        assert!(denied.filter_problem(None).is_some());
+
+        // `memory` is offered by the agent, not the registry, so the caller
+        // says whether it counts.
+        let memory = ToolRegistry::new(dir).with_filter(vec!["memory".into()], Vec::new());
+        assert!(memory.filter_problem(None).is_some());
+        assert!(memory.filter_problem(Some("memory")).is_none());
     }
 
     #[test]
