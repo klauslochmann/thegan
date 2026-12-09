@@ -27,7 +27,7 @@ use tokio::task::JoinHandle;
 
 use crate::agent::{Agent, Message, Part, Provider};
 use crate::cli::Command;
-use crate::config::Config;
+use crate::config::{turn_timeout, Config};
 use crate::memory::Memory;
 use crate::status::{distill_notice, memory_footer, merge_usage, status_footer, STOPPED};
 
@@ -1407,17 +1407,6 @@ fn new_session_reply(dropped: usize, forget: bool, distilling: bool) -> String {
     } else {
         format!("{head}; nothing to distil).")
     }
-}
-
-/// Hard cap on how long a single turn may run before it is force-stopped.
-fn turn_timeout() -> Duration {
-    Duration::from_secs(
-        std::env::var("THEGAN_TURN_TIMEOUT")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .filter(|&s| s > 0)
-            .unwrap_or(300),
-    )
 }
 
 /// Spawn a streamed model turn in the background.

@@ -49,6 +49,24 @@ pub async fn run(
         });
     }
 
+    // Like the Telegram service: a turn still running after THEGAN_TURN_TIMEOUT
+    // is stopped. Without a watcher, an autonomous run that keeps exploring has
+    // nothing to end it but the round budget — the endless loop this guards
+    // against.
+    let timed_out = Arc::new(AtomicBool::new(false));
+    {
+        let cancel = cancel.clone();
+        let timed_out = timed_out.clone();
+        let cap = crate::config::turn_timeout();
+        tokio::spawn(async move {
+            tokio::time::sleep(cap).await;
+            timed_out.store(true, Ordering::Relaxed);
+            cancel.store(true, Ordering::Relaxed);
+            crate::log::fresh_stderr_line();
+            eprintln!("[turn exceeded {}s — stopping]", cap.as_secs());
+        });
+    }
+
     let streamed = std::sync::Mutex::new(String::new());
     let result = agent
         .run_turn_stream(
@@ -85,8 +103,39 @@ pub async fn run(
     let reply = match result {
         Ok(reply) => reply,
         Err(e) => {
+            // A turn that was stopped or failed still spent money. Record it, and
+            // in JSON mode report the counters reached rather than only the error:
+            // a scripted caller cannot see the spend any other way.
+            let stats = agent.last_stats();
+            if let Some(s) = stats {
+                agent.record_turn_cost(s);
+            }
+            // "stopped by user" is what the cancel flag reports; when the clock
+            // is what stopped the turn, say so instead.
+            let reason = if timed_out.load(Ordering::Relaxed) {
+                format!(
+                    "turn exceeded {}s and was stopped",
+                    crate::config::turn_timeout().as_secs()
+                )
+            } else {
+                e.clone()
+            };
             if json_output {
-                println!("{}", event("error", json!({ "message": e })));
+                let fields = match stats {
+                    Some(s) => json!({
+                        "message": reason,
+                        "calls": s.calls,
+                        "tools": s.tools,
+                        "total_tokens": s.total_tokens,
+                        "cost_usd": s.cost_known.then_some(s.cost),
+                        "elapsed_ms": s.elapsed_ms,
+                    }),
+                    None => json!({ "message": reason }),
+                };
+                println!("{}", event("error", fields));
+            } else {
+                crate::log::fresh_stderr_line();
+                eprintln!("thegan: {reason}");
             }
             return Err(e);
         }
