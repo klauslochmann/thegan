@@ -208,7 +208,7 @@ thegan: env template written to ~/.config/thegan/env.example
 <p class="sub">Every feature earns its place. Everything else is left to the tools you already trust — Linux, systemd and plain files.</p>
 <div class="grid">
 <article class="card"><div class="ico">🦀</div><h3>100% Rust</h3><p>Only tokio, reqwest, serde and serde_json. No framework, no SDK — the Telegram Bot API and every model provider are hand-rolled.</p></article>
-<article class="card"><div class="ico">🔁</div><h3>Own agent loop</h3><p>One turn loop with sequential tool calls and a hard <code>max_turns</code> cap, ported from the Pi agent. Easy to read, easy to audit.</p></article>
+<article class="card"><div class="ico">🔁</div><h3>Own agent loop</h3><p>One turn loop with a hard <code>max_turns</code> cap, ported from the Pi agent. A batch of independent tool calls runs at the same time; results stay in call order. Easy to read, easy to audit.</p></article>
 <article class="card"><div class="ico">🌐</div><h3>Web search, built in</h3><p><code>web_search</code> and <code>web_fetch</code>: Tavily, Google Programmable Search, your own SearxNG, DuckDuckGo or Wikipedia — tried in the order you set. No extra service, and no scraping of the big engines.</p></article>
 <article class="card"><div class="ico">🧠</div><h3>File-based memory</h3><p>A curated <code>core.md</code> injected every turn plus a searchable <code>log.jsonl</code>. No database, no embeddings — just files you can <code>grep</code>.</p></article>
 <article class="card"><div class="ico">📎</div><h3>Files in, files out</h3><p>Send a photo, PDF or voice note and Thegan fetches it, saves it and drops its path into the prompt. Images go straight to a vision model — no extra service.</p></article>

@@ -84,8 +84,9 @@ helper.
   `grep-searcher`, `grep-regex`, `grep-matcher`, `globset`), so `.gitignore`,
   `--glob` and context lines work without an `rg` installed anywhere. No
   framework, no SDK.
-- **Our own agent loop**, ported from the Pi agent. One turn loop, sequential
-  tool calls, a hard `max_turns` cap.
+- **Our own agent loop**, ported from the Pi agent. One turn loop, a hard
+  `max_turns` cap, and a model that batches independent tool calls gets them
+  executed at the same time — file mutations stay ordered by call.
 - **Telegram or a local CLI.** `thegan --serve` runs the Telegram interface:
   `getUpdates` long-polling plus `sendMessage`, hand-rolled against the Bot
   API. It also **receives files**: photos, documents, voice/audio, video and
@@ -196,7 +197,9 @@ helper.
 - **System prompt shaped like Pi's.** Identity + tools + rules + working
   directory, following the structure of Pi's `system-prompt.ts` but toned for a
   chat assistant that should act on the machine rather than answer abstractly.
-  It also asks to be economical (fewest tool calls, stop once answered), stay
+  It also asks to be economical (gather what is needed, then stop) and to batch
+  independent tool calls into one message, since they run at the same time and
+  the batch costs about what its slowest call costs. It asks to stay
   on task, and — a firm guardrail — to ask before changing anything: read-only
   inspection is free, but any state change (file writes, config/service edits,
   git push) must be stated verbatim and confirmed first.

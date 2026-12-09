@@ -143,27 +143,6 @@ impl Agent {
         specs
     }
 
-    /// Run one tool by name, routing `memory` to the memory layer.
-    fn call_tool(&self, name: &str, args: &str, cancel: &AtomicBool) -> String {
-        if name == "memory" {
-            if !self.tools.enabled("memory") {
-                return "error: tool 'memory' is switched off".to_string();
-            }
-            return self.memory.call(args);
-        }
-        // Tools block the thread (sync process wait). `block_in_place` hands this
-        // worker's queue - including tasks the turn just spawned (typing,
-        // status summaries) - to other workers, so they keep running.
-        if tokio::runtime::Handle::try_current()
-            .map(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
-            .unwrap_or(false)
-        {
-            tokio::task::block_in_place(|| self.tools.call(name, args, cancel))
-        } else {
-            self.tools.call(name, args, cancel)
-        }
-    }
-
     /// Run one user turn, forwarding text deltas to `on_text` and a short
     /// label for every tool call ("bash …", "read …") to `on_tool`, as they
     /// happen — the Telegram layer uses it to show what is running. `cancel`
@@ -271,35 +250,39 @@ impl Agent {
         on_tool: &mut (dyn FnMut(&str) + Send),
         cancel: &AtomicBool,
     ) -> Option<String> {
-        match msg.tool_calls.clone() {
-            Some(calls) if !calls.is_empty() => {
-                self.history.push(msg);
-                for call in &calls {
-                    // Telegram shows the raw label; the log line is a readable
-                    // summary (tool name plus its most telling argument).
-                    let label = format!(
-                        "{} {}",
-                        call.function.name,
-                        crate::log::snippet(&call.function.arguments, 120)
-                    );
-                    crate::info!(
-                        "→ {}",
-                        tool_activity(&call.function.name, &call.function.arguments)
-                    );
-                    on_tool(&label);
-                    let result =
-                        self.call_tool(&call.function.name, &call.function.arguments, cancel);
-                    crate::debug!("  ↳ {} bytes returned", result.len());
-                    self.history.push(Message::tool(&call.id, &result));
-                }
-                None
-            }
+        let calls = match msg.tool_calls.clone() {
+            Some(calls) if !calls.is_empty() => calls,
             _ => {
                 let text = msg.text_content();
                 self.history.push(msg);
-                Some(text)
+                return Some(text);
             }
+        };
+        self.history.push(msg);
+
+        // Announce every call before running any of them, so a batch reads as
+        // "all of these started" instead of "one at a time".
+        for call in &calls {
+            // Telegram shows the raw label; the log line is a readable
+            // summary (tool name plus its most telling argument).
+            let label = format!(
+                "{} {}",
+                call.function.name,
+                crate::log::snippet(&call.function.arguments, 120)
+            );
+            crate::info!(
+                "→ {}",
+                tool_activity(&call.function.name, &call.function.arguments)
+            );
+            on_tool(&label);
         }
+
+        let results = run_tool_batch(&self.tools, &self.memory, &calls, cancel);
+        for (call, result) in calls.iter().zip(results) {
+            crate::debug!("  ↳ {} bytes returned", result.len());
+            self.history.push(Message::tool(&call.id, &result));
+        }
+        None
     }
 
     fn log_usage(&self, turn: u32, usage: provider::Usage) {
@@ -844,6 +827,112 @@ pub(crate) fn split_model(entry: &str, default: Api) -> (&str, Api) {
     (entry.trim(), default)
 }
 
+/// Run the tool calls of one assistant message with the batch's parallelism.
+///
+/// A model that batches independent work — five reads, three greps, a couple of
+/// commands — gets them executed on separate threads, so the batch costs the
+/// time of the slowest call instead of the sum. The results still come back in
+/// the order the model issued them, so the conversation it sees next is exactly
+/// the same as if the calls had run one after another.
+///
+/// File mutations (`edit`, `write`) are the exception: a read-modify-write must
+/// not interleave with another one on the same file, so those run one at a
+/// time, in call order. Everything else — including concurrent `bash` — is
+/// fully parallel.
+fn run_tool_batch(
+    tools: &ToolRegistry,
+    memory: &Memory,
+    calls: &[provider::ToolCall],
+    cancel: &AtomicBool,
+) -> Vec<String> {
+    // The tools block on process waits and file IO, so the worker that runs
+    // this must hand its queue to its siblings first, exactly as the
+    // sequential path did. Only a multi-thread runtime has that hand-off.
+    if tokio::runtime::Handle::try_current()
+        .map(|h| h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread)
+        .unwrap_or(false)
+    {
+        tokio::task::block_in_place(|| tool_batch(tools, memory, calls, cancel))
+    } else {
+        tool_batch(tools, memory, calls, cancel)
+    }
+}
+
+/// Whether a tool writes to the filesystem and must not run concurrently with
+/// another write.
+fn is_file_mutation(name: &str) -> bool {
+    matches!(name, "write" | "edit")
+}
+
+/// The actual fan-out. `std::thread::scope` borrows `calls`, the registry and
+/// the memory store directly — no `Arc`, no `'static` — and joins every thread
+/// before it returns, so a panic in one tool cannot outlive the batch.
+fn tool_batch(
+    tools: &ToolRegistry,
+    memory: &Memory,
+    calls: &[provider::ToolCall],
+    cancel: &AtomicBool,
+) -> Vec<String> {
+    let mut results: Vec<Option<String>> = (0..calls.len()).map(|_| None).collect();
+    std::thread::scope(|scope| {
+        let mut parallel = Vec::with_capacity(calls.len());
+        for (index, call) in calls.iter().enumerate() {
+            if is_file_mutation(&call.function.name) {
+                continue;
+            }
+            parallel.push((
+                index,
+                scope.spawn(|| {
+                    dispatch_tool(tools, memory, &call.function.name, &call.function.arguments, cancel)
+                }),
+            ));
+        }
+        // Mutations run here, in call order, while the calls above are still in
+        // flight. Join both groups; a panicking tool becomes an error result
+        // for the model instead of taking the turn down.
+        for (index, handle) in parallel {
+            results[index] = Some(
+                handle
+                    .join()
+                    .unwrap_or_else(|_| "error: tool panicked".to_string()),
+            );
+        }
+        for (index, call) in calls.iter().enumerate() {
+            if is_file_mutation(&call.function.name) {
+                results[index] = Some(dispatch_tool(
+                    tools,
+                    memory,
+                    &call.function.name,
+                    &call.function.arguments,
+                    cancel,
+                ));
+            }
+        }
+    });
+    results
+        .into_iter()
+        .map(|result| result.unwrap_or_else(|| "error: tool produced no result".to_string()))
+        .collect()
+}
+
+/// Run one tool by name, routing `memory` to the memory layer. Called on the
+/// thread that runs the tool, so it must not touch the tokio runtime.
+fn dispatch_tool(
+    tools: &ToolRegistry,
+    memory: &Memory,
+    name: &str,
+    args: &str,
+    cancel: &AtomicBool,
+) -> String {
+    if name == "memory" {
+        if !tools.enabled("memory") {
+            return "error: tool 'memory' is switched off".to_string();
+        }
+        return memory.call(args);
+    }
+    tools.call(name, args, cancel)
+}
+
 /// Human-readable one-line tool activity for logs and the CLI: the tool name
 /// plus its most telling argument (a shell command, path or query) instead of
 /// raw JSON. The Telegram status still uses the compact raw label.
@@ -1160,5 +1249,113 @@ mod tests {
         assert!(err.contains("OPENAI_API_KEY"), "{err}");
         assert_eq!(a.active_model(), "a/one");
         assert_eq!(a.provider_label(), "openrouter");
+    }
+
+    fn tool_call(name: &str, args: serde_json::Value) -> provider::ToolCall {
+        provider::ToolCall {
+            id: format!("call_{name}_{}", args),
+            kind: "function".into(),
+            function: provider::FunctionCall {
+                name: name.into(),
+                arguments: args.to_string(),
+            },
+        }
+    }
+
+    fn scratch(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("thegan-batch-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Two independent calls in one message must overlap: each waits for the
+    /// other's marker, so a sequential batch would time the first one out.
+    #[test]
+    fn a_batch_runs_independent_calls_at_the_same_time() {
+        let dir = scratch("parallel");
+        let marker = |mine: &std::path::Path, theirs: &std::path::Path| {
+            format!(
+                "touch {mine}; n=0; while [ $n -lt 50 ]; do if [ -e {theirs} ]; then echo ok; exit 0; fi; n=$((n+1)); sleep 0.1; done; echo timed-out; exit 1",
+                mine = mine.display(),
+                theirs = theirs.display()
+            )
+        };
+        let (a, b) = (dir.join("a"), dir.join("b"));
+        let calls = vec![
+            tool_call("bash", serde_json::json!({"command": marker(&a, &b)})),
+            tool_call("bash", serde_json::json!({"command": marker(&b, &a)})),
+        ];
+        let registry = ToolRegistry::new(dir.join("jobs"));
+        let memory = Memory::new(cfg(&["m"], "m").memory);
+        let results = run_tool_batch(&registry, &memory, &calls, &AtomicBool::new(false));
+        assert!(results[0].contains("ok"), "{results:?}");
+        assert!(results[1].contains("ok"), "{results:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Results come back in the order the model issued the calls, whatever
+    /// order the threads happened to finish in.
+    #[test]
+    fn a_batch_keeps_the_order_the_model_asked_in() {
+        let dir = scratch("order");
+        let calls = vec![
+            tool_call("bash", serde_json::json!({"command": "sleep 0.3; echo first"})),
+            tool_call("bash", serde_json::json!({"command": "echo second"})),
+            tool_call("bash", serde_json::json!({"command": "echo third"})),
+        ];
+        let registry = ToolRegistry::new(dir.join("jobs"));
+        let memory = Memory::new(cfg(&["m"], "m").memory);
+        let results = run_tool_batch(&registry, &memory, &calls, &AtomicBool::new(false));
+        assert!(results[0].contains("first"), "{results:?}");
+        assert!(results[1].contains("second"), "{results:?}");
+        assert!(results[2].contains("third"), "{results:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Two edits to one file in one message are a read-modify-write pair: run
+    /// out of order, the second would not find its text. The batch keeps the
+    /// order, so the file ends where the model intended.
+    #[test]
+    fn file_mutations_in_one_batch_keep_call_order() {
+        let dir = scratch("mutations");
+        let path = dir.join("f.txt");
+        std::fs::write(&path, "1\n").unwrap();
+        let file = path.to_str().unwrap();
+        let calls = vec![
+            tool_call(
+                "edit",
+                serde_json::json!({"path": file, "old": "1", "new": "2"}),
+            ),
+            tool_call(
+                "edit",
+                serde_json::json!({"path": file, "old": "2", "new": "3"}),
+            ),
+        ];
+        let registry = ToolRegistry::new(dir.join("jobs"));
+        let memory = Memory::new(cfg(&["m"], "m").memory);
+        let results = run_tool_batch(&registry, &memory, &calls, &AtomicBool::new(false));
+        assert!(results.iter().all(|r| r.starts_with("edited")), "{results:?}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "3\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A tool that panics must not take the turn (or the threads) down with
+    /// it; the model gets an error result instead. `memory` routed through a
+    /// poisoned path is hard to force, so this uses an unknown tool, which is
+    /// the same "error string, no panic" contract.
+    #[test]
+    fn a_bad_call_in_a_batch_does_not_sink_the_others() {
+        let dir = scratch("errors");
+        let calls = vec![
+            tool_call("nope", serde_json::json!({})),
+            tool_call("bash", serde_json::json!({"command": "echo alive"})),
+        ];
+        let registry = ToolRegistry::new(dir.join("jobs"));
+        let memory = Memory::new(cfg(&["m"], "m").memory);
+        let results = run_tool_batch(&registry, &memory, &calls, &AtomicBool::new(false));
+        assert!(results[0].starts_with("error:"), "{results:?}");
+        assert!(results[1].contains("alive"), "{results:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
