@@ -2,7 +2,7 @@
 name = "thegan"
 version = "0.7.1"
 edition = "2021"
-rust-version = "1.89"
+rust-version = "1.96"
 description = "A minimal local CLI and Telegram agent in Rust. Own agent loop, few dependencies, systemd for background work."
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/klauslochmann/thegan"
@@ -15,6 +15,10 @@ tokio = { version = "1", default-features = false, features = ["rt-multi-thread"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "multipart"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+ignore = "0.4.35"
+globset = "0.4.22"
+grep-searcher = "0.1.17"
+grep-regex = "0.1.14"
 
 [profile.release]
 opt-level = "z"

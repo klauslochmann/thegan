@@ -293,7 +293,6 @@ async fn run() -> Result<(), String> {
             );
             println!("  memory:   {}", cfg.memory.dir.display());
             println!("  tools:    {}", tool_filter_summary(&cfg));
-            println!("  grep:     {}", tools::grep::backend());
         }
         _ => unreachable!("mode validated while parsing"),
     }

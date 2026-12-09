@@ -79,8 +79,11 @@ helper.
 
 ## Design goals
 
-- **100% Rust, almost no dependencies.** Only `tokio`, `reqwest`, `serde` and
-  `serde_json`. No framework, no SDK.
+- **100% Rust, deliberately few dependencies.** `tokio`, `reqwest`, `serde`,
+  `serde_json` — and, for the `grep` tool only, ripgrep's own engine (`ignore`,
+  `grep-searcher`, `grep-regex`, `grep-matcher`, `globset`), so `.gitignore`,
+  `--glob` and context lines work without an `rg` installed anywhere. No
+  framework, no SDK.
 - **Our own agent loop**, ported from the Pi agent. One turn loop, sequential
   tool calls, a hard `max_turns` cap.
 - **Telegram or a local CLI.** `thegan --serve` runs the Telegram interface:
@@ -93,7 +96,11 @@ helper.
   model rejects image input, the turn is retried once without the images.
   A bare `thegan` starts the local CLI instead: stdin/stdout, no bot token, no
   chat ID, no Telegram connection.
-- **No tool permission layer.** Every tool is always enabled, but only the chat
+- **No tool permission layer, but a tool filter.** Every tool is enabled unless
+  `THEGAN_TOOLS`/`--tools` narrows the set (`THEGAN_NO_TOOLS`/`--no-tools`
+  removes; a trailing `*` matches a family) — and a filter that would leave no
+  tool at all is refused before the run, instead of looking like a model that
+  refuses to work. Only the chat
   in `THEGAN_CHAT` may talk to the Telegram bot (service startup fails if it is
   missing or malformed; `THEGAN_ALLOW_ANY=1` opts out). Stale Telegram messages
   (`THEGAN_MAX_AGE`) are dropped. The local CLI is available to whoever can run
@@ -276,7 +283,6 @@ environment win; `THEGAN_ENV_FILE` points at a different file.
 | `THEGAN_COST_MAX` | no | `2000` (lines in `cost.jsonl` before the oldest move to `cost.1.jsonl`) |
 | `THEGAN_TOOLS` | no | — (comma-separated allow-list of tool names; unset means every tool, and a trailing `*` matches a family such as `mcp__*`) |
 | `THEGAN_NO_TOOLS` | no | — (comma-separated deny-list, applied after `THEGAN_TOOLS`; `--no-tools` overrides it) |
-| `THEGAN_RG` | no | — (ripgrep for the `grep` tool; unset searches `PATH` and a few well-known locations, including the copy Pi installs. Without ripgrep `grep` falls back to a built-in substring scanner and says so in its output) |
 | `THEGAN_PRICE_IN` | no | — (USD per 1M prompt tokens; fallback only) |
 | `THEGAN_PRICE_OUT` | no | — (USD per 1M completion tokens; fallback only) |
 | `THEGAN_VISION` | no | `on` (`off` never inlines images; only the saved path is sent) |

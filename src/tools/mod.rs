@@ -10,7 +10,7 @@
 
 mod bash;
 mod edit;
-pub(crate) mod grep;
+mod grep;
 pub(crate) mod mcp;
 mod read;
 mod send_file;
