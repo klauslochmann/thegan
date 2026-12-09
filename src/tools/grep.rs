@@ -85,7 +85,33 @@ fn search(args: &Value, pattern: &str) -> Result<String, String> {
         error_count: 0,
     };
 
-    if is_dir {
+    // A strict run hands the exact files to search; there is no walk, so the
+    // rest of the tree is never opened. `_files` is set by the registry, not by
+    // the model, and is an absolute-path list already confined to the review.
+    let explicit: Option<Vec<PathBuf>> =
+        args.get("_files").and_then(Value::as_array).map(|files| {
+            files
+                .iter()
+                .filter_map(Value::as_str)
+                .map(PathBuf::from)
+                .collect()
+        });
+
+    if let Some(files) = explicit {
+        for file in files {
+            if run.stop {
+                break;
+            }
+            // The glob filter still applies inside the list.
+            if overrides
+                .as_ref()
+                .is_some_and(|o| o.matched(&file, false).is_ignore())
+            {
+                continue;
+            }
+            run.file(&mut searcher, &matcher, &file);
+        }
+    } else if is_dir {
         let mut walk = WalkBuilder::new(&root);
         // Pi passes --hidden, so hidden files are searched; .gitignore stays in
         // force. One thread keeps the output order stable for the same tree.

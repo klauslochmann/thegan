@@ -1,7 +1,12 @@
 //! Tool registry. Every tool is enabled unless a filter says otherwise — thegan
 //! has no permission layer, but `THEGAN_TOOLS`/`--tools` and
 //! `THEGAN_NO_TOOLS`/`--no-tools` narrow the advertised set (a headless review
-//! run wants `read`, `grep` and `bash`, not `write`).
+//! run wants `read`, `grep`, `list` and `bash`, not `write`).
+//!
+//! A root ([`ToolRegistry::with_root`]) confines the read-only tools to a tree,
+//! and a file list ([`ToolRegistry::with_files`]) confines them further to
+//! exactly the named files — the strict mode a review runs in when it was
+//! handed a file list and must not look past it.
 //!
 //! One exception is not a filter either, it is a capability: `send_file` exists
 //! only where a chat does. The serving channel installs a
@@ -122,6 +127,12 @@ pub struct ToolRegistry {
     /// default — means the process's working directory, which is what a CLI
     /// wants; a host that reviews a tree somewhere else sets it.
     root: Option<std::path::PathBuf>,
+    /// The exact files a strict run may look at. `None` — the default — means
+    /// the whole root; `Some` confines `read`, `grep` and `list` to these
+    /// paths: a `read` of anything else is refused, `grep` searches only them,
+    /// and `list` shows only them. A host that hands the model a file list and
+    /// wants it held to that list sets this.
+    files: Option<Vec<std::path::PathBuf>>,
     /// How to reach the chat, installed by the serving channel. `None` in the
     /// local CLI: there is no chat, so `send_file` is not offered at all
     /// instead of failing at call time.
@@ -163,6 +174,7 @@ impl ToolRegistry {
             #[cfg(feature = "mcp")]
             mcp,
             root: None,
+            files: None,
             sender: None,
             custom: Vec::new(),
         }
@@ -255,6 +267,25 @@ impl ToolRegistry {
     /// can reach are those under this root.
     pub fn with_root(mut self, root: impl Into<std::path::PathBuf>) -> Self {
         self.root = Some(root.into());
+        self
+    }
+
+    /// Confine the read-only tools to exactly these files. A path that is not
+    /// one of them is refused, `grep` searches only them, and `list` shows only
+    /// them — nothing else under the root can be reached. Paths may be relative
+    /// to the root ([`with_root`](Self::with_root)) or absolute; a relative one
+    /// is resolved against the root the same way a `path` argument is.
+    ///
+    /// This is the strict mode: the run is handed a file list, and the tools
+    /// are held to it instead of to the whole tree. With a root and a filter
+    /// that offers only the read-only tools, the model sees the files it was
+    /// given and nothing more.
+    pub fn with_files<I, P>(mut self, files: I) -> Self
+    where
+        I: IntoIterator<Item = P>,
+        P: Into<std::path::PathBuf>,
+    {
+        self.files = Some(files.into_iter().map(Into::into).collect());
         self
     }
 
@@ -479,12 +510,9 @@ impl ToolRegistry {
             Ok(v) => v,
             Err(e) => return format!("error: invalid JSON arguments: {e}"),
         };
-        let value = match &self.root {
-            Some(root) => match rooted(root, name, value) {
-                Ok(v) => v,
-                Err(e) => return e,
-            },
-            None => value,
+        let value = match self.confine(name, value) {
+            Ok(v) => v,
+            Err(e) => return e,
         };
         // A host tool is dispatched before the built-ins: it was added
         // deliberately, and its name is not one the binary would answer.
@@ -520,57 +548,114 @@ impl ToolRegistry {
         // bash keeps the tail (errors live at the bottom); the rest keep the head.
         cap(&raw, name == "bash")
     }
+
+    /// Resolve a `path` argument of `read`/`grep`/`list` against the root and,
+    /// when a file list is set, confine the call to exactly those files. This
+    /// is the sandbox: a path that resolves outside the root — by being
+    /// absolute, by climbing with `..`, or by a symlink — is refused, so a run
+    /// cannot wander into `.git`, a sibling worktree or the user's home. With a
+    /// file list the scope is narrower still: a `read` of a file that is not on
+    /// the list is refused, and `grep` and `list` are handed the listed files
+    /// under the requested path, so they never see the rest of the tree.
+    ///
+    /// A `grep` or `list` with no path uses the root; a `read` with no path is
+    /// left as it is, so the tool reports the missing argument instead of
+    /// reading a directory. Tools other than these three are untouched.
+    fn confine(&self, tool: &str, mut args: Value) -> Result<Value, String> {
+        if !matches!(tool, "read" | "grep" | "list") {
+            return Ok(args);
+        }
+        let Some(root) = &self.root else {
+            return Ok(args);
+        };
+        // A root that does not exist yet cannot be canonicalized; fall back to
+        // the path as given, and resolve the argument against it either way.
+        let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+        let current = args.get("path").and_then(Value::as_str);
+        let resolved = match current {
+            Some(path) if !path.is_empty() && path != "." => {
+                let path = std::path::Path::new(path);
+                let joined = if path.is_absolute() {
+                    path.to_path_buf()
+                } else {
+                    root.join(path)
+                };
+                // Resolve `.`, `..` and symlinks before the containment check,
+                // so the check sees where the path really points. A path that
+                // cannot be resolved is refused rather than passed through.
+                let canon = joined
+                    .canonicalize()
+                    .map_err(|e| format!("error: {} cannot be resolved: {e}", joined.display()))?;
+                if !canon.starts_with(&root) {
+                    return Err(format!(
+                        "error: {} is outside the reviewed tree {}",
+                        canon.display(),
+                        root.display()
+                    ));
+                }
+                canon
+            }
+            Some(_) => root.clone(),
+            None if tool == "grep" || tool == "list" => root.clone(),
+            None => return Ok(args),
+        };
+
+        let Some(files) = &self.files else {
+            set_path(&mut args, &resolved);
+            return Ok(args);
+        };
+
+        // Strict mode: the listed files are the whole scope. Resolve each the
+        // same way a `path` argument is, so a relative entry is read against
+        // the root.
+        let files: Vec<std::path::PathBuf> = files
+            .iter()
+            .map(|file| {
+                let joined = if file.is_absolute() {
+                    file.clone()
+                } else {
+                    root.join(file)
+                };
+                joined.canonicalize().unwrap_or(joined)
+            })
+            .collect();
+        match tool {
+            "read" => {
+                if !files.iter().any(|file| file == &resolved) {
+                    return Err(format!(
+                        "error: {} is not one of the files under review",
+                        resolved.display()
+                    ));
+                }
+                set_path(&mut args, &resolved);
+            }
+            // `grep` and `list` are handed the listed files at or under the
+            // requested path; they never read the directory, so nothing else
+            // under it can show up. An empty list means nothing is in scope.
+            _ => {
+                let scope: Vec<String> = files
+                    .iter()
+                    .filter(|file| resolved == **file || file.starts_with(&resolved))
+                    .map(|file| file.to_string_lossy().into_owned())
+                    .collect();
+                set_path(&mut args, &resolved);
+                if let Some(object) = args.as_object_mut() {
+                    object.insert("_files".into(), json!(scope));
+                }
+            }
+        }
+        Ok(args)
+    }
 }
 
-/// Confine a `path` argument of `read`/`grep`/`list` to `root`, and rewrite it
-/// so the tool looks there. This is the sandbox: a path that resolves outside
-/// the root — by being absolute, by climbing with `..`, or by a symlink — is
-/// refused, so a review cannot wander into `.git`, a sibling worktree or the
-/// user's home. A `grep` or `list` with no path uses the root; a `read` with no
-/// path is left as it is, so the tool reports the missing argument instead of
-/// reading a directory.
-fn rooted(root: &std::path::Path, tool: &str, mut args: Value) -> Result<Value, String> {
-    if !matches!(tool, "read" | "grep" | "list") {
-        return Ok(args);
-    }
-    // A root that does not exist yet cannot be canonicalized; fall back to the
-    // path as given, and resolve the argument against it either way.
-    let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
-    let current = args.get("path").and_then(Value::as_str);
-    let resolved = match current {
-        Some(path) if !path.is_empty() && path != "." => {
-            let path = std::path::Path::new(path);
-            let joined = if path.is_absolute() {
-                path.to_path_buf()
-            } else {
-                root.join(path)
-            };
-            // Resolve `.`, `..` and symlinks before the containment check, so
-            // the check sees where the path really points. A path that cannot
-            // be resolved is refused rather than passed through.
-            let canon = joined
-                .canonicalize()
-                .map_err(|e| format!("error: {} cannot be resolved: {e}", joined.display()))?;
-            if !canon.starts_with(&root) {
-                return Err(format!(
-                    "error: {} is outside the reviewed tree {}",
-                    canon.display(),
-                    root.display()
-                ));
-            }
-            canon
-        }
-        Some(_) => root.clone(),
-        None if tool == "grep" || tool == "list" => root.clone(),
-        None => return Ok(args),
-    };
+/// Point a tool's `path` argument at a resolved path.
+fn set_path(args: &mut Value, path: &std::path::Path) {
     if let Some(object) = args.as_object_mut() {
         object.insert(
             "path".into(),
-            Value::String(resolved.to_string_lossy().into_owned()),
+            Value::String(path.to_string_lossy().into_owned()),
         );
     }
-    Ok(args)
 }
 
 /// A list for a message, or the word for "nothing was given".
@@ -740,6 +825,39 @@ mod tests {
             "{list_refused}"
         );
         assert_eq!(registry.call("list", r#"{"path":"src"}"#, &cancel), "a.rs");
+    }
+
+    #[test]
+    fn a_file_list_confines_the_read_only_tools() {
+        let base = std::env::temp_dir().join(format!("thegan-strict-{}", std::process::id()));
+        let root = base.join("root");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src").join("a.rs"), "fn a() {}\n").unwrap();
+        std::fs::write(root.join("src").join("b.rs"), "fn b() {}\n").unwrap();
+        std::fs::write(root.join("secret.rs"), "hidden\n").unwrap();
+
+        // Only `src/a.rs` is under review.
+        let registry = ToolRegistry::read_only(&root).with_files(["src/a.rs"]);
+        let cancel = AtomicBool::new(false);
+        // The listed file reads.
+        let ok = registry.call("read", r#"{"path":"src/a.rs"}"#, &cancel);
+        assert!(!ok.starts_with("error"), "{ok}");
+        // A file under the root but not on the list does not.
+        let refused = registry.call("read", r#"{"path":"src/b.rs"}"#, &cancel);
+        assert!(
+            refused.contains("not one of the files under review"),
+            "{refused}"
+        );
+        // `grep` searches only the listed file.
+        let hits = registry.call("grep", r#"{"pattern":"fn"}"#, &cancel);
+        assert!(hits.contains("a.rs"), "{hits}");
+        assert!(!hits.contains("b.rs"), "{hits}");
+        assert!(!hits.contains("secret"), "{hits}");
+        // `list` shows only the listed file, and the directory that holds it.
+        assert_eq!(registry.call("list", "{}", &cancel), "src/");
+        assert_eq!(registry.call("list", r#"{"path":"src"}"#, &cancel), "a.rs");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
