@@ -11,6 +11,7 @@
 mod bash;
 mod edit;
 mod grep;
+mod list;
 #[cfg(feature = "mcp")]
 pub(crate) mod mcp;
 mod read;
@@ -64,6 +65,7 @@ pub const BUILTIN_NAMES: &[&str] = &[
     "write",
     "edit",
     "grep",
+    "list",
     "web_search",
     "web_fetch",
     "send_file",
@@ -256,14 +258,17 @@ impl ToolRegistry {
         self
     }
 
-    /// A registry that can only read: `read` and `grep`, both confined to
-    /// `root`, and nothing else offered. No path can leave the root — not by
+    /// A registry that can only read: `read`, `grep` and `list`, all confined
+    /// to `root`, and nothing else offered. No path can leave the root — not by
     /// being absolute, not with `..`, not through a symlink — so a run that has
     /// a root cannot wander into `.git`, a sibling checkout or the user's home.
     /// This is the mode a review runs in.
     pub fn read_only(root: impl Into<std::path::PathBuf>) -> Self {
         Self::default()
-            .with_filter(vec!["read".into(), "grep".into()], Vec::new())
+            .with_filter(
+                vec!["read".into(), "grep".into(), "list".into()],
+                Vec::new(),
+            )
             .with_root(root)
     }
 
@@ -409,6 +414,20 @@ impl ToolRegistry {
             json!({
                 "type": "function",
                 "function": {
+                    "name": "list",
+                    "description": "List the entries of one directory, like `ls`. A directory ends with '/'; entries are sorted and the output is capped. Use it to see what a directory holds before reading a file.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "path": { "type": "string", "description": "Directory to list (default: the working root)" },
+                            "limit": { "type": "integer", "description": "Maximum entries to return (default: 200)" }
+                        }
+                    }
+                }
+            }),
+            json!({
+                "type": "function",
+                "function": {
                     "name": "web_search",
                     "description": "Search the web and return a short list of titles, URLs and snippets. Tries the configured backends in order (THEGAN_SEARCH_BACKENDS: Tavily, SearxNG, DuckDuckGo, Wikipedia) and uses the first that yields results. Follow up with web_fetch to read a promising result.",
                     "parameters": {
@@ -479,6 +498,7 @@ impl ToolRegistry {
             "write" => write::run(&value),
             "edit" => edit::run(&value),
             "grep" => grep::run(&value),
+            "list" => list::run(&value),
             "web_search" => web::search(&value),
             "web_fetch" => web::fetch(&value),
             "send_file" => send_file::run(&value, self.sender.as_deref()),
@@ -502,14 +522,15 @@ impl ToolRegistry {
     }
 }
 
-/// Confine a `path` argument of `read`/`grep` to `root`, and rewrite it so the
-/// tool looks there. This is the sandbox: a path that resolves outside the root
-/// — by being absolute, by climbing with `..`, or by a symlink — is refused, so
-/// a review cannot wander into `.git`, a sibling worktree or the user's home.
-/// A `grep` with no path searches the root; a `read` with no path is left as it
-/// is, so the tool reports the missing argument instead of reading a directory.
+/// Confine a `path` argument of `read`/`grep`/`list` to `root`, and rewrite it
+/// so the tool looks there. This is the sandbox: a path that resolves outside
+/// the root — by being absolute, by climbing with `..`, or by a symlink — is
+/// refused, so a review cannot wander into `.git`, a sibling worktree or the
+/// user's home. A `grep` or `list` with no path uses the root; a `read` with no
+/// path is left as it is, so the tool reports the missing argument instead of
+/// reading a directory.
 fn rooted(root: &std::path::Path, tool: &str, mut args: Value) -> Result<Value, String> {
-    if !matches!(tool, "read" | "grep") {
+    if !matches!(tool, "read" | "grep" | "list") {
         return Ok(args);
     }
     // A root that does not exist yet cannot be canonicalized; fall back to the
@@ -540,7 +561,7 @@ fn rooted(root: &std::path::Path, tool: &str, mut args: Value) -> Result<Value, 
             canon
         }
         Some(_) => root.clone(),
-        None if tool == "grep" => root.clone(),
+        None if tool == "grep" || tool == "list" => root.clone(),
         None => return Ok(args),
     };
     if let Some(object) = args.as_object_mut() {
@@ -710,6 +731,15 @@ mod tests {
             grep_refused.contains("outside the reviewed tree"),
             "{grep_refused}"
         );
+        // `list` is offered with the other two, and held to the same root.
+        assert!(registry.names().contains(&"list".to_string()));
+        let list_arg = json!({ "path": outside.to_string_lossy() }).to_string();
+        let list_refused = registry.call("list", &list_arg, &cancel);
+        assert!(
+            list_refused.contains("outside the reviewed tree"),
+            "{list_refused}"
+        );
+        assert_eq!(registry.call("list", r#"{"path":"src"}"#, &cancel), "a.rs");
     }
 
     #[test]
@@ -868,7 +898,9 @@ mod tests {
     fn a_filter_that_keeps_nothing_is_reported() {
         let dir = std::env::temp_dir().join(format!("thegan-empty-{}", std::process::id()));
         // No filter: nothing to report.
-        assert!(ToolRegistry::new(dir.clone()).filter_problem(None).is_none());
+        assert!(ToolRegistry::new(dir.clone())
+            .filter_problem(None)
+            .is_none());
         // A narrow filter is fine.
         let fine = ToolRegistry::new(dir.clone()).with_filter(vec!["read".into()], Vec::new());
         assert!(fine.filter_problem(None).is_none());
