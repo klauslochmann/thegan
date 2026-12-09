@@ -245,8 +245,9 @@ tools); each vendor's request, response and streaming format is translated in
 `src/agent/provider/`. Tool calling, streamed provider handling and the status
 footer behave the same for all four. Endpoints can be pointed at a proxy or a mock with
 `THEGAN_OPENROUTER_URL`, `THEGAN_OPENAI_URL`, `THEGAN_ANTHROPIC_URL` or
-`THEGAN_GOOGLE_URL`; Anthropic's required `max_tokens` is `THEGAN_MAX_TOKENS`
-(default 4096).
+`THEGAN_GOOGLE_URL`; every backend asks for an output ceiling of
+`THEGAN_MAX_TOKENS` (default 32000 — generous, because a reasoning model's
+hidden tokens count against it too).
 
 ## Configuration (environment)
 
@@ -267,7 +268,7 @@ environment win; `THEGAN_ENV_FILE` points at a different file.
 | `GOOGLE_API_KEY` / `GEMINI_API_KEY` | yes for `google` | — |
 | `THEGAN_MODEL` | no | `deepseek/deepseek-v4.1-flash` |
 | `THEGAN_MODELS` | no | — (comma-separated `[provider:]model` entries offered by `/model`; unset means just `THEGAN_MODEL`) |
-| `THEGAN_MAX_TOKENS` | no | `4096` (Anthropic requires it; Gemini uses it when set) |
+| `THEGAN_MAX_TOKENS` | no | `32000` (the output ceiling every backend asks for; generous because reasoning tokens count against it) |
 | `THEGAN_REASONING` | no | — (`off` asks a reasoning model to omit reasoning tokens; unset leaves the provider default) |
 | `THEGAN_REASONING_EFFORT` | no | — (the effort to ask for, translated per backend: OpenRouter `reasoning.effort`, OpenAI `reasoning_effort`) |
 | `THEGAN_ENDPOINT` | no | — (generic endpoint override for every provider; a provider's own `THEGAN_*_URL` wins) |

@@ -73,6 +73,37 @@ fn retry_base_ms() -> u64 {
     env_u64("THEGAN_RETRY_BASE_MS", 1_000)
 }
 
+/// The output ceiling asked of every provider, in tokens
+/// (`THEGAN_MAX_TOKENS`).
+///
+/// A reasoning model spends part of its output budget on tokens nobody sees,
+/// and both parts count against the same ceiling. Ask for too little and the
+/// model can end the stream with `finish_reason: length` and no content at all:
+/// the thinking used the room the answer needed. The default is therefore
+/// generous. Set the variable lower for a model whose own output maximum is
+/// smaller; Thegan drops the ceiling by itself if a provider refuses it, and
+/// raises it once if a reply is cut off with nothing in it.
+pub const MAX_TOKENS_ENV: &str = "THEGAN_MAX_TOKENS";
+
+/// Generous, because the reasoning tokens count against it too.
+const DEFAULT_MAX_TOKENS: u64 = 32_000;
+
+/// The most `grow_output_limit` will ask for: one doubling past the default,
+/// and no further. Past this the request is likelier to be refused (over the
+/// model's output maximum, or past the context window) than to succeed.
+const MAX_TOKENS_CEILING: u64 = 64_000;
+
+/// The ceiling `THEGAN_MAX_TOKENS` asks for.
+fn max_tokens() -> u64 {
+    env_u64(MAX_TOKENS_ENV, DEFAULT_MAX_TOKENS).max(1)
+}
+
+/// The ceiling to ask for after a reply was cut off with nothing in it: double,
+/// but never past [`MAX_TOKENS_CEILING`]. A value that cannot grow says so.
+fn grown_max_tokens(current: u64) -> u64 {
+    current.saturating_mul(2).min(MAX_TOKENS_CEILING)
+}
+
 /// The delay before retry `attempt` (1-based), growing exponentially and capped.
 ///
 /// Attempt `i` waits `base * 2^(i-1)` — base is `THEGAN_RETRY_BASE_MS` (1 s) —
@@ -204,6 +235,16 @@ fn set_parameter_filter_off(body: &mut Value) {
     }
 }
 
+/// Remove the explicit output ceiling from a body that was built with one, so
+/// the retry asks for the provider's own default instead. Both spellings are
+/// removed: OpenRouter and OpenAI differ on the field name.
+fn drop_output_cap(body: &mut Value) {
+    if let Some(obj) = body.as_object_mut() {
+        obj.remove("max_tokens");
+        obj.remove("max_completion_tokens");
+    }
+}
+
 /// The provider-specific endpoint variables, one per backend. Public with
 /// [`Api::url_env`] so a host that keeps its own configuration can name them.
 pub const OPENROUTER_URL_ENV: &str = "THEGAN_OPENROUTER_URL";
@@ -282,7 +323,34 @@ fn env_flag(value: &str) -> bool {
 /// A 4xx (other than 408/429) is the caller's fault — do not retry it. HTTP
 /// failures are formatted `"<provider> <status>: …"`; anything else is treated
 /// as transient (network, stall, truncated stream).
+/// Whether a failure is a reply that ran into the output ceiling without
+/// producing anything: `finish_reason: length`, no content, no tool call.
+///
+/// Not transient — the same request meets the same ceiling — so it is never
+/// retried as a transport failure. It gets exactly one more try, with more room
+/// (`Backend::grow_output_limit`), and then it is a real error.
+fn is_output_limit(err: &str) -> bool {
+    err.starts_with("model hit its output limit")
+}
+
+/// Whether a rejection is the provider refusing the explicit output ceiling:
+/// it is past the model's maximum, past the context window once the input is
+/// counted, or past what the balance can cover. Matched on the body, because
+/// OpenRouter reports all three as a plain 400 or 402.
+fn output_cap_rejected(status: u16, body: &str) -> bool {
+    if status != 400 && status != 402 {
+        return false;
+    }
+    let body = body.to_ascii_lowercase();
+    body.contains("max_tokens")
+        || body.contains("max_completion_tokens")
+        || body.contains("maxoutputtokens")
+}
+
 fn is_retryable(err: &str) -> bool {
+    if is_output_limit(err) {
+        return false;
+    }
     let rest = err.split_once(' ').map(|(_, r)| r).unwrap_or(err);
     let code: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
     match code.parse::<u16>() {
@@ -724,6 +792,20 @@ pub trait Backend: Send + Sync {
     fn body(&self, messages: &[Message], tools: &[Value], stream: bool) -> Value;
     /// Parse a non-streaming response.
     fn parse(&self, v: Value) -> Result<(Message, Usage), String>;
+    /// Raise the output ceiling after a reply was cut off with nothing in it,
+    /// and say whether it moved.
+    ///
+    /// A reply that spent the whole ceiling on reasoning is worth exactly one
+    /// more try with more room — but only if there *is* more room. A backend
+    /// that cannot say yes must not be repeated, or the same cut-off reply
+    /// arrives again. Defaults to `false` for a backend that sets no ceiling of
+    /// its own.
+    fn grow_output_limit(&self) -> bool {
+        false
+    }
+    /// Drop the explicit output ceiling: the provider refused it. Remembered by
+    /// the backend, so the next request does not repeat the refusal.
+    fn refuse_output_cap(&self) {}
     /// Fold one SSE `data:` payload into the streaming state.
     fn stream_event(
         &self,
@@ -974,6 +1056,15 @@ impl Provider {
         backoff(self.retry_base_ms.unwrap_or_else(retry_base_ms), attempt)
     }
 
+    /// Raise the backend's output ceiling, if it has one to raise. `false` for a
+    /// caller-supplied transport, which owns its own policy.
+    fn grow_output_limit(&self) -> bool {
+        let Inner::Http { backend, .. } = &self.inner else {
+            return false;
+        };
+        backend.grow_output_limit()
+    }
+
     /// The request builder with credentials and configured headers attached.
     /// The configured ones come last: an explicit `Authorization` must win over
     /// the backend's own bearer token.
@@ -1025,6 +1116,7 @@ impl Provider {
     ) -> Result<(Message, Usage), String> {
         let attempts = self.attempts();
         let mut last = String::new();
+        let mut grew = false;
         for i in 1..=attempts {
             match self.complete_once(messages, tools).await {
                 Ok((message, usage)) => {
@@ -1033,6 +1125,16 @@ impl Provider {
                 }
                 Err(e) => {
                     last = e;
+                    if is_output_limit(&last) {
+                        if !grew && self.grow_output_limit() {
+                            grew = true;
+                            crate::info!(
+                                "completion was cut off at the output ceiling with nothing in it; retrying once with more room"
+                            );
+                            continue;
+                        }
+                        return Err(last);
+                    }
                     if i == attempts || !is_retryable(&last) {
                         return Err(last);
                     }
@@ -1094,6 +1196,7 @@ impl Provider {
             set_parameter_filter_off(&mut body);
         }
         let mut relaxed = false;
+        let mut cap_dropped = false;
         loop {
             let dump = self.debug.as_ref().map(|sink| {
                 sink.request(
@@ -1145,6 +1248,16 @@ impl Provider {
                 relaxed = true;
                 continue;
             }
+            if !cap_dropped && output_cap_rejected(status.as_u16(), &text) {
+                crate::info!(
+                    "{}: the provider refused the output ceiling; retrying without it",
+                    backend.label()
+                );
+                backend.refuse_output_cap();
+                drop_output_cap(&mut body);
+                cap_dropped = true;
+                continue;
+            }
             return Err(format!("{} {status}: {text}", backend.label()));
         }
     }
@@ -1160,6 +1273,7 @@ impl Provider {
     ) -> Result<(Message, Usage), String> {
         let attempts = self.attempts();
         let mut last = String::new();
+        let mut grew = false;
         for i in 1..=attempts {
             let mut emitted = false;
             let mut sink = |s: &str| {
@@ -1173,6 +1287,16 @@ impl Provider {
                 }
                 Err(e) => {
                     last = e;
+                    if is_output_limit(&last) {
+                        if !grew && self.grow_output_limit() {
+                            grew = true;
+                            crate::info!(
+                                "stream was cut off at the output ceiling with nothing in it; retrying once with more room"
+                            );
+                            continue;
+                        }
+                        return Err(last);
+                    }
                     if emitted || i == attempts || !is_retryable(&last) {
                         return Err(last);
                     }
@@ -1210,6 +1334,7 @@ impl Provider {
         let mut relaxed = false;
         #[allow(unused_assignments)]
         let mut dump_id: Option<usize> = None;
+        let mut cap_dropped = false;
         let mut resp = loop {
             let dump = self.debug.as_ref().map(|sink| {
                 sink.request(
@@ -1251,6 +1376,16 @@ impl Provider {
                     );
                 }
                 relaxed = true;
+                continue;
+            }
+            if !cap_dropped && output_cap_rejected(status.as_u16(), &text) {
+                crate::info!(
+                    "{}: the provider refused the output ceiling; retrying without it",
+                    backend.label()
+                );
+                backend.refuse_output_cap();
+                drop_output_cap(&mut body);
+                cap_dropped = true;
                 continue;
             }
             return Err(format!("{} {status}: {text}", backend.label()));
@@ -1503,9 +1638,16 @@ mod tests {
         );
         assert_eq!(body["messages"][3]["role"], "tool");
         assert_eq!(body["usage"]["include"], true); // OpenRouter-only field
-                                                    // OpenAI must not send OpenRouter's `usage.include`.
+                                                    // The ceiling that leaves room for the reasoning tokens as well as the
+                                                    // answer; OpenRouter reads `max_tokens`.
+        assert_eq!(body["max_tokens"], max_tokens());
+        // OpenAI must not send OpenRouter's `usage.include`, and reads
+        // `max_completion_tokens` (it rejects `max_tokens` on reasoning models).
         let b = OpenAi::openai("k", "m");
-        assert!(b.body(&history(), &tools(), true).get("usage").is_none());
+        let openai = b.body(&history(), &tools(), true);
+        assert!(openai.get("usage").is_none());
+        assert_eq!(openai["max_completion_tokens"], max_tokens());
+        assert!(openai.get("max_tokens").is_none());
     }
 
     #[test]
@@ -1513,7 +1655,9 @@ mod tests {
         let b = Anthropic::new("k", "claude-x");
         let body = b.body(&history(), &tools(), false);
         assert_eq!(body["system"], "be brief");
-        assert_eq!(body["max_tokens"], 4096);
+        // Anthropic requires `max_tokens`, and reasoning tokens count against
+        // it, so the ceiling is generous (`THEGAN_MAX_TOKENS`).
+        assert_eq!(body["max_tokens"], max_tokens());
         // system is not a message
         assert_eq!(body["messages"][0]["role"], "user");
         // assistant carries a tool_use block
@@ -1529,6 +1673,71 @@ mod tests {
         // tools converted to input_schema
         assert_eq!(body["tools"][0]["name"], "bash");
         assert!(body["tools"][0].get("input_schema").is_some());
+    }
+
+    #[test]
+    fn an_output_limit_is_not_a_transport_failure_but_grows_once() {
+        // A reply cut off at the ceiling is not transient — the same request
+        // meets the same ceiling — so it is never retried as a transport
+        // failure. It is handled by `grow_output_limit`, exactly once.
+        let cut_off = "model hit its output limit without producing anything";
+        assert!(is_output_limit(cut_off));
+        assert!(!is_retryable(cut_off));
+        // A transient failure still is.
+        assert!(is_retryable("openrouter 429: slow down"));
+        assert!(is_retryable("stream stalled: no data for 60s"));
+
+        // The growth is a doubling, capped so a request stays inside a model's
+        // own output maximum.
+        assert_eq!(grown_max_tokens(1_000), 2_000);
+        assert_eq!(grown_max_tokens(MAX_TOKENS_CEILING), MAX_TOKENS_CEILING);
+
+        let backend = OpenAi::openrouter("k", "m");
+        let before = backend.body(&history(), &tools(), false)["max_tokens"].clone();
+        if backend.grow_output_limit() {
+            let after = backend.body(&history(), &tools(), false)["max_tokens"].clone();
+            assert!(after.as_u64().unwrap() > before.as_u64().unwrap());
+        }
+        // At the ceiling there is nothing left to raise, and the caller must be
+        // told so rather than repeating a request that will be cut off again.
+        while backend.grow_output_limit() {}
+        assert!(!backend.grow_output_limit());
+    }
+
+    #[test]
+    fn a_refused_ceiling_is_dropped_and_not_sent_again() {
+        let backend = OpenAi::openrouter("k", "m");
+        assert!(backend
+            .body(&history(), &tools(), false)
+            .get("max_tokens")
+            .is_some());
+        // The provider refused it: the next request takes the provider's own
+        // default instead, and there is nothing left to grow.
+        backend.refuse_output_cap();
+        assert!(backend
+            .body(&history(), &tools(), false)
+            .get("max_tokens")
+            .is_none());
+        assert!(!backend.grow_output_limit());
+    }
+
+    #[test]
+    fn only_a_max_tokens_rejection_drops_the_ceiling() {
+        assert!(output_cap_rejected(
+            400,
+            "max_tokens: 32000 is greater than the maximum of 8192"
+        ));
+        assert!(output_cap_rejected(
+            402,
+            "This request requires more credits, or fewer max_tokens"
+        ));
+        assert!(output_cap_rejected(
+            400,
+            "maxOutputTokens exceeds the limit"
+        ));
+        // A different 400 is a real failure and must not lose the ceiling.
+        assert!(!output_cap_rejected(400, "unknown model id"));
+        assert!(!output_cap_rejected(500, "max_tokens"));
     }
 
     #[test]
