@@ -79,10 +79,14 @@ helper.
 
 ## Design goals
 
-- **100% Rust, almost no dependencies.** Only `tokio`, `reqwest`, `serde` and
-  `serde_json`. No framework, no SDK.
-- **Our own agent loop**, ported from the Pi agent. One turn loop, sequential
-  tool calls, a hard `max_turns` cap.
+- **100% Rust, deliberately few dependencies.** `tokio`, `reqwest`, `serde`,
+  `serde_json` — and, for the `grep` tool only, ripgrep's own engine (`ignore`,
+  `grep-searcher`, `grep-regex`, `grep-matcher`, `globset`), so `.gitignore`,
+  `--glob` and context lines work without an `rg` installed anywhere. No
+  framework, no SDK.
+- **Our own agent loop**, ported from the Pi agent. One turn loop, a hard
+  `max_turns` cap, and a model that batches independent tool calls gets them
+  executed at the same time — file mutations stay ordered by call.
 - **Telegram or a local CLI.** `thegan --serve` runs the Telegram interface:
   `getUpdates` long-polling plus `sendMessage`, hand-rolled against the Bot
   API. It also **receives files**: photos, documents, voice/audio, video and
@@ -93,7 +97,11 @@ helper.
   model rejects image input, the turn is retried once without the images.
   A bare `thegan` starts the local CLI instead: stdin/stdout, no bot token, no
   chat ID, no Telegram connection.
-- **No tool permission layer.** Every tool is always enabled, but only the chat
+- **No tool permission layer, but a tool filter.** Every tool is enabled unless
+  `THEGAN_TOOLS`/`--tools` narrows the set (`THEGAN_NO_TOOLS`/`--no-tools`
+  removes; a trailing `*` matches a family) — and a filter that would leave no
+  tool at all is refused before the run, instead of looking like a model that
+  refuses to work. Only the chat
   in `THEGAN_CHAT` may talk to the Telegram bot (service startup fails if it is
   missing or malformed; `THEGAN_ALLOW_ANY=1` opts out). Stale Telegram messages
   (`THEGAN_MAX_AGE`) are dropped. The local CLI is available to whoever can run
@@ -189,7 +197,10 @@ helper.
 - **System prompt shaped like Pi's.** Identity + tools + rules + working
   directory, following the structure of Pi's `system-prompt.ts` but toned for a
   chat assistant that should act on the machine rather than answer abstractly.
-  It also asks to be economical (fewest tool calls, stop once answered), stay
+  It also asks to be economical (gather what is needed, then stop) and to batch
+  independent tool calls into one message, since they run at the same time and
+  the batch costs about what its slowest call costs. Every claim carries its
+  evidence: the path, or the command whose output was read. It asks to stay
   on task, and — a firm guardrail — to ask before changing anything: read-only
   inspection is free, but any state change (file writes, config/service edits,
   git push) must be stated verbatim and confirmed first.
@@ -197,6 +208,20 @@ helper.
 The two things it does more than "minimal": it **compacts** the history with an
 extra model call once the context grows large, and it **distills** durable
 memory at the same moments — both cheap, both bounded.
+
+Compaction is where a long run can quietly lose its evidence, so it is built to
+keep pointers instead of vouching for claims. The trigger comes from the context
+budget you state (`THEGAN_CONTEXT_WINDOW`) minus a reserve, rather than from a
+fixed number against an unknown limit — and the budget is the point you want to
+stay under, which is not always the model's maximum (`THEGAN_COMPACT_AT` states
+the trigger outright when you would rather say the number itself). The span is replaced by a **structured checkpoint** (goal, constraints,
+progress, decisions, next steps, critical context) and, when a checkpoint is
+already there, the update preserves what is still true instead of writing a
+fresh summary. A **file ledger** written by the code — which files were read,
+which were changed — accumulates across compactions, so the model can re-read a
+file instead of reconstructing its contents. Tool outputs in the kept tail are
+shortened only when the tail is actually over budget; a result that fits is
+kept whole.
 
 ## Providers
 
@@ -248,7 +273,9 @@ environment win; `THEGAN_ENV_FILE` points at a different file.
 | `THEGAN_PROMPT` | no | built-in |
 | `THEGAN_LANGUAGE` | no | OS locale, else `en` (`de`, `fr`, …; language of the status line and `/jobs` descriptions) |
 | `THEGAN_MAX_TURNS` | no | `50` |
-| `THEGAN_COMPACT_AT` | no | `100000` |
+| `THEGAN_CONTEXT_WINDOW` | no | — (the budget to stay *within*; not necessarily the model's maximum. Unset: the trigger is the fixed `THEGAN_COMPACT_AT`, and startup warns if that is only the default) |
+| `THEGAN_COMPACT_RESERVE` | no | `16384` (tokens kept free under the budget) |
+| `THEGAN_COMPACT_AT` | no | `100000`, or `budget − reserve` when the budget is set (an explicit value always wins) |
 | `THEGAN_BASH_TIMEOUT` | no | `60` (seconds) |
 | `TAVILY_API_KEY` | no | — (enables the Tavily backend) |
 | `THEGAN_TAVILY_URL` | no | `https://api.tavily.com/search` (endpoint override) |
@@ -274,6 +301,8 @@ environment win; `THEGAN_ENV_FILE` points at a different file.
 | `THEGAN_BOOT_NOTICE` | no | on (`off`: no "new process started" notice on boot) |
 | `THEGAN_DAILY_BUDGET` | no | — (USD; report-only daily budget for the status footer and `/cost`) |
 | `THEGAN_COST_MAX` | no | `2000` (lines in `cost.jsonl` before the oldest move to `cost.1.jsonl`) |
+| `THEGAN_TOOLS` | no | — (comma-separated allow-list of tool names; unset means every tool, and a trailing `*` matches a family such as `mcp__*`) |
+| `THEGAN_NO_TOOLS` | no | — (comma-separated deny-list, applied after `THEGAN_TOOLS`; `--no-tools` overrides it) |
 | `THEGAN_PRICE_IN` | no | — (USD per 1M prompt tokens; fallback only) |
 | `THEGAN_PRICE_OUT` | no | — (USD per 1M completion tokens; fallback only) |
 | `THEGAN_VISION` | no | `on` (`off` never inlines images; only the saved path is sent) |
@@ -304,6 +333,14 @@ Prebuilt binaries (Linux, macOS and Windows; x86_64, arm64, armv7) are attached 
 ```sh
 # local CLI (default): stdin/stdout, Telegram is not loaded
 thegan
+
+# headless: one turn, then exit. The answer is the only thing on stdout; tool
+# activity and the cost footer go to stderr. With no prompt (or `-`) the prompt
+# is read from stdin, and nothing is written to memory. `--json` turns stdout
+# into one JSON object per line instead of prose; `--tools` narrows the tools
+# this run may use — no write/edit here, so it cannot change the repository.
+thegan -p "explain src/main.rs"
+thegan -p --json --tools read,grep,bash < task.md > events.jsonl
 
 # long-running Telegram listener
 thegan --serve

@@ -1,12 +1,58 @@
 //! History compaction.
 //!
 //! When the context grows close to the model's window we replace the middle
-//! span with a single model-written summary. The leading messages (system
+//! span with a single model-written checkpoint. The leading messages (system
 //! prompt and the injected memory profile) are always preserved, and the span
 //! that is dropped is returned so the caller can mine it for durable memory.
 //! This is the one place where "minimal" costs an extra completion.
+//!
+//! Two things keep the checkpoint from becoming a place where evidence turns
+//! into assertion. The summary is structured and the update variant preserves
+//! what is already there, so a fact that is still true does not quietly fall
+//! out. And a **file ledger** — written here, not by the model — rides along:
+//! prose loses paths, and a path is exactly what lets the model re-read a file
+//! instead of inventing its contents. The ledger accumulates across
+//! compactions, so a file touched early is still named many summaries later.
 
 use super::provider::{Content, Message, Provider, Usage};
+
+/// First line of the note this module inserts. The next compaction looks for
+/// it to tell a checkpoint apart from a conversation turn.
+const SUMMARY_MARKER: &str = "[summary of earlier conversation]";
+
+/// First line of the code-written file ledger, on the line after the marker.
+const LEDGER_PREFIX: &str = "[files]";
+
+/// Cap per ledger list. A checkpoint is read in full on every model call, so
+/// the list is bounded; the oldest entry is dropped first.
+const LEDGER_MAX: usize = 40;
+
+/// The checkpoint format. Fixed sections, because a free-form "dense notes"
+/// summary lets the model choose what matters, and it chooses its own claims.
+const SUMMARY_PROMPT: &str = "The messages above are one conversation to summarize. \
+Write a structured checkpoint that another agent can continue from. Use exactly \
+these sections:\n\n\
+## Goal\n[what the user is trying to accomplish; several items if the session \
+covers several tasks]\n\n\
+## Constraints & Preferences\n[stated requirements, or \"(none)\"]\n\n\
+## Progress\n### Done\n- [x] …\n### In Progress\n- [ ] …\n### Blocked\n- …\n\n\
+## Key Decisions\n- **[decision]**: [brief reason]\n\n\
+## Next Steps\n1. [what should happen next]\n\n\
+## Critical Context\n[data, examples or references needed to continue]\n\n\
+Keep every section short and concrete. Preserve exact file paths, function \
+names and error messages verbatim. Reply with the summary only.\n\n";
+
+/// Used when the span already contains a checkpoint: fold the new messages in
+/// instead of writing a fresh one, so earlier facts are not re-derived (and
+/// re-guessed) from memory.
+const UPDATE_PROMPT: &str = "The messages above include an existing checkpoint. \
+Update it with what the new messages established.\n\n\
+- PRESERVE every fact that is still true; do not drop information to save \
+space.\n\
+- ADD what is new; move work from In Progress to Done when it finished.\n\
+- Keep the same sections, and the same exact file paths, function names and \
+error messages.\n\
+Reply with the updated summary only.\n\n";
 
 /// Minimum number of most recent messages kept verbatim, so the model still
 /// sees the latest exchange.
@@ -63,6 +109,123 @@ fn recap_tail(tail: &mut [Message]) {
             &t[start..]
         )));
     }
+}
+
+/// Estimated tokens of the kept tail.
+fn tail_tokens(tail: &[Message]) -> u64 {
+    tail.iter().map(msg_tokens).sum()
+}
+
+/// Whether the kept tail has to be shortened. True only when it does not fit
+/// its own budget — which is the case the recap was written for. Cutting a tool
+/// output that fits deletes the evidence for a claim the model just made.
+fn tail_needs_recap(tail: &[Message], threshold: u64) -> bool {
+    tail_tokens(tail) > tail_budget(threshold)
+}
+
+/// Files a span touched, split the way a reader needs them: which files were
+/// read (so a claim can be re-checked) and which were changed.
+#[derive(Default)]
+struct Ledger {
+    read: Vec<String>,
+    modified: Vec<String>,
+}
+
+impl Ledger {
+    /// Record one tool call. Only the tools that name a single file can be
+    /// tracked: `grep` names a directory and `bash` names nothing, which is a
+    /// limitation of the input, not a choice.
+    fn record(&mut self, name: &str, args: &str) {
+        let Some(path) = tool_path(args) else { return };
+        match name {
+            "read" => push_capped(&mut self.read, path),
+            "write" | "edit" => push_capped(&mut self.modified, path),
+            _ => {}
+        }
+    }
+
+    /// Fold an earlier checkpoint's ledger in, so the list accumulates across
+    /// compactions instead of restarting with each one.
+    fn absorb(&mut self, other: Ledger) {
+        for path in other.read {
+            push_capped(&mut self.read, path);
+        }
+        for path in other.modified {
+            push_capped(&mut self.modified, path);
+        }
+    }
+}
+
+/// Keep a bounded, insertion-ordered, duplicate-free list.
+fn push_capped(list: &mut Vec<String>, path: String) {
+    if list.contains(&path) {
+        return;
+    }
+    if list.len() >= LEDGER_MAX {
+        list.remove(0);
+    }
+    list.push(path);
+}
+
+/// The `path` argument of a tool call, if it has one.
+fn tool_path(args: &str) -> Option<String> {
+    let value: serde_json::Value = serde_json::from_str(args).ok()?;
+    value.get("path")?.as_str().map(str::to_string)
+}
+
+/// The ledger of a span: what its own tool calls touched, plus whatever an
+/// earlier checkpoint already carried.
+fn ledger_of(span: &[Message]) -> Ledger {
+    let mut ledger = Ledger::default();
+    for message in span {
+        let text = message.text_content();
+        if text.starts_with(SUMMARY_MARKER) {
+            ledger.absorb(parse_ledger(&text));
+        }
+        if let Some(calls) = &message.tool_calls {
+            for call in calls {
+                ledger.record(&call.function.name, &call.function.arguments);
+            }
+        }
+    }
+    ledger
+}
+
+/// Render the ledger as the one line written under the summary marker.
+fn render_ledger(ledger: &Ledger) -> Option<String> {
+    let mut parts = Vec::new();
+    if !ledger.read.is_empty() {
+        parts.push(format!("read: {}", ledger.read.join(", ")));
+    }
+    if !ledger.modified.is_empty() {
+        parts.push(format!("modified: {}", ledger.modified.join(", ")));
+    }
+    (!parts.is_empty()).then(|| format!("{LEDGER_PREFIX} {}", parts.join(" | ")))
+}
+
+/// Read back a ledger line written by [`render_ledger`].
+fn parse_ledger(text: &str) -> Ledger {
+    let mut ledger = Ledger::default();
+    for line in text.lines() {
+        let Some(rest) = line.strip_prefix(LEDGER_PREFIX) else {
+            continue;
+        };
+        for part in rest.split('|') {
+            let Some((key, paths)) = part.trim().split_once(':') else {
+                continue;
+            };
+            let target = match key.trim() {
+                "read" => &mut ledger.read,
+                "modified" => &mut ledger.modified,
+                _ => continue,
+            };
+            for path in paths.split(',').map(str::trim).filter(|p| !p.is_empty()) {
+                push_capped(target, path.to_string());
+            }
+        }
+        break;
+    }
+    ledger
 }
 
 /// Pick the index where the kept tail starts. The tail holds the most recent
@@ -129,11 +292,17 @@ pub async fn compact(
         return Ok((Vec::new(), Usage::default()));
     };
 
-    let mut prompt = String::from(
-        "Summarize the conversation so far into dense notes. Keep facts, decisions, \
-         file paths and open tasks. Reply with the summary only.\n\n",
-    );
-    for m in &history[keep_head..split] {
+    let span = &history[keep_head..split];
+    let iterative = span
+        .iter()
+        .any(|m| m.text_content().starts_with(SUMMARY_MARKER));
+    let mut prompt = String::from(if iterative { UPDATE_PROMPT } else { SUMMARY_PROMPT });
+    // Tell the summarizer what has already been touched, so it can keep the
+    // paths it does not repeat from the span.
+    if let Some(line) = render_ledger(&ledger_of(span)) {
+        prompt.push_str(&format!("{line}\n\n"));
+    }
+    for m in span {
         let content = m.text_content();
         if !content.is_empty() {
             prompt.push_str(&format!("{}: {}\n", m.role, content));
@@ -165,9 +334,18 @@ pub async fn compact(
     let head: Vec<Message> = history[..keep_head].to_vec();
     let dropped: Vec<Message> = history[keep_head..split].to_vec();
     let mut tail: Vec<Message> = history[split..].to_vec();
-    recap_tail(&mut tail);
+    // The recap exists to stop the thrashing, not to shrink a tail that already
+    // fits its budget: cutting the most recent tool output to 4 KB while the
+    // context has room deletes the evidence for a claim the model just made.
+    if tail_needs_recap(&tail, threshold) {
+        recap_tail(&mut tail);
+    }
 
-    let note = format!("[summary of earlier conversation]\n{text}");
+    let ledger = ledger_of(&dropped);
+    let note = match render_ledger(&ledger) {
+        Some(line) => format!("{SUMMARY_MARKER}\n{line}\n{text}"),
+        None => format!("{SUMMARY_MARKER}\n{text}"),
+    };
     let summary = match summary_role(&tail) {
         "user" => Message::user(&note),
         _ => Message::system(&note),
@@ -276,6 +454,76 @@ mod tests {
         assert!(t0.ends_with("xxxx"), "keeps the end");
         assert_eq!(tail[1].text_content(), "small result");
         assert_eq!(tail[2].text_content(), "keep me intact");
+    }
+
+    /// The ledger is the pointer that survives: a file read early is still
+    /// named after several compactions.
+    #[test]
+    fn ledger_collects_paths_and_carries_them_forward() {
+        let earlier = Message::system(&format!(
+            "{SUMMARY_MARKER}\n{LEDGER_PREFIX} read: old.rs | modified: touched.rs\n{SUMMARY_MARKER} body"
+        ));
+        let mut span = vec![earlier, m("user")];
+        span.push(Message {
+            tool_calls: Some(vec![tool("read", r#"{"path":"a.rs"}"#)]),
+            ..m("assistant")
+        });
+        span.push(Message {
+            tool_calls: Some(vec![tool("edit", r#"{"path":"b.rs","old":"x","new":"y"}"#)]),
+            ..m("assistant")
+        });
+        // grep names a directory and bash names nothing; neither is a file.
+        span.push(Message {
+            tool_calls: Some(vec![tool("grep", r#"{"pattern":"x","path":"src"}"#)]),
+            ..m("assistant")
+        });
+        let ledger = ledger_of(&span);
+        assert_eq!(ledger.read, vec!["old.rs", "a.rs"]);
+        assert_eq!(ledger.modified, vec!["touched.rs", "b.rs"]);
+
+        // Render, read back: the line is what the next compaction will find.
+        let line = render_ledger(&ledger).unwrap();
+        let back = parse_ledger(&format!("{SUMMARY_MARKER}\n{line}\nbody"));
+        assert_eq!(back.read, ledger.read);
+        assert_eq!(back.modified, ledger.modified);
+    }
+
+    #[test]
+    fn ledger_ignores_duplicates_and_stays_bounded() {
+        let mut ledger = Ledger::default();
+        for i in 0..(LEDGER_MAX + 10) {
+            ledger.record("read", &format!(r#"{{"path":"f{i}.rs"}}"#));
+        }
+        assert_eq!(ledger.read.len(), LEDGER_MAX);
+        assert_eq!(ledger.read[0], "f10.rs", "oldest dropped first");
+        ledger.record("read", r#"{"path":"f11.rs"}"#);
+        assert_eq!(ledger.read.len(), LEDGER_MAX, "no duplicate");
+        // A call without a path argument is ignored, not recorded as "".
+        ledger.record("read", r#"{"offset":3}"#);
+        assert_eq!(ledger.read.len(), LEDGER_MAX);
+    }
+
+    /// The reverse of the bug this replaced: a tool output that fits the kept
+    /// tail must survive compaction whole.
+    #[test]
+    fn a_tail_that_fits_its_budget_is_not_recapped() {
+        let tail = vec![Message::tool("c1", &"x".repeat(50 * 1024))];
+        // ~12.5k estimated tokens; a 100k threshold leaves 25k of room.
+        assert!(!tail_needs_recap(&tail, 100_000));
+        assert_eq!(tail_budget(100_000), 25_000);
+        // With almost no room the recap still does its job.
+        assert!(tail_needs_recap(&tail, 1_000));
+    }
+
+    fn tool(name: &str, args: &str) -> super::super::provider::ToolCall {
+        super::super::provider::ToolCall {
+            id: "c".into(),
+            kind: "function".into(),
+            function: super::super::provider::FunctionCall {
+                name: name.into(),
+                arguments: args.into(),
+            },
+        }
     }
 
     #[test]

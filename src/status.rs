@@ -3,6 +3,11 @@
 //! The Telegram service appends these footers to chat messages; the local CLI
 //! prints the same numbers on stderr so stdout stays a clean answer stream.
 
+// Without the `chat` feature there is no chat to format a footer for; the
+// numbers themselves are still produced by the agent, so the formatters are
+// inert rather than wrong.
+#![cfg_attr(not(feature = "chat"), allow(dead_code))]
+
 use std::env;
 
 use crate::config::Config;

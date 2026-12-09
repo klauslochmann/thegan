@@ -75,8 +75,12 @@ impl Memory {
             return None;
         }
         let body = cap(&self.core, self.cfg.inject_bytes);
+        // The date is the one thing the model cannot infer: it says how old the
+        // snapshot is, so a stale line can be recognised as stale instead of
+        // read as a current fact.
         Some(Message::system(&format!(
-            "[memory/core]\n{body}\n[/memory/core]"
+            "[memory/core] as of {}\n{body}\n[/memory/core]",
+            store::core_as_of(&self.cfg.dir)
         )))
     }
 
@@ -771,6 +775,27 @@ mod tests {
         let m = Memory::new(cfg(dir.clone()));
         let msg = m.core_message().unwrap();
         assert!(msg.text_content().contains("name is Klaus"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The header dates the snapshot, so a stale profile reads as stale. The
+    /// date is the file's, not today's — that is the whole point.
+    #[test]
+    fn core_message_dates_the_snapshot() {
+        let dir = tmp("core-date");
+        let _ = std::fs::remove_dir_all(&dir);
+        store::write_core(&dir, "- name is Klaus").unwrap();
+        let m = Memory::new(cfg(dir.clone()));
+        let head = m.core_message().unwrap().text_content();
+        assert!(head.starts_with("[memory/core] as of "), "{head}");
+        let date = &head["[memory/core] as of ".len().."[memory/core] as of ".len() + 10];
+        assert!(
+            date.len() == 10 && date.as_bytes()[4] == b'-' && date.as_bytes()[7] == b'-',
+            "{date}"
+        );
+        // A missing file must not produce an empty or unparseable header.
+        std::fs::remove_file(dir.join("core.md")).unwrap();
+        assert_eq!(store::core_as_of(&dir).len(), 10);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

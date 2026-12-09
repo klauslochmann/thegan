@@ -3,3 +3,6 @@ site/dist/
 site/__pycache__/
 __pycache__/
 *.pyc
+
+# errwise writes its run output here; never part of the repo.
+.errwise/

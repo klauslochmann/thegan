@@ -15,8 +15,14 @@ mod openai;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::env;
+use std::future::Future;
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
+
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 
 use anthropic::Anthropic;
 use google::Google;
@@ -66,9 +72,180 @@ pub(crate) fn env_u64(key: &str, default: u64) -> u64 {
         .unwrap_or(default)
 }
 
-/// A string from the environment, or `default`.
-pub(crate) fn env_str(key: &str, default: &str) -> String {
-    env::var(key).unwrap_or_else(|_| default.to_string())
+/// Generic endpoint override, used by every provider unless its own variable
+/// is set. Exists so a run can be pointed at a gateway, a proxy or a mock
+/// server without a code change. For Google it replaces the *base* URL (the
+/// model and method are still appended), because that provider builds its URL
+/// from a base.
+pub const ENDPOINT_ENV: &str = "THEGAN_ENDPOINT";
+
+/// Extra headers sent on every request: a `;`-separated list of `Name: value`
+/// pairs, for a gateway that wants `CF-Access-Client-Id` or a version header.
+pub const HEADERS_ENV: &str = "THEGAN_HEADERS";
+
+/// Opt-in switch that stops verifying TLS certificates. Named so it says what
+/// it costs: it exists for a self-signed endpoint on a private network, and for
+/// nothing else.
+pub const INSECURE_TLS_ENV: &str = "THEGAN_INSECURE_TLS";
+
+/// A transport failure, with its cause chain.
+///
+/// reqwest's own message is shallow — "error sending request" says nothing a
+/// reader can act on — and the useful part (a DNS failure, a refused
+/// connection, a TLS problem) is one or more levels down.
+fn transport_error(error: &reqwest::Error) -> String {
+    let mut message = format!("request failed: {error}");
+    let mut source: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(error);
+    let mut depth = 0;
+    while let Some(cause) = source {
+        message.push_str(&format!("\n  caused by: {cause}"));
+        source = cause.source();
+        depth += 1;
+        if depth >= 5 {
+            break;
+        }
+    }
+    message
+}
+
+/// A string from the environment, or the empty string.
+pub(crate) fn env_str(key: &str) -> String {
+    env::var(key).unwrap_or_default()
+}
+
+/// Dump every request and response as JSON, one numbered pair per call, when
+/// this names a directory. For a bug report about a provider rejection: the
+/// dump carries the URL, the body and the header *names*, and never a
+/// credential — the bearer token and a configured `Authorization` are replaced
+/// by a note, so a dump directory can be attached to a report without leaking
+/// a key.
+pub const DEBUG_DIR_ENV: &str = "THEGAN_DEBUG_DIR";
+
+/// The reasoning effort to ask the provider for (`THEGAN_REASONING_EFFORT`).
+/// One provider-neutral spelling on the outside, translated per backend:
+/// OpenRouter reads `reasoning.effort`, OpenAI a flat `reasoning_effort`.
+pub const REASONING_EFFORT_ENV: &str = "THEGAN_REASONING_EFFORT";
+
+/// Turn reasoning off (`THEGAN_REASONING=off`). Unset leaves the provider
+/// default, which for a reasoning model is on.
+pub const REASONING_ENV: &str = "THEGAN_REASONING";
+
+/// Whether a response body is OpenRouter's refusal to route because of the
+/// parameter filter, rather than a genuine "no such model".
+///
+/// The two arrive as the same 404 and only this distinction says whether
+/// retrying without the filter can help. The message is matched as well as
+/// `failed_routing_step`, because the step name is the part OpenRouter is more
+/// likely to keep stable and the prose the part a reader recognises.
+fn parameter_filter_rejected(body: &str) -> bool {
+    const MARKERS: [&str; 2] = [
+        "No endpoints found that can handle the requested parameters",
+        "Filter by Parameters",
+    ];
+    MARKERS.iter().any(|marker| body.contains(marker))
+}
+
+/// Whether the request asked OpenRouter to route only to endpoints that
+/// advertise every parameter it carries.
+fn requests_parameter_filter(body: &Value) -> bool {
+    body.pointer("/provider/require_parameters")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+/// Switch the parameter filter off, leaving the rest of the `provider` block
+/// alone. Returns whether anything was changed, so the caller retries exactly
+/// once: a 404 that is not about the filter, or a request that never asked for
+/// it, is a real failure and must not be repeated.
+fn relax_parameter_filter(body: &mut Value, status: u16, text: &str) -> bool {
+    if status != 404 || !parameter_filter_rejected(text) || !requests_parameter_filter(body) {
+        return false;
+    }
+    set_parameter_filter_off(body);
+    true
+}
+
+/// Switch the filter off without asking whether it was on. Used for the rounds
+/// after the pool has already refused it once.
+fn set_parameter_filter_off(body: &mut Value) {
+    if let Some(provider) = body.get_mut("provider").and_then(Value::as_object_mut) {
+        provider.insert("require_parameters".into(), serde_json::json!(false));
+    }
+}
+
+/// The provider-specific endpoint variables, one per backend. Public with
+/// [`Api::url_env`] so a host that keeps its own configuration can name them.
+pub const OPENROUTER_URL_ENV: &str = "THEGAN_OPENROUTER_URL";
+pub const OPENAI_URL_ENV: &str = "THEGAN_OPENAI_URL";
+pub const ANTHROPIC_URL_ENV: &str = "THEGAN_ANTHROPIC_URL";
+pub const GOOGLE_URL_ENV: &str = "THEGAN_GOOGLE_URL";
+
+/// The URL of one backend: its own variable first, then the generic
+/// [`ENDPOINT_ENV`], then the built-in default. An empty value is treated as
+/// unset — an empty override is a mistake, not an instruction to post nowhere.
+pub(crate) fn endpoint(own_var: &str, default: &str) -> String {
+    endpoint_of(env::var(own_var).ok(), env::var(ENDPOINT_ENV).ok(), default)
+}
+
+fn endpoint_of(own: Option<String>, generic: Option<String>, default: &str) -> String {
+    let set = |v: Option<String>| v.filter(|s| !s.trim().is_empty());
+    set(own)
+        .or_else(|| set(generic))
+        .unwrap_or_else(|| default.to_string())
+}
+
+/// Parse [`HEADERS_ENV`] into a header map. A pair that does not parse is
+/// returned in the second value so the caller can say so and carry on: a
+/// gateway that needs one header should still get the others.
+fn parse_headers(raw: &str) -> (HeaderMap, Vec<String>) {
+    let mut map = HeaderMap::new();
+    let mut bad = Vec::new();
+    for pair in raw.split(';') {
+        let pair = pair.trim();
+        if pair.is_empty() {
+            continue;
+        }
+        let Some((name, value)) = pair.split_once(':') else {
+            bad.push(pair.to_string());
+            continue;
+        };
+        match (
+            HeaderName::from_bytes(name.trim().as_bytes()),
+            HeaderValue::from_str(value.trim()),
+        ) {
+            (Ok(name), Ok(value)) => {
+                map.insert(name, value);
+            }
+            _ => bad.push(pair.to_string()),
+        }
+    }
+    (map, bad)
+}
+
+fn extra_headers() -> HeaderMap {
+    let Some(raw) = env::var(HEADERS_ENV).ok().filter(|v| !v.trim().is_empty()) else {
+        return HeaderMap::new();
+    };
+    let (map, bad) = parse_headers(&raw);
+    for pair in bad {
+        crate::warn!("{HEADERS_ENV}: '{pair}' is not a 'Name: value' header; ignored");
+    }
+    map
+}
+
+/// Whether [`INSECURE_TLS_ENV`] asks for certificate verification to be off.
+fn insecure_tls() -> bool {
+    env::var(INSECURE_TLS_ENV).is_ok_and(|v| env_flag(&v))
+}
+
+/// A switch that is on unless it is explicitly off. `THEGAN_INSECURE_TLS=1`,
+/// `=true`, `=yes`, `=on` and a bare `THEGAN_INSECURE_TLS=` (systemd's
+/// `Environment=` with no value) all mean on; `0`/`false`/`no`/`off` mean off.
+fn env_flag(value: &str) -> bool {
+    !matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "0" | "false" | "no" | "off"
+    )
 }
 
 /// A 4xx (other than 408/429) is the caller's fault — do not retry it. HTTP
@@ -122,6 +299,17 @@ impl Api {
     }
 
     /// Short name used in the status footer and error messages.
+    /// The variable that overrides this provider's URL — the one [`endpoint`]
+    /// reads before the generic [`ENDPOINT_ENV`].
+    pub fn url_env(&self) -> &'static str {
+        match self {
+            Api::OpenRouter => OPENROUTER_URL_ENV,
+            Api::OpenAi => OPENAI_URL_ENV,
+            Api::Anthropic => ANTHROPIC_URL_ENV,
+            Api::Google => GOOGLE_URL_ENV,
+        }
+    }
+
     pub fn label(&self) -> &'static str {
         match self {
             Api::OpenRouter => "openrouter",
@@ -369,7 +557,7 @@ pub struct Usage {
 
 /// Partial tool call assembled while a stream is running.
 #[derive(Default)]
-pub(crate) struct ToolAccum {
+pub struct ToolAccum {
     pub id: String,
     pub kind: String,
     pub name: String,
@@ -378,7 +566,7 @@ pub(crate) struct ToolAccum {
 
 /// State accumulated across a streaming response, shared by all backends.
 #[derive(Default)]
-pub(crate) struct StreamState {
+pub struct StreamState {
     pub content: String,
     pub tool_calls: Vec<ToolAccum>,
     pub usage: Usage,
@@ -465,8 +653,19 @@ pub(crate) fn finalize(st: StreamState) -> Result<(Message, Usage), String> {
 }
 
 /// One provider's wire format.
-pub(crate) trait Backend: Send + Sync {
+///
+/// Public so a host can drive the agent loop against its own transport — a
+/// test double, or an HTTP client it already owns — instead of the one
+/// [`Provider::new`] builds. The HTTP client stays Thegan's either way, so an
+/// implementation only has to speak the wire format.
+pub trait Backend: Send + Sync {
     fn label(&self) -> &'static str;
+    /// The names of the headers this backend sets. Names only, never values:
+    /// a run record may say a request carried an `authorization` header, and
+    /// must never say what was in it.
+    fn header_names(&self) -> Vec<&'static str> {
+        Vec::new()
+    }
     /// Request URL (`stream` selects the streaming endpoint where it differs).
     fn url(&self, stream: bool) -> String;
     /// Attach credentials and any version headers.
@@ -484,40 +683,253 @@ pub(crate) trait Backend: Send + Sync {
     ) -> Result<(), String>;
 }
 
+/// The dump directory, when one was asked for.
+#[derive(Clone)]
+struct DebugSink {
+    dir: PathBuf,
+}
+
+impl DebugSink {
+    fn from_env() -> Option<Self> {
+        let dir = env::var(DEBUG_DIR_ENV)
+            .ok()
+            .filter(|v| !v.trim().is_empty())?;
+        let dir = PathBuf::from(dir);
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            crate::warn!("{DEBUG_DIR_ENV}: cannot create {}: {e}", dir.display());
+            return None;
+        }
+        Some(Self { dir })
+    }
+
+    /// A failed write is a warning, never an error: a debugging aid must not be
+    /// able to end a run.
+    fn write(&self, name: &str, value: &Value) {
+        let path = self.dir.join(name);
+        match serde_json::to_string_pretty(value) {
+            Ok(text) => {
+                if let Err(e) = std::fs::write(&path, text) {
+                    crate::warn!("{DEBUG_DIR_ENV}: cannot write {}: {e}", path.display());
+                }
+            }
+            Err(e) => crate::warn!("{DEBUG_DIR_ENV}: cannot encode a dump: {e}"),
+        }
+    }
+
+    fn request(&self, url: &str, authorization: &str, headers: Vec<String>, body: &Value) -> usize {
+        // One counter for the process, not one per provider: a run builds a
+        // provider per unit, and a per-provider counter would restart at 0001
+        // and overwrite the earlier unit's dump.
+        static SEQ: std::sync::OnceLock<AtomicUsize> = std::sync::OnceLock::new();
+        let seq = SEQ.get_or_init(|| AtomicUsize::new(0));
+        let id = seq.fetch_add(1, Ordering::Relaxed) + 1;
+        self.write(
+            &format!("{id:04}-request.json"),
+            &serde_json::json!({
+                "url": url,
+                "method": "POST",
+                "authorization": authorization,
+                "extra_header_names": headers,
+                "body": body,
+            }),
+        );
+        id
+    }
+
+    fn response(&self, id: usize, status: u16, body: &str) {
+        self.write(
+            &format!("{id:04}-response.json"),
+            &serde_json::json!({ "status": status, "body": body }),
+        );
+    }
+}
+
+/// The note a dump carries instead of a credential.
+fn authorization_note(extra: &HeaderMap) -> &'static str {
+    if extra.contains_key(reqwest::header::AUTHORIZATION) {
+        "<redacted: from the environment>"
+    } else {
+        "<redacted: bearer token>"
+    }
+}
+
+/// The header names a request carries: the backend's own plus the configured
+/// ones. Names only, never values.
+fn header_names(backend: &dyn Backend, extra: &HeaderMap) -> Vec<String> {
+    let mut names: Vec<String> = backend
+        .header_names()
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    names.extend(extra.keys().map(|name| name.as_str().to_string()));
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// Where a request went and which header names it carried, for a run record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EndpointRecord {
+    pub url: String,
+    /// Header *names*, sorted, never values.
+    pub headers: Vec<String>,
+}
+
+/// One turn's transport: a single completion, or a stream.
+///
+/// [`Provider`] speaks this over HTTP. A host can hand over its own — a test
+/// double, an in-process gateway — and the agent loop will not know the
+/// difference.
+///
+/// It sits above [`Backend`]: a `Backend` still goes through Thegan's HTTP
+/// client and only replaces the wire format, while a `Transport` replaces the
+/// client itself.
+pub type TurnFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<(Message, Usage), String>> + Send + 'a>>;
+
+pub trait Transport: Send + Sync {
+    /// Name for logs and the status footer ("openrouter", "scripted", …).
+    fn label(&self) -> &'static str;
+    /// Model id, for cost records.
+    fn model(&self) -> &str;
+    /// One completion.
+    fn complete<'a>(&'a self, messages: &'a [Message], tools: &'a [Value]) -> TurnFuture<'a>;
+    /// One streaming completion, forwarding text deltas to `on_text`.
+    fn stream<'a>(
+        &'a self,
+        messages: &'a [Message],
+        tools: &'a [Value],
+        on_text: &'a mut (dyn FnMut(&str) + Send),
+    ) -> TurnFuture<'a>;
+}
+
 /// Cheap to clone (the HTTP client is internally reference-counted, the backend
-/// is shared), so the agent can hand a copy to a background task.
+/// or transport is shared), so the agent can hand a copy to a background task.
 #[derive(Clone)]
 pub struct Provider {
-    client: reqwest::Client,
-    backend: Arc<dyn Backend>,
+    inner: Inner,
     model: String,
+    /// Headers from `THEGAN_HEADERS`, applied *after* the backend's own — so an
+    /// explicitly configured `Authorization` replaces the bearer token instead
+    /// of being silently overridden by it.
+    extra: HeaderMap,
+    /// Set once the pool has refused the parameter filter. The next round then
+    /// sends the request without it from the start — a request known to fail is
+    /// not worth repeating — and the notice is printed once per provider
+    /// instead of once per round.
+    filter_refused: Arc<AtomicBool>,
+    /// The dump directory, when `THEGAN_DEBUG_DIR` named one.
+    debug: Option<DebugSink>,
+}
+
+/// Where a request actually goes: Thegan's HTTP client over a [`Backend`], or a
+/// [`Transport`] the caller supplied.
+#[derive(Clone)]
+enum Inner {
+    Http {
+        client: reqwest::Client,
+        backend: Arc<dyn Backend>,
+    },
+    Custom(Arc<dyn Transport>),
 }
 
 impl Provider {
     pub fn new(api: Api, api_key: &str, model: &str) -> Self {
+        Self::with_backend(api.backend(api_key, model), model)
+    }
+
+    /// Build a provider around a caller-supplied [`Backend`].
+    ///
+    /// The HTTP client is still Thegan's, with `THEGAN_HEADERS` and
+    /// `THEGAN_INSECURE_TLS` applied, so a test double only has to speak the
+    /// wire format and not HTTP at all.
+    pub fn with_backend(backend: Box<dyn Backend>, model: impl Into<String>) -> Self {
         // A connect timeout keeps a black-holed TCP handshake from hanging the
         // request; per-request deadlines are layered on in `complete` and
         // `stream_complete`.
-        let client = reqwest::Client::builder()
+        let mut builder = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(15))
-            .tcp_keepalive(Duration::from_secs(keepalive_secs()))
-            .build()
-            .unwrap_or_else(|e| {
-                crate::error!(
-                    "provider: http client build failed ({e}); using a client without the configured timeouts"
-                );
-                reqwest::Client::new()
-            });
-        Self {
-            client,
-            backend: Arc::from(api.backend(api_key, model)),
-            model: model.to_string(),
+            .tcp_keepalive(Duration::from_secs(keepalive_secs()));
+        let headers = extra_headers();
+        if !headers.is_empty() {
+            crate::debug!(
+                "{HEADERS_ENV}: {} header(s) on every request",
+                headers.len()
+            );
+            builder = builder.default_headers(headers);
         }
+        if insecure_tls() {
+            crate::warn!("{INSECURE_TLS_ENV} is set: TLS certificates are not verified");
+            builder = builder.danger_accept_invalid_certs(true);
+        }
+        let client = builder.build().unwrap_or_else(|e| {
+            crate::error!(
+                "provider: http client build failed ({e}); using a client without the configured timeouts"
+            );
+            reqwest::Client::new()
+        });
+        Self {
+            inner: Inner::Http {
+                client,
+                backend: Arc::from(backend),
+            },
+            model: model.into(),
+            extra: extra_headers(),
+            filter_refused: Arc::new(AtomicBool::new(false)),
+            debug: DebugSink::from_env(),
+        }
+    }
+
+    /// Build a provider around a caller-supplied [`Transport`], which replaces
+    /// the HTTP client entirely. This is the seam a test double uses: the agent
+    /// loop, the retries and the usage accounting stay Thegan's, only the wire
+    /// is the caller's.
+    pub fn with_transport(transport: Arc<dyn Transport>) -> Self {
+        let model = transport.model().to_string();
+        Self {
+            inner: Inner::Custom(transport),
+            model,
+            extra: HeaderMap::new(),
+            filter_refused: Arc::new(AtomicBool::new(false)),
+            debug: DebugSink::from_env(),
+        }
+    }
+
+    /// The request builder with credentials and configured headers attached.
+    /// The configured ones come last: an explicit `Authorization` must win over
+    /// the backend's own bearer token.
+    fn authorize(
+        &self,
+        backend: &dyn Backend,
+        rb: reqwest::RequestBuilder,
+    ) -> reqwest::RequestBuilder {
+        let rb = backend.auth(rb);
+        if self.extra.is_empty() {
+            rb
+        } else {
+            rb.headers(self.extra.clone())
+        }
+    }
+
+    /// The endpoint and the header *names* of the request, for a run record.
+    /// `None` for a transport the caller supplied, which has no endpoint to
+    /// name. Header values never appear here.
+    pub fn endpoint_record(&self) -> Option<EndpointRecord> {
+        let Inner::Http { backend, .. } = &self.inner else {
+            return None;
+        };
+        Some(EndpointRecord {
+            url: backend.url(false),
+            headers: header_names(backend.as_ref(), &self.extra),
+        })
     }
 
     /// Provider name for logs and the status footer ("openrouter", "openai", …).
     pub fn label(&self) -> &'static str {
-        self.backend.label()
+        match &self.inner {
+            Inner::Http { backend, .. } => backend.label(),
+            Inner::Custom(transport) => transport.label(),
+        }
     }
 
     /// Model id this provider was built with, for cost records.
@@ -589,17 +1001,46 @@ impl Provider {
         messages: &[Message],
         tools: &[Value],
     ) -> Result<(Message, Usage), String> {
-        let body = self.backend.body(messages, tools, false);
-        let rb = self.backend.auth(self.client.post(self.backend.url(false)));
-        let resp = rb
-            .json(&body)
-            .timeout(http_timeout())
-            .send()
-            .await
-            .map_err(|e| format!("request failed: {e}"))?;
+        let (client, backend) = match &self.inner {
+            Inner::Custom(transport) => return transport.complete(messages, tools).await,
+            Inner::Http { client, backend } => (client, backend),
+        };
+        let mut body = backend.body(messages, tools, false);
+        if self.filter_refused.load(Ordering::Relaxed) {
+            set_parameter_filter_off(&mut body);
+        }
+        let mut relaxed = false;
+        loop {
+            let dump = self.debug.as_ref().map(|sink| {
+                sink.request(
+                    &backend.url(false),
+                    authorization_note(&self.extra),
+                    header_names(backend.as_ref(), &self.extra),
+                    &body,
+                )
+            });
+            let rb = self.authorize(backend.as_ref(), client.post(backend.url(false)));
+            let resp = rb
+                .json(&body)
+                .timeout(http_timeout())
+                .send()
+                .await
+                .map_err(|e| transport_error(&e))?;
 
-        if !resp.status().is_success() {
             let status = resp.status();
+            if status.is_success() {
+                let text = resp
+                    .text()
+                    .await
+                    .map_err(|e| format!("bad response: {e}"))?;
+                if let (Some(sink), Some(id)) = (&self.debug, dump) {
+                    sink.response(id, status.as_u16(), &text);
+                }
+                let parsed: Value =
+                    serde_json::from_str(&text).map_err(|e| format!("bad response: {e}"))?;
+                return backend.parse(parsed);
+            }
+
             let text = match resp.text().await {
                 Ok(t) => t,
                 Err(e) => {
@@ -607,14 +1048,21 @@ impl Provider {
                     format!("<body unavailable: {e}>")
                 }
             };
-            return Err(format!("{} {status}: {text}", self.backend.label()));
+            if let (Some(sink), Some(id)) = (&self.debug, dump) {
+                sink.response(id, status.as_u16(), &text);
+            }
+            if !relaxed && relax_parameter_filter(&mut body, status.as_u16(), &text) {
+                if !self.filter_refused.swap(true, Ordering::Relaxed) {
+                    crate::info!(
+                        "{}: the pool refused the parameter filter; retrying without it",
+                        backend.label()
+                    );
+                }
+                relaxed = true;
+                continue;
+            }
+            return Err(format!("{} {status}: {text}", backend.label()));
         }
-
-        let parsed: Value = resp
-            .json()
-            .await
-            .map_err(|e| format!("bad response: {e}"))?;
-        self.backend.parse(parsed)
     }
 
     /// Streaming completion, retrying once when nothing was emitted yet (so a
@@ -657,21 +1105,43 @@ impl Provider {
         tools: &[Value],
         on_text: &mut (dyn FnMut(&str) + Send),
     ) -> Result<(Message, Usage), String> {
-        let body = self.backend.body(messages, tools, true);
-        let send = self
-            .backend
-            .auth(self.client.post(self.backend.url(true)))
-            .json(&body)
-            .send();
+        let (client, backend) = match &self.inner {
+            Inner::Custom(transport) => {
+                return transport.stream(messages, tools, on_text).await;
+            }
+            Inner::Http { client, backend } => (client, backend),
+        };
+        let mut body = backend.body(messages, tools, true);
+        if self.filter_refused.load(Ordering::Relaxed) {
+            set_parameter_filter_off(&mut body);
+        }
         // Bound the wait for response headers; the body is covered by the
         // per-chunk stall timeout below.
         let deadline = http_timeout();
-        let mut resp = tokio::time::timeout(deadline, send)
-            .await
-            .map_err(|_| format!("no response headers within {}s", deadline.as_secs()))?
-            .map_err(|e| format!("request failed: {e}"))?;
-
-        if !resp.status().is_success() {
+        let mut relaxed = false;
+        #[allow(unused_assignments)]
+        let mut dump_id: Option<usize> = None;
+        let mut resp = loop {
+            let dump = self.debug.as_ref().map(|sink| {
+                sink.request(
+                    &backend.url(true),
+                    authorization_note(&self.extra),
+                    header_names(backend.as_ref(), &self.extra),
+                    &body,
+                )
+            });
+            dump_id = dump;
+            let send = self
+                .authorize(backend.as_ref(), client.post(backend.url(true)))
+                .json(&body)
+                .send();
+            let resp = tokio::time::timeout(deadline, send)
+                .await
+                .map_err(|_| format!("no response headers within {}s", deadline.as_secs()))?
+                .map_err(|e| transport_error(&e))?;
+            if resp.status().is_success() {
+                break resp;
+            }
             let status = resp.status();
             let text = match tokio::time::timeout(Duration::from_secs(10), resp.text()).await {
                 Ok(Ok(t)) => t,
@@ -681,9 +1151,27 @@ impl Provider {
                 }
                 Err(_) => "<body read timed out after 10s>".to_string(),
             };
-            return Err(format!("{} {status}: {text}", self.backend.label()));
-        }
+            if let (Some(sink), Some(id)) = (&self.debug, dump) {
+                sink.response(id, status.as_u16(), &text);
+            }
+            if !relaxed && relax_parameter_filter(&mut body, status.as_u16(), &text) {
+                if !self.filter_refused.swap(true, Ordering::Relaxed) {
+                    crate::info!(
+                        "{}: the pool refused the parameter filter; retrying without it",
+                        backend.label()
+                    );
+                }
+                relaxed = true;
+                continue;
+            }
+            return Err(format!("{} {status}: {text}", backend.label()));
+        };
 
+        let status = resp.status().as_u16();
+        // The bytes the provider sent, kept only when a dump was asked for: the
+        // assembled message is Thegan's shape, and a rejection is easier to
+        // quote from what actually arrived.
+        let mut raw: Vec<u8> = Vec::new();
         let mut st = StreamState::default();
         // Byte buffer: we only decode complete SSE lines, so a multi-byte
         // character split across two network chunks cannot be corrupted.
@@ -706,6 +1194,9 @@ impl Provider {
                     return Err(format!("stream stalled: no data for {}s", stall.as_secs()));
                 }
             };
+            if self.debug.is_some() {
+                raw.extend_from_slice(&chunk);
+            }
             buf.extend_from_slice(&chunk);
             while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
                 let line: Vec<u8> = buf.drain(..=pos).collect();
@@ -723,7 +1214,7 @@ impl Provider {
                     st.done = true;
                     break 'stream;
                 }
-                self.backend.stream_event(data, &mut st, on_text)?;
+                backend.stream_event(data, &mut st, on_text)?;
                 if st.done {
                     break 'stream;
                 }
@@ -738,12 +1229,118 @@ impl Provider {
             }
         }
 
-        finalize(st)
+        let finished = finalize(st)?;
+        if let (Some(sink), Some(id)) = (&self.debug, dump_id) {
+            sink.response(id, status, &String::from_utf8_lossy(&raw));
+        }
+        Ok(finished)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::{
+        endpoint_of, env_flag, parse_headers, ENDPOINT_ENV, HEADERS_ENV, INSECURE_TLS_ENV,
+    };
+
+    #[test]
+    fn the_parameter_filter_is_relaxed_once_and_only_when_it_was_asked_for() {
+        let filtered = "{\"error\":{\"code\":404,\"message\":\"No endpoints found that can handle the requested parameters\",\"metadata\":{\"failed_routing_step\":\"Filter by Parameters\"}}}";
+        let mut body = serde_json::json!({
+            "model": "m",
+            "provider": {"require_parameters": true, "only": ["openai"]}
+        });
+        assert!(relax_parameter_filter(&mut body, 404, filtered));
+        assert_eq!(body["provider"]["require_parameters"], false);
+        // The rest of the block is left alone: a pinned upstream stays pinned.
+        assert_eq!(body["provider"]["only"][0], "openai");
+        // A second pass changes nothing, so the caller retries exactly once.
+        assert!(!relax_parameter_filter(&mut body, 404, filtered));
+
+        // A 404 that is not about the filter is a real failure.
+        let mut body = serde_json::json!({"provider": {"require_parameters": true}});
+        assert!(!relax_parameter_filter(&mut body, 404, "no such model"));
+        // And a request that never asked for the filter has nothing to relax.
+        let mut body = serde_json::json!({"model": "m"});
+        assert!(!relax_parameter_filter(&mut body, 404, filtered));
+        assert!(!parameter_filter_rejected("no such model"));
+    }
+
+    #[test]
+    fn the_endpoint_record_names_the_url_and_the_header_names_never_values() {
+        let provider = Provider::new(Api::OpenRouter, "secret-key", "m");
+        let record = provider
+            .endpoint_record()
+            .expect("an HTTP provider has one");
+        assert!(
+            record.url.starts_with("https://openrouter.ai/"),
+            "{}",
+            record.url
+        );
+        assert_eq!(record.headers, vec!["authorization".to_string()]);
+        assert!(!record.url.contains("secret-key"));
+        assert!(!record.headers.iter().any(|h| h.contains("secret-key")));
+
+        let anthropic = Provider::new(Api::Anthropic, "secret-key", "m");
+        let record = anthropic.endpoint_record().unwrap();
+        assert!(record.headers.contains(&"x-api-key".to_string()));
+        assert!(record.headers.contains(&"anthropic-version".to_string()));
+    }
+
+    #[test]
+    fn the_endpoint_override_prefers_the_provider_then_the_generic_one() {
+        assert_eq!(
+            endpoint_of(None, None, "https://default"),
+            "https://default"
+        );
+        assert_eq!(
+            endpoint_of(None, Some("https://generic".into()), "https://default"),
+            "https://generic"
+        );
+        assert_eq!(
+            endpoint_of(
+                Some("https://own".into()),
+                Some("https://generic".into()),
+                "https://default"
+            ),
+            "https://own"
+        );
+        // An empty value is a mistake, not an instruction to post nowhere.
+        assert_eq!(
+            endpoint_of(Some("  ".into()), Some("https://generic".into()), "d"),
+            "https://generic"
+        );
+        assert_eq!(endpoint_of(Some(String::new()), None, "d"), "d");
+    }
+
+    #[test]
+    fn the_generic_endpoint_constant_is_named_where_a_reader_looks() {
+        assert_eq!(ENDPOINT_ENV, "THEGAN_ENDPOINT");
+        assert_eq!(HEADERS_ENV, "THEGAN_HEADERS");
+        assert_eq!(INSECURE_TLS_ENV, "THEGAN_INSECURE_TLS");
+    }
+
+    #[test]
+    fn headers_parse_as_name_value_pairs_and_the_bad_ones_are_reported() {
+        let (map, bad) = parse_headers(
+            "X-Api-Version: 2025-11-01 ; CF-Access-Client-Id: abc; ;nonsense; : novalue",
+        );
+        assert_eq!(map.get("x-api-version").unwrap(), "2025-11-01");
+        assert_eq!(map.get("cf-access-client-id").unwrap(), "abc");
+        // `nonsense` has no colon; `: novalue` has no name.
+        assert_eq!(bad, vec!["nonsense".to_string(), ": novalue".to_string()]);
+        assert_eq!(parse_headers("").0.len(), 0);
+    }
+
+    #[test]
+    fn the_insecure_switch_is_on_unless_it_is_explicitly_off() {
+        for on in ["1", "true", "yes", "on", "", "TRUE", " On "] {
+            assert!(env_flag(on), "{on:?} should be on");
+        }
+        for off in ["0", "false", "no", "off", "OFF", " No "] {
+            assert!(!env_flag(off), "{off:?} should be off");
+        }
+    }
     use super::*;
     use serde_json::json;
 

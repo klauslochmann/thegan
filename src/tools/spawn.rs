@@ -12,6 +12,12 @@
 //! delivery with `mark_notified`. A crash between delivery and the marker can
 //! therefore repeat a notice, but a finished job is never silently lost.
 
+// The chat surface consumes the job-notification half of this module
+// (`prime`, `poll`, `mark_notified`, `FinishedJob`). A library build without
+// `chat` still uses `run` and `jobs_root`; the rest is inert rather than
+// wrong, so it may be unused there.
+#![cfg_attr(not(feature = "chat"), allow(dead_code))]
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};

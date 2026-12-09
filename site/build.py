@@ -208,7 +208,7 @@ thegan: env template written to ~/.config/thegan/env.example
 <p class="sub">Every feature earns its place. Everything else is left to the tools you already trust — Linux, systemd and plain files.</p>
 <div class="grid">
 <article class="card"><div class="ico">🦀</div><h3>100% Rust</h3><p>Only tokio, reqwest, serde and serde_json. No framework, no SDK — the Telegram Bot API and every model provider are hand-rolled.</p></article>
-<article class="card"><div class="ico">🔁</div><h3>Own agent loop</h3><p>One turn loop with sequential tool calls and a hard <code>max_turns</code> cap, ported from the Pi agent. Easy to read, easy to audit.</p></article>
+<article class="card"><div class="ico">🔁</div><h3>Own agent loop</h3><p>One turn loop with a hard <code>max_turns</code> cap, ported from the Pi agent. A batch of independent tool calls runs at the same time; results stay in call order. Easy to read, easy to audit.</p></article>
 <article class="card"><div class="ico">🌐</div><h3>Web search, built in</h3><p><code>web_search</code> and <code>web_fetch</code>: Tavily, Google Programmable Search, your own SearxNG, DuckDuckGo or Wikipedia — tried in the order you set. No extra service, and no scraping of the big engines.</p></article>
 <article class="card"><div class="ico">🧠</div><h3>File-based memory</h3><p>A curated <code>core.md</code> injected every turn plus a searchable <code>log.jsonl</code>. No database, no embeddings — just files you can <code>grep</code>.</p></article>
 <article class="card"><div class="ico">📎</div><h3>Files in, files out</h3><p>Send a photo, PDF or voice note and Thegan fetches it, saves it and drops its path into the prompt. Images go straight to a vision model — no extra service.</p></article>
@@ -280,7 +280,9 @@ ENV = [
 ("THEGAN_UTILITY_MODEL","no","google/gemma-4-26b-a4b-it","Cheap model for live status summaries; empty disables them."),
 ("THEGAN_LANGUAGE","no","OS locale, else en","Language the status line and the /jobs descriptions are written in, as a short code (de, fr, en, \u2026). Unset, the OS locale decides (LC_ALL, LC_MESSAGES, LANG, LANGUAGE); if that names no language either, English is used."),
 ("THEGAN_MAX_TURNS","no","50","Hard cap on tool-call turns per message."),
-("THEGAN_COMPACT_AT","no","100000","Token threshold that triggers history compaction."),
+("THEGAN_CONTEXT_WINDOW","no","\u2014","The context budget to work within, in tokens. Not necessarily the model's maximum: a model can be good to 1M and sloppy past 200k, and the useful number is the one to stay under. Set, the compaction trigger is derived as this budget minus THEGAN_COMPACT_RESERVE. Unset, the trigger is THEGAN_COMPACT_AT, and Thegan warns at startup when that is only the built-in default."),
+("THEGAN_COMPACT_RESERVE","no","16384","Tokens kept free under the context window so the summary request itself still fits."),
+("THEGAN_COMPACT_AT","no","100000","The token threshold that triggers history compaction, stated outright. Wins over the value derived from THEGAN_CONTEXT_WINDOW, so THEGAN_COMPACT_AT=100000 against a 1M model means exactly that."),
 ("THEGAN_BASH_TIMEOUT","no","60","Seconds before a bash tool call is killed."),
 ("THEGAN_TURN_TIMEOUT","no","300","Seconds before a stuck turn is force-stopped."),
 ("THEGAN_STREAM_STALL","no","60","Seconds before a stalled model stream is aborted."),
@@ -307,6 +309,8 @@ ENV = [
 ("THEGAN_SOCKET","no","/tmp/thegan.sock","Unix socket (or loopback port file) that --send talks to; default /tmp/thegan.sock, %TEMP%\\thegan.sock on Windows."),
 ("THEGAN_DAILY_BUDGET","no","—","Report-only daily spend budget in USD; the footer shows today's cost and one chat notice per day is sent when it is exceeded. Turns are never blocked."),
 ("THEGAN_COST_MAX","no","2000","Lines kept in cost.jsonl before the oldest move to cost.1.jsonl."),
+("THEGAN_TOOLS","no","—","Comma-separated allow-list of tool names the agent may use; unset means every tool the process can offer. A trailing * matches a family, so mcp__* reaches every MCP tool. --tools overrides it."),
+("THEGAN_NO_TOOLS","no","—","Comma-separated deny-list, applied after the allow-list so it always wins. --no-tools overrides it."),
 ("THEGAN_LOG","no","info","quiet, info or debug."),
 ("THEGAN_MEMORY","no","core+log","off, core or core+log."),
 ("THEGAN_MEMORY_DIR","no","$XDG_DATA_HOME/thegan","Where core.md and log.jsonl live."),

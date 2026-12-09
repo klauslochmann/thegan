@@ -1,6 +1,9 @@
-//! Tool registry. Every tool is always enabled — thegan has no permission layer.
+//! Tool registry. Every tool is enabled unless a filter says otherwise — thegan
+//! has no permission layer, but `THEGAN_TOOLS`/`--tools` and
+//! `THEGAN_NO_TOOLS`/`--no-tools` narrow the advertised set (a headless review
+//! run wants `read`, `grep` and `bash`, not `write`).
 //!
-//! One exception is not a permission but a capability: `send_file` exists
+//! One exception is not a filter either, it is a capability: `send_file` exists
 //! only where a chat does. The serving channel installs a
 //! [`crate::config::Sender`] at startup, and without one the tool is left out
 //! of the advertised list instead of failing when the model calls it.
@@ -8,6 +11,7 @@
 mod bash;
 mod edit;
 mod grep;
+#[cfg(feature = "mcp")]
 pub(crate) mod mcp;
 mod read;
 mod send_file;
@@ -50,31 +54,184 @@ pub(crate) fn check_regular_file(path: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Built-in tool names, for validating a filter before a run starts. A typo in
+/// `--tools` would otherwise silently hide every tool. A host that adds tools
+/// through [`ToolRegistry::with_tool`] validates against its own set instead.
+pub const BUILTIN_NAMES: &[&str] = &[
+    "bash",
+    "spawn",
+    "read",
+    "write",
+    "edit",
+    "grep",
+    "web_search",
+    "web_fetch",
+    "send_file",
+    "memory",
+];
+
+/// Filter entries that name no tool we know: neither a built-in, nor a
+/// wildcard, nor an MCP name (`mcp__<server>__<tool>`). Returned in the order
+/// they were given so the error message reads like the argument.
+pub fn unknown_tool_names(allow: &[String], deny: &[String]) -> Vec<String> {
+    allow
+        .iter()
+        .chain(deny)
+        .filter(|name| {
+            let n = name.as_str();
+            !(BUILTIN_NAMES.contains(&n)
+                || n.starts_with("mcp__")
+                || n.contains('*')
+                || n.contains('?'))
+        })
+        .cloned()
+        .collect()
+}
+
+/// A filter entry against a tool name. `*` matches everything, a trailing `*`
+/// matches a prefix (so `mcp__*` reaches every MCP tool of every server), and
+/// anything else must match exactly.
+fn filter_matches(pattern: &str, name: &str) -> bool {
+    if pattern == "*" {
+        return true;
+    }
+    match pattern.strip_suffix('*') {
+        Some(prefix) => name.starts_with(prefix),
+        None => pattern == name,
+    }
+}
+
 pub struct ToolRegistry {
     /// `<memory dir>/jobs`; passed to the spawn tool so it follows the loaded
     /// configuration instead of re-reading `THEGAN_MEMORY_DIR`.
     jobs_root: std::path::PathBuf,
+    /// Tool names to offer (`THEGAN_TOOLS`/`--tools`). Empty means every tool.
+    allow: Vec<String>,
+    /// Tool names to leave out (`THEGAN_NO_TOOLS`/`--no-tools`). Wins over
+    /// `allow`.
+    deny: Vec<String>,
     /// External MCP servers (`THEGAN_MCP_SERVERS`), connected once at startup.
     /// `None` when nothing is configured, which is the default and keeps the
-    /// whole MCP path — and its subprocesses — out of the way.
+    /// whole MCP path — and its subprocesses — out of the way. Absent entirely
+    /// without the `mcp` feature.
+    #[cfg(feature = "mcp")]
     mcp: Option<Arc<mcp::Pool>>,
+    /// A root the read-only tools resolve relative paths against. `None` — the
+    /// default — means the process's working directory, which is what a CLI
+    /// wants; a host that reviews a tree somewhere else sets it.
+    root: Option<std::path::PathBuf>,
     /// How to reach the chat, installed by the serving channel. `None` in the
     /// local CLI: there is no chat, so `send_file` is not offered at all
     /// instead of failing at call time.
     sender: Option<Arc<dyn crate::config::Sender>>,
+    /// Tools the host added ([`ToolRegistry::with_tool`]). Offered after the
+    /// built-ins and dispatched before them, so a library can name a tool the
+    /// binary does not know — errwise's `submit_findings`, say.
+    custom: Vec<CustomTool>,
+}
+
+/// One tool a host adds on top of the built-ins.
+///
+/// The handler runs on the tool thread, like a built-in: it must not touch the
+/// tokio runtime, and it takes the parsed arguments and returns the text the
+/// model sees. Its result is passed through as-is — the host owns that size —
+/// unlike a built-in, whose output the registry caps.
+pub struct CustomTool {
+    pub name: String,
+    pub spec: Value,
+    pub handler: Box<dyn Fn(&Value) -> String + Send + Sync>,
 }
 
 impl ToolRegistry {
     pub fn new(jobs_root: std::path::PathBuf) -> Self {
-        let mcp = mcp::Pool::from_env().map(Arc::new);
-        if let Some(pool) = &mcp {
-            pool.report();
-        }
+        // MCP servers are subprocesses; without the feature the registry does
+        // not even read `THEGAN_MCP_SERVERS`.
+        #[cfg(feature = "mcp")]
+        let mcp = {
+            let pool = mcp::Pool::from_env().map(Arc::new);
+            if let Some(pool) = &pool {
+                pool.report();
+            }
+            pool
+        };
         ToolRegistry {
             jobs_root,
+            allow: Vec::new(),
+            deny: Vec::new(),
+            #[cfg(feature = "mcp")]
             mcp,
+            root: None,
             sender: None,
+            custom: Vec::new(),
         }
+    }
+
+    /// Narrow the tools the model is offered and allowed to call. The registry
+    /// is the only place the filter is applied, so the advertised schemas and
+    /// the dispatch cannot drift apart.
+    pub fn with_filter(mut self, allow: Vec<String>, deny: Vec<String>) -> Self {
+        self.allow = allow;
+        self.deny = deny;
+        self
+    }
+
+    /// Whether `name` survives the filter. Unknown names are refused rather
+    /// than passed to a tool, so a typo cannot look like a model failure.
+    pub fn enabled(&self, name: &str) -> bool {
+        let allowed = self.allow.is_empty() || self.allow.iter().any(|p| filter_matches(p, name));
+        let denied = self.deny.iter().any(|p| filter_matches(p, name));
+        allowed && !denied
+    }
+
+    /// The names this registry advertises, in order.
+    pub fn names(&self) -> Vec<String> {
+        spec_names(&self.specs())
+    }
+
+    /// Every name the process *could* offer, ignoring the filter. Used to tell
+    /// a filter that narrows things from one that leaves nothing behind.
+    pub fn all_names(&self) -> Vec<String> {
+        let mut specs = self.core_specs();
+        if self.sender.is_some() {
+            specs.push(send_file::spec());
+        }
+        #[cfg(feature = "mcp")]
+        if let Some(pool) = &self.mcp {
+            specs.extend(pool.specs());
+        }
+        spec_names(&specs)
+    }
+
+    /// A filter that leaves nothing to call is always a mistake — the run would
+    /// start with no tool at all, and an empty value already means "no filter".
+    /// This is what catches a wildcard that matches nothing, `--tools 'mcp__*'`
+    /// on a host without MCP servers say; without it the typo looks exactly
+    /// like a model that refuses to work.
+    ///
+    /// `extra` names tools the caller adds on top of the registry, in practice
+    /// `memory`, which the agent offers itself.
+    pub fn filter_problem(&self, extra: Option<&str>) -> Option<String> {
+        if self.allow.is_empty() && self.deny.is_empty() {
+            return None;
+        }
+        if !self.names().is_empty() {
+            return None;
+        }
+        // Nothing advertised. A tool the caller adds itself still counts, so
+        // ask about that one before calling the filter a mistake.
+        if extra.is_some_and(|name| self.enabled(name)) {
+            return None;
+        }
+        let mut available = self.all_names();
+        if let Some(name) = extra {
+            available.push(name.to_string());
+        }
+        Some(format!(
+            "the tool filter leaves no tool enabled\n  allowed:   {}\n  denied:    {}\n  available: {}",
+            listed(&self.allow, "(all)"),
+            listed(&self.deny, "(none)"),
+            available.join(", ")
+        ))
     }
 
     /// Install the channel that `send_file` uploads through. Called by the
@@ -85,11 +242,43 @@ impl ToolRegistry {
         self
     }
 
-    /// JSON schemas advertised to the model.
+    /// Resolve a relative `path` argument under this root.
+    ///
+    /// A host that works on a tree other than the process's working directory —
+    /// a checkout in a temporary directory, say — points `read` and `grep` at it
+    /// here. An absolute path is left alone: setting a root gives relative paths
+    /// a home, it does not forbid absolute ones.
+    pub fn with_root(mut self, root: impl Into<std::path::PathBuf>) -> Self {
+        self.root = Some(root.into());
+        self
+    }
+
+    /// Add a tool the binary does not ship. The name is offered to the model
+    /// with `spec` (a `{"type":"function","function":{…}}` object) and
+    /// dispatched to `handler`, which runs on the tool thread like a built-in
+    /// and must not touch the tokio runtime. Insertion order is kept, so a host
+    /// can rely on the position of its own tools in the advertised list.
+    pub fn with_tool(
+        mut self,
+        name: impl Into<String>,
+        spec: Value,
+        handler: impl Fn(&Value) -> String + Send + Sync + 'static,
+    ) -> Self {
+        self.custom.push(CustomTool {
+            name: name.into(),
+            spec,
+            handler: Box::new(handler),
+        });
+        self
+    }
+
+    /// JSON schemas advertised to the model, after the filter.
     pub fn specs(&self) -> Vec<Value> {
+        #[cfg_attr(not(feature = "mcp"), allow(unused_mut))]
         let mut specs = self.builtin_specs();
+        #[cfg(feature = "mcp")]
         if let Some(pool) = &self.mcp {
-            specs.extend(pool.specs());
+            specs.extend(pool.specs().into_iter().filter(|s| spec_enabled(self, s)));
         }
         specs
     }
@@ -102,11 +291,12 @@ impl ToolRegistry {
         if self.sender.is_some() {
             specs.push(send_file::spec());
         }
+        specs.retain(|s| spec_enabled(self, s));
         specs
     }
 
     fn core_specs(&self) -> Vec<Value> {
-        vec![
+        let mut specs = vec![
             json!({
                 "type": "function",
                 "function": {
@@ -186,12 +376,17 @@ impl ToolRegistry {
                 "type": "function",
                 "function": {
                     "name": "grep",
-                    "description": "Search files under a directory (or a single file) for a substring. Skips binary/huge files and stops after 500 matches.",
+                    "description": "Search file contents for a pattern. Returns matching lines with file paths and line numbers. Respects .gitignore. Output is truncated to 100 matches or 50KB (whichever is hit first). Long lines are truncated to 500 chars. The pattern is a regular expression unless `literal` is true: `a|b` is an alternation, not the text \"a|b\", so pass `literal: true` for a name that contains regex characters.",
                     "parameters": {
                         "type": "object",
                         "properties": {
-                            "pattern": { "type": "string" },
-                            "path": { "type": "string" }
+                            "pattern": { "type": "string", "description": "Search pattern (regex or literal string)" },
+                            "path": { "type": "string", "description": "Directory or file to search (default: current directory)" },
+                            "glob": { "type": "string", "description": "Filter files by glob pattern, relative to path, e.g. '*.ts', 'src/**/*.ts' or '**/*.spec.ts'. A pattern without '/' matches file names at any depth" },
+                            "ignoreCase": { "type": "boolean", "description": "Case-insensitive search (default: false)" },
+                            "literal": { "type": "boolean", "description": "Treat pattern as literal string instead of regex (default: false)" },
+                            "context": { "type": "integer", "description": "Number of lines to show before and after each match (default: 0)" },
+                            "limit": { "type": "integer", "description": "Maximum number of matches to return (default: 100)" }
                         },
                         "required": ["pattern"]
                     }
@@ -227,7 +422,12 @@ impl ToolRegistry {
                     }
                 }
             }),
-        ]
+        ];
+        // A host's own tools come last: the built-ins keep the positions a
+        // model has seen before, and a host tool is an addition, not a
+        // replacement.
+        specs.extend(self.custom.iter().map(|tool| tool.spec.clone()));
+        specs
     }
 
     /// Execute a tool by name with raw JSON arguments; never fails, returns text.
@@ -237,10 +437,24 @@ impl ToolRegistry {
         if cancel.load(Ordering::Relaxed) {
             return "[cancelled]".into();
         }
+        // The filter is enforced here as well as in `specs`: a model that
+        // echoes a tool call from an earlier turn must not slip past it.
+        if !self.enabled(name) {
+            return format!("error: tool '{name}' is switched off");
+        }
         let value: Value = match serde_json::from_str(args) {
             Ok(v) => v,
             Err(e) => return format!("error: invalid JSON arguments: {e}"),
         };
+        let value = match &self.root {
+            Some(root) => rooted(root, name, value),
+            None => value,
+        };
+        // A host tool is dispatched before the built-ins: it was added
+        // deliberately, and its name is not one the binary would answer.
+        if let Some(tool) = self.custom.iter().find(|tool| tool.name == name) {
+            return (tool.handler)(&value);
+        }
         let raw = match name {
             "bash" => bash::run(&value, cancel),
             "spawn" => spawn::run(&value, &self.jobs_root),
@@ -253,6 +467,7 @@ impl ToolRegistry {
             "send_file" => send_file::run(&value, self.sender.as_deref()),
             // MCP tools carry the `mcp__<server>__<tool>` prefix, so a built-in
             // name can never be shadowed by a remote one.
+            #[cfg(feature = "mcp")]
             other if mcp::is_mcp_tool(other) => match &self.mcp {
                 Some(pool) => {
                     let args = match mcp::parse_args(args) {
@@ -268,6 +483,61 @@ impl ToolRegistry {
         // bash keeps the tail (errors live at the bottom); the rest keep the head.
         cap(&raw, name == "bash")
     }
+}
+
+/// Rewrite a relative `path` argument so `read` and `grep` look under `root`.
+/// A `grep` with no path searches the root; a `read` with no path is left as it
+/// is, so the tool reports the missing argument instead of reading a directory.
+fn rooted(root: &std::path::Path, tool: &str, mut args: Value) -> Value {
+    if !matches!(tool, "read" | "grep") {
+        return args;
+    }
+    let current = args.get("path").and_then(Value::as_str);
+    let resolved = match current {
+        Some(path) if !path.is_empty() && path != "." => {
+            let path = std::path::Path::new(path);
+            if path.is_absolute() {
+                path.to_path_buf()
+            } else {
+                root.join(path)
+            }
+        }
+        Some(_) => root.to_path_buf(),
+        None if tool == "grep" => root.to_path_buf(),
+        None => return args,
+    };
+    if let Some(object) = args.as_object_mut() {
+        object.insert(
+            "path".into(),
+            Value::String(resolved.to_string_lossy().into_owned()),
+        );
+    }
+    args
+}
+
+/// A list for a message, or the word for "nothing was given".
+fn listed(names: &[String], empty: &str) -> String {
+    if names.is_empty() {
+        empty.to_string()
+    } else {
+        names.join(", ")
+    }
+}
+
+/// The tool names of a list of advertised specs.
+fn spec_names(specs: &[Value]) -> Vec<String> {
+    specs
+        .iter()
+        .filter_map(|s| s["function"]["name"].as_str().map(str::to_string))
+        .collect()
+}
+
+/// Whether one advertised spec survived the registry's filter.
+fn spec_enabled(reg: &ToolRegistry, spec: &Value) -> bool {
+    spec["function"]["name"]
+        .as_str()
+        .map(|n| reg.enabled(n))
+        .unwrap_or(false)
 }
 
 /// Trim tool output to the line and byte caps, keeping the chosen end and
@@ -331,11 +601,13 @@ impl ToolRegistry {
     }
 
     /// One line per configured MCP server, or `None` when none are configured.
+    #[cfg(feature = "mcp")]
     pub(crate) fn mcp_health(&self) -> Option<String> {
         self.mcp.as_ref().map(|pool| pool.health())
     }
 
     /// Clone the pool handle for lock-free status reporting.
+    #[cfg(feature = "mcp")]
     pub(crate) fn mcp_pool(&self) -> Option<Arc<mcp::Pool>> {
         self.mcp.clone()
     }
@@ -344,8 +616,27 @@ impl ToolRegistry {
 #[cfg(test)]
 mod tests {
     use super::{cap, ToolRegistry, MAX_OUTPUT_BYTES};
-    use serde_json::Value;
+    use serde_json::{json, Value};
     use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn a_host_tool_is_offered_and_dispatched() {
+        let spec = json!({
+            "type": "function",
+            "function": { "name": "submit_findings", "parameters": { "type": "object" } }
+        });
+        let registry = ToolRegistry::new(std::env::temp_dir())
+            .with_tool("submit_findings", spec, |args| format!("got {}", args["n"]))
+            // A `--tools` list naming a host tool must not look like a typo.
+            .with_filter(vec!["submit_findings".into()], Vec::new());
+        assert_eq!(registry.names(), vec!["submit_findings".to_string()]);
+        assert!(registry.filter_problem(None).is_none());
+        let cancel = AtomicBool::new(false);
+        assert_eq!(
+            registry.call("submit_findings", r#"{"n":3}"#, &cancel),
+            "got 3"
+        );
+    }
 
     fn big() -> String {
         (1..=5000)
@@ -426,6 +717,87 @@ mod tests {
         // Dispatch reaches the sender through the same registry.
         let out = with.call("send_file", r#"{"path":"/tmp/x"}"#, &AtomicBool::new(false));
         assert!(out.contains("sent x"), "{out}");
+    }
+
+    #[test]
+    fn a_filter_narrows_the_advertised_tools_and_the_dispatch() {
+        let dir = std::env::temp_dir().join(format!("thegan-filter-{}", std::process::id()));
+        // Allow-list: only what is named survives.
+        let only_read = ToolRegistry::new(dir.clone())
+            .with_filter(vec!["read".into(), "grep".into()], Vec::new());
+        let mut offered = names(&only_read.specs());
+        offered.sort();
+        assert_eq!(offered, vec!["grep".to_string(), "read".to_string()]);
+        assert!(only_read.enabled("read"));
+        assert!(!only_read.enabled("bash"));
+        // A disabled tool is refused instead of executed.
+        let out = only_read.call("bash", r#"{"command":"true"}"#, &AtomicBool::new(false));
+        assert!(out.contains("switched off"), "{out}");
+
+        // Deny-list: everything except what is named.
+        let no_write = ToolRegistry::new(dir.clone())
+            .with_filter(Vec::new(), vec!["write".into(), "edit".into()]);
+        assert!(no_write.enabled("read"));
+        assert!(!no_write.enabled("write"));
+        assert!(!names(&no_write.specs()).contains(&"edit".to_string()));
+
+        // Deny wins over allow.
+        let both = ToolRegistry::new(dir.clone())
+            .with_filter(vec!["read".into(), "bash".into()], vec!["bash".into()]);
+        assert!(both.enabled("read"));
+        assert!(!both.enabled("bash"));
+
+        // A trailing wildcard reaches a family, `*` reaches everything.
+        let mcp_only =
+            ToolRegistry::new(dir.clone()).with_filter(vec!["mcp__*".into()], Vec::new());
+        assert!(mcp_only.enabled("mcp__fs__read_file"));
+        assert!(!mcp_only.enabled("read"));
+        assert!(ToolRegistry::new(dir)
+            .with_filter(vec!["*".into()], Vec::new())
+            .enabled("web_fetch"));
+    }
+
+    /// A typo must be caught before the run, not by the model discovering that
+    /// it has no tools left.
+    #[test]
+    fn unknown_filter_names_are_reported() {
+        let unknown = super::unknown_tool_names(
+            &["read".into(), "reed".into()],
+            &["mcp__x__y".into(), "web*".into()],
+        );
+        assert_eq!(unknown, vec!["reed".to_string()]);
+    }
+
+    /// A filter that keeps nothing must be refused before the run starts, not
+    /// discovered by a model that has no tools left to call.
+    #[test]
+    fn a_filter_that_keeps_nothing_is_reported() {
+        let dir = std::env::temp_dir().join(format!("thegan-empty-{}", std::process::id()));
+        // No filter: nothing to report.
+        assert!(ToolRegistry::new(dir.clone()).filter_problem(None).is_none());
+        // A narrow filter is fine.
+        let fine = ToolRegistry::new(dir.clone()).with_filter(vec!["read".into()], Vec::new());
+        assert!(fine.filter_problem(None).is_none());
+        assert!(fine.names().contains(&"read".to_string()));
+
+        // A wildcard that matches no tool: the exact trap a plain name check
+        // cannot see, because `*` and `?` are legal in a filter entry.
+        let broken = ToolRegistry::new(dir.clone()).with_filter(vec!["zzz*".into()], Vec::new());
+        assert!(broken.names().is_empty());
+        assert!(broken.all_names().contains(&"bash".to_string()));
+        let problem = broken.filter_problem(None).expect("a problem");
+        assert!(problem.contains("no tool enabled"), "{problem}");
+        assert!(problem.contains("zzz*"), "{problem}");
+
+        // Everything denied.
+        let denied = ToolRegistry::new(dir.clone()).with_filter(Vec::new(), vec!["*".into()]);
+        assert!(denied.filter_problem(None).is_some());
+
+        // `memory` is offered by the agent, not the registry, so the caller
+        // says whether it counts.
+        let memory = ToolRegistry::new(dir).with_filter(vec!["memory".into()], Vec::new());
+        assert!(memory.filter_problem(None).is_some());
+        assert!(memory.filter_problem(Some("memory")).is_none());
     }
 
     #[test]

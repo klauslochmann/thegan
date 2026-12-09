@@ -680,6 +680,12 @@ pub async fn serve(cfg: &Config, agent: Agent) -> Result<(), String> {
         cfg.max_turns,
         cfg.compact_threshold
     );
+    let (warn, notice) = cfg.compaction_notice();
+    if warn {
+        crate::warn!("{notice}");
+    } else {
+        crate::info!("{notice}");
+    }
     crate::info!("telegram updates from offset {offset}");
 
     // Tell the owner a fresh process took over: deploys, host reboots and
@@ -2879,6 +2885,8 @@ mod tests {
             system_prompt: String::new(),
             language: "en".into(),
             max_turns: 1,
+            context_window: None,
+            compact_at_set: false,
             compact_threshold: 1000,
             utility_model: String::new(),
             summary_interval: 15,
@@ -2892,6 +2900,8 @@ mod tests {
             boot_notice: false,
             daily_budget: None,
             cost_max_lines: 1000,
+            tools_allow: Vec::new(),
+            tools_deny: Vec::new(),
             // Off: no job-directory watcher in tests.
             job_notify: false,
             memory: crate::config::MemoryConfig {
