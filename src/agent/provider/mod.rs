@@ -84,6 +84,13 @@ pub const HEADERS_ENV: &str = "THEGAN_HEADERS";
 /// nothing else.
 pub const INSECURE_TLS_ENV: &str = "THEGAN_INSECURE_TLS";
 
+/// The provider-specific endpoint variables, one per backend. Public with
+/// [`Api::url_env`] so a host that keeps its own configuration can name them.
+pub const OPENROUTER_URL_ENV: &str = "THEGAN_OPENROUTER_URL";
+pub const OPENAI_URL_ENV: &str = "THEGAN_OPENAI_URL";
+pub const ANTHROPIC_URL_ENV: &str = "THEGAN_ANTHROPIC_URL";
+pub const GOOGLE_URL_ENV: &str = "THEGAN_GOOGLE_URL";
+
 /// The URL of one backend: its own variable first, then the generic
 /// [`ENDPOINT_ENV`], then the built-in default. An empty value is treated as
 /// unset — an empty override is a mistake, not an instruction to post nowhere.
@@ -203,6 +210,17 @@ impl Api {
     }
 
     /// Short name used in the status footer and error messages.
+    /// The variable that overrides this provider's URL — the one [`endpoint`]
+    /// reads before the generic [`ENDPOINT_ENV`].
+    pub fn url_env(&self) -> &'static str {
+        match self {
+            Api::OpenRouter => OPENROUTER_URL_ENV,
+            Api::OpenAi => OPENAI_URL_ENV,
+            Api::Anthropic => ANTHROPIC_URL_ENV,
+            Api::Google => GOOGLE_URL_ENV,
+        }
+    }
+
     pub fn label(&self) -> &'static str {
         match self {
             Api::OpenRouter => "openrouter",

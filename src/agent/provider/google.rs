@@ -14,6 +14,7 @@ use serde_json::{json, Value};
 
 use super::{
     endpoint, Backend, Content, FunctionCall, Message, Part, StreamState, ToolCall, Usage,
+    GOOGLE_URL_ENV,
 };
 
 const GOOGLE_BASE: &str = "https://generativelanguage.googleapis.com/v1beta/models";
@@ -35,7 +36,7 @@ impl Google {
         Self {
             key: key.into(),
             model: model.into(),
-            base: endpoint("THEGAN_GOOGLE_URL", GOOGLE_BASE),
+            base: endpoint(GOOGLE_URL_ENV, GOOGLE_BASE),
             max_tokens,
         }
     }
