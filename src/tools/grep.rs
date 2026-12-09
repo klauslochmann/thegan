@@ -89,7 +89,13 @@ fn search(args: &Value, pattern: &str) -> Result<String, String> {
         let mut walk = WalkBuilder::new(&root);
         // Pi passes --hidden, so hidden files are searched; .gitignore stays in
         // force. One thread keeps the output order stable for the same tree.
-        walk.hidden(false).threads(1).follow_links(false);
+        // `require_git` is ripgrep's default and is stated rather than assumed:
+        // a `.gitignore` counts inside a repository, and a stray one in a
+        // scratch directory does not silently shrink the search.
+        walk.hidden(false)
+            .threads(1)
+            .follow_links(false)
+            .require_git(true);
         if let Some(overrides) = &overrides {
             walk.overrides(overrides.clone());
         }
@@ -346,10 +352,18 @@ mod tests {
     use super::{run, strip_leading_dot_slash};
     use serde_json::json;
 
+    /// A throwaway directory for one test, made a git repository on purpose.
+    ///
+    /// `.gitignore` is read only inside a repository — that is `ignore`'s
+    /// default, ripgrep's, and what the parity test pins down. Without the
+    /// `.git` here these fixtures would depend on whatever sits above the
+    /// system temp directory: in this workspace `TMPDIR` points into a
+    /// repository, so the tests passed locally while the same code failed on a
+    /// CI runner, whose temp directory is a bare `/tmp`.
     fn tmpdir(tag: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("thegan-grep-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
         dir
     }
 
