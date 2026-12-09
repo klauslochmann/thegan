@@ -54,8 +54,9 @@ pub(crate) fn check_regular_file(path: &str) -> Result<(), String> {
 }
 
 /// Built-in tool names, for validating a filter before a run starts. A typo in
-/// `--tools` would otherwise silently hide every tool.
-pub(crate) const BUILTIN_NAMES: &[&str] = &[
+/// `--tools` would otherwise silently hide every tool. A host that adds tools
+/// through [`ToolRegistry::with_tool`] validates against its own set instead.
+pub const BUILTIN_NAMES: &[&str] = &[
     "bash",
     "spawn",
     "read",
@@ -116,6 +117,22 @@ pub struct ToolRegistry {
     /// local CLI: there is no chat, so `send_file` is not offered at all
     /// instead of failing at call time.
     sender: Option<Arc<dyn crate::config::Sender>>,
+    /// Tools the host added ([`ToolRegistry::with_tool`]). Offered after the
+    /// built-ins and dispatched before them, so a library can name a tool the
+    /// binary does not know — errwise's `submit_findings`, say.
+    custom: Vec<CustomTool>,
+}
+
+/// One tool a host adds on top of the built-ins.
+///
+/// The handler runs on the tool thread, like a built-in: it must not touch the
+/// tokio runtime, and it takes the parsed arguments and returns the text the
+/// model sees. Its result is passed through as-is — the host owns that size —
+/// unlike a built-in, whose output the registry caps.
+pub struct CustomTool {
+    pub name: String,
+    pub spec: Value,
+    pub handler: Box<dyn Fn(&Value) -> String + Send + Sync>,
 }
 
 impl ToolRegistry {
@@ -130,6 +147,7 @@ impl ToolRegistry {
             deny: Vec::new(),
             mcp,
             sender: None,
+            custom: Vec::new(),
         }
     }
 
@@ -208,6 +226,25 @@ impl ToolRegistry {
         self
     }
 
+    /// Add a tool the binary does not ship. The name is offered to the model
+    /// with `spec` (a `{"type":"function","function":{…}}` object) and
+    /// dispatched to `handler`, which runs on the tool thread like a built-in
+    /// and must not touch the tokio runtime. Insertion order is kept, so a host
+    /// can rely on the position of its own tools in the advertised list.
+    pub fn with_tool(
+        mut self,
+        name: impl Into<String>,
+        spec: Value,
+        handler: impl Fn(&Value) -> String + Send + Sync + 'static,
+    ) -> Self {
+        self.custom.push(CustomTool {
+            name: name.into(),
+            spec,
+            handler: Box::new(handler),
+        });
+        self
+    }
+
     /// JSON schemas advertised to the model, after the filter.
     pub fn specs(&self) -> Vec<Value> {
         let mut specs = self.builtin_specs();
@@ -230,7 +267,7 @@ impl ToolRegistry {
     }
 
     fn core_specs(&self) -> Vec<Value> {
-        vec![
+        let mut specs = vec![
             json!({
                 "type": "function",
                 "function": {
@@ -356,7 +393,12 @@ impl ToolRegistry {
                     }
                 }
             }),
-        ]
+        ];
+        // A host's own tools come last: the built-ins keep the positions a
+        // model has seen before, and a host tool is an addition, not a
+        // replacement.
+        specs.extend(self.custom.iter().map(|tool| tool.spec.clone()));
+        specs
     }
 
     /// Execute a tool by name with raw JSON arguments; never fails, returns text.
@@ -375,6 +417,11 @@ impl ToolRegistry {
             Ok(v) => v,
             Err(e) => return format!("error: invalid JSON arguments: {e}"),
         };
+        // A host tool is dispatched before the built-ins: it was added
+        // deliberately, and its name is not one the binary would answer.
+        if let Some(tool) = self.custom.iter().find(|tool| tool.name == name) {
+            return (tool.handler)(&value);
+        }
         let raw = match name {
             "bash" => bash::run(&value, cancel),
             "spawn" => spawn::run(&value, &self.jobs_root),
@@ -503,8 +550,27 @@ impl ToolRegistry {
 #[cfg(test)]
 mod tests {
     use super::{cap, ToolRegistry, MAX_OUTPUT_BYTES};
-    use serde_json::Value;
+    use serde_json::{json, Value};
     use std::sync::atomic::AtomicBool;
+
+    #[test]
+    fn a_host_tool_is_offered_and_dispatched() {
+        let spec = json!({
+            "type": "function",
+            "function": { "name": "submit_findings", "parameters": { "type": "object" } }
+        });
+        let registry = ToolRegistry::new(std::env::temp_dir())
+            .with_tool("submit_findings", spec, |args| format!("got {}", args["n"]))
+            // A `--tools` list naming a host tool must not look like a typo.
+            .with_filter(vec!["submit_findings".into()], Vec::new());
+        assert_eq!(registry.names(), vec!["submit_findings".to_string()]);
+        assert!(registry.filter_problem(None).is_none());
+        let cancel = AtomicBool::new(false);
+        assert_eq!(
+            registry.call("submit_findings", r#"{"n":3}"#, &cancel),
+            "got 3"
+        );
+    }
 
     fn big() -> String {
         (1..=5000)

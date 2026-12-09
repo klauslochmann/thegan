@@ -158,6 +158,20 @@ impl Agent {
             .await
     }
 
+    /// Run one turn and return only the answer. The library entry point for a
+    /// host that does not want to render text or tool activity as it happens;
+    /// the CLI and the Telegram service use [`Agent::run_turn_stream`] for
+    /// that. Tool calls still run, and `cancel` still stops the turn at the
+    /// next await point.
+    pub async fn run_turn(
+        &mut self,
+        user_input: &str,
+        cancel: &AtomicBool,
+    ) -> Result<String, String> {
+        self.run_turn_stream(user_input, |_| {}, |_| {}, cancel)
+            .await
+    }
+
     /// As [`run_turn_stream`], taking a fully built user [`Message`] so the
     /// Telegram layer can attach inline images and notes about saved files.
     /// If the provider rejects image input (a text-only model), the images are
