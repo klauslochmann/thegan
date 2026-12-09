@@ -263,6 +263,12 @@ environment win; `THEGAN_ENV_FILE` points at a different file.
 | `THEGAN_MODEL` | no | `deepseek/deepseek-v4.1-flash` |
 | `THEGAN_MODELS` | no | — (comma-separated `[provider:]model` entries offered by `/model`; unset means just `THEGAN_MODEL`) |
 | `THEGAN_MAX_TOKENS` | no | `4096` (Anthropic requires it; Gemini uses it when set) |
+| `THEGAN_REASONING` | no | — (`off` asks a reasoning model to omit reasoning tokens; unset leaves the provider default) |
+| `THEGAN_REASONING_EFFORT` | no | — (the effort to ask for, translated per backend: OpenRouter `reasoning.effort`, OpenAI `reasoning_effort`) |
+| `THEGAN_ENDPOINT` | no | — (generic endpoint override for every provider; a provider's own `THEGAN_*_URL` wins) |
+| `THEGAN_HEADERS` | no | — (`;`-separated `Name: value` request headers, for a gateway) |
+| `THEGAN_INSECURE_TLS` | no | off (any value but `0`/`false`/`no`/`off` stops verifying TLS certificates; for a self-signed endpoint on a private network) |
+| `THEGAN_DEBUG_DIR` | no | — (dump every request and response as JSON here, credentials stripped, for a bug report) |
 | `THEGAN_UTILITY_MODEL` | no | `google/gemma-4-26b-a4b-it` (cheap model for the live status summaries; empty falls back to raw `⚙ bash …` labels) |
 | `THEGAN_SUMMARY_FIRST` | no | `10` (seconds before the first status summary of a turn) |
 | `THEGAN_SUMMARY_INTERVAL` | no | `15` (seconds between further status summaries) |
@@ -340,7 +346,7 @@ thegan
 # into one JSON object per line instead of prose; `--tools` narrows the tools
 # this run may use — no write/edit here, so it cannot change the repository.
 thegan -p "explain src/main.rs"
-thegan -p --json --tools read,grep,bash < task.md > events.jsonl
+thegan -p --json --tools read,grep,list,bash < task.md > events.jsonl
 
 # long-running Telegram listener
 thegan --serve
@@ -382,6 +388,16 @@ usage text. A stray flag never
 starts a second listener — running two `--serve` processes against one bot
 token makes Telegram answer `409 Conflict` and both instances starve for
 updates.
+
+### Built-in tools
+
+`bash`, `read`, `write`, `edit`, `grep`, `list`, `memory`, `web_search`,
+`web_fetch`, `send_file` and `spawn` — plus every tool of a configured MCP
+server (see [MCP](#mcp)). `send_file` is the exception to "always on": it needs
+a chat, so the Telegram service offers it and the local CLI does not. `read`,
+`grep` and `list` are read-only and resolve their paths against a root; a host
+that embeds the loop can confine them to an explicit file list, so a run only
+sees the files it was given.
 
 ### Memory
 
