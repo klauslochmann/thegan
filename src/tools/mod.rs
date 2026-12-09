@@ -242,15 +242,29 @@ impl ToolRegistry {
         self
     }
 
-    /// Resolve a relative `path` argument under this root.
+    /// Confine the read-only tools to this directory. `read` and `grep` resolve
+    /// their `path` here, and a path that points outside it — absolute, climbing
+    /// with `..`, or via a symlink — is refused.
     ///
     /// A host that works on a tree other than the process's working directory —
     /// a checkout in a temporary directory, say — points `read` and `grep` at it
-    /// here. An absolute path is left alone: setting a root gives relative paths
-    /// a home, it does not forbid absolute ones.
+    /// here. With [`with_filter`](Self::with_filter) this is the read-only mode:
+    /// the tools a model may call are `read` and `grep`, and the only files they
+    /// can reach are those under this root.
     pub fn with_root(mut self, root: impl Into<std::path::PathBuf>) -> Self {
         self.root = Some(root.into());
         self
+    }
+
+    /// A registry that can only read: `read` and `grep`, both confined to
+    /// `root`, and nothing else offered. No path can leave the root — not by
+    /// being absolute, not with `..`, not through a symlink — so a run that has
+    /// a root cannot wander into `.git`, a sibling checkout or the user's home.
+    /// This is the mode a review runs in.
+    pub fn read_only(root: impl Into<std::path::PathBuf>) -> Self {
+        Self::default()
+            .with_filter(vec!["read".into(), "grep".into()], Vec::new())
+            .with_root(root)
     }
 
     /// Add a tool the binary does not ship. The name is offered to the model
@@ -447,7 +461,10 @@ impl ToolRegistry {
             Err(e) => return format!("error: invalid JSON arguments: {e}"),
         };
         let value = match &self.root {
-            Some(root) => rooted(root, name, value),
+            Some(root) => match rooted(root, name, value) {
+                Ok(v) => v,
+                Err(e) => return e,
+            },
             None => value,
         };
         // A host tool is dispatched before the built-ins: it was added
@@ -485,26 +502,46 @@ impl ToolRegistry {
     }
 }
 
-/// Rewrite a relative `path` argument so `read` and `grep` look under `root`.
+/// Confine a `path` argument of `read`/`grep` to `root`, and rewrite it so the
+/// tool looks there. This is the sandbox: a path that resolves outside the root
+/// — by being absolute, by climbing with `..`, or by a symlink — is refused, so
+/// a review cannot wander into `.git`, a sibling worktree or the user's home.
 /// A `grep` with no path searches the root; a `read` with no path is left as it
 /// is, so the tool reports the missing argument instead of reading a directory.
-fn rooted(root: &std::path::Path, tool: &str, mut args: Value) -> Value {
+fn rooted(root: &std::path::Path, tool: &str, mut args: Value) -> Result<Value, String> {
     if !matches!(tool, "read" | "grep") {
-        return args;
+        return Ok(args);
     }
+    // A root that does not exist yet cannot be canonicalized; fall back to the
+    // path as given, and resolve the argument against it either way.
+    let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     let current = args.get("path").and_then(Value::as_str);
     let resolved = match current {
         Some(path) if !path.is_empty() && path != "." => {
             let path = std::path::Path::new(path);
-            if path.is_absolute() {
+            let joined = if path.is_absolute() {
                 path.to_path_buf()
             } else {
                 root.join(path)
+            };
+            // Resolve `.`, `..` and symlinks before the containment check, so
+            // the check sees where the path really points. A path that cannot
+            // be resolved is refused rather than passed through.
+            let canon = joined
+                .canonicalize()
+                .map_err(|e| format!("error: {} cannot be resolved: {e}", joined.display()))?;
+            if !canon.starts_with(&root) {
+                return Err(format!(
+                    "error: {} is outside the reviewed tree {}",
+                    canon.display(),
+                    root.display()
+                ));
             }
+            canon
         }
-        Some(_) => root.to_path_buf(),
-        None if tool == "grep" => root.to_path_buf(),
-        None => return args,
+        Some(_) => root.clone(),
+        None if tool == "grep" => root.clone(),
+        None => return Ok(args),
     };
     if let Some(object) = args.as_object_mut() {
         object.insert(
@@ -512,7 +549,7 @@ fn rooted(root: &std::path::Path, tool: &str, mut args: Value) -> Value {
             Value::String(resolved.to_string_lossy().into_owned()),
         );
     }
-    args
+    Ok(args)
 }
 
 /// A list for a message, or the word for "nothing was given".
@@ -636,6 +673,63 @@ mod tests {
             registry.call("submit_findings", r#"{"n":3}"#, &cancel),
             "got 3"
         );
+    }
+
+    #[test]
+    fn a_root_confines_read_and_grep_to_the_tree() {
+        let base = std::env::temp_dir().join(format!("thegan-sandbox-{}", std::process::id()));
+        let root = base.join("root");
+        let outside = base.join("outside.txt");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src").join("a.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(&outside, "secret\n").unwrap();
+
+        let registry = ToolRegistry::read_only(&root);
+        // Only the read-only tools are offered, whatever the registry ships.
+        assert!(registry.names().contains(&"read".to_string()));
+        assert!(!registry.enabled("bash"));
+        assert!(!registry.enabled("write"));
+
+        let cancel = AtomicBool::new(false);
+        // Inside the root: fine.
+        let ok = registry.call("read", r#"{"path":"src/a.rs"}"#, &cancel);
+        assert!(!ok.starts_with("error"), "{ok}");
+        // An absolute path outside the root is refused.
+        let outside_arg = json!({ "path": outside.to_string_lossy() }).to_string();
+        let refused = registry.call("read", &outside_arg, &cancel);
+        assert!(refused.contains("outside the reviewed tree"), "{refused}");
+        // So is a climb with `..`.
+        let climb = registry.call("read", r#"{"path":"../outside.txt"}"#, &cancel);
+        assert!(climb.contains("outside the reviewed tree"), "{climb}");
+        // And `grep` is held to the same root.
+        let grep_arg =
+            json!({ "pattern": "secret", "path": outside.to_string_lossy() }).to_string();
+        let grep_refused = registry.call("grep", &grep_arg, &cancel);
+        assert!(
+            grep_refused.contains("outside the reviewed tree"),
+            "{grep_refused}"
+        );
+    }
+
+    #[test]
+    fn a_path_outside_the_root_cannot_be_read_through_a_symlink() {
+        let base = std::env::temp_dir().join(format!("thegan-sandbox-link-{}", std::process::id()));
+        let root = base.join("root");
+        let outside = base.join("outside.txt");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(&outside, "secret\n").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, root.join("link.txt")).unwrap();
+
+        let registry = ToolRegistry::read_only(&root);
+        let cancel = AtomicBool::new(false);
+        let arg = json!({ "path": "link.txt" }).to_string();
+        let out = registry.call("read", &arg, &cancel);
+        // On unix the symlink resolves outside and is refused; elsewhere the
+        // fixture has no link, and the read simply fails or finds nothing.
+        assert!(!out.contains("secret"), "{out}");
     }
 
     fn big() -> String {
