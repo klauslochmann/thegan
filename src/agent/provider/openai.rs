@@ -5,10 +5,11 @@
 
 use serde::Deserialize;
 use serde_json::Value;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::{
-    endpoint, env_str, Backend, Message, StreamState, ToolAccum, Usage, OPENAI_URL_ENV,
-    OPENROUTER_URL_ENV,
+    endpoint, env_str, grown_max_tokens, max_tokens, Backend, Message, StreamState, ToolAccum,
+    Usage, OPENAI_URL_ENV, OPENROUTER_URL_ENV,
 };
 
 const OPENROUTER_URL: &str = "https://openrouter.ai/api/v1/chat/completions";
@@ -27,6 +28,10 @@ pub(crate) struct OpenAi {
     /// `THEGAN_REASONING=off` asks the provider to omit reasoning tokens.
     /// `None` leaves the provider default.
     reasoning_enabled: Option<bool>,
+    /// The output ceiling asked for, in tokens (`THEGAN_MAX_TOKENS`). Reasoning
+    /// tokens count against it, so it is generous. `0` means no ceiling: the
+    /// provider refused one, and the request takes the provider's own default.
+    max_tokens: AtomicU64,
 }
 
 impl OpenAi {
@@ -39,6 +44,7 @@ impl OpenAi {
             openrouter: true,
             reasoning_effort: reasoning_effort(),
             reasoning_enabled: reasoning_enabled(),
+            max_tokens: AtomicU64::new(max_tokens()),
         }
     }
 
@@ -53,6 +59,7 @@ impl OpenAi {
             openrouter: false,
             reasoning_effort: reasoning_effort(),
             reasoning_enabled: reasoning_enabled(),
+            max_tokens: AtomicU64::new(max_tokens()),
         }
     }
 }
@@ -94,6 +101,23 @@ impl Backend for OpenAi {
         rb.bearer_auth(&self.key)
     }
 
+    fn grow_output_limit(&self) -> bool {
+        let current = self.max_tokens.load(Ordering::Relaxed);
+        if current == 0 {
+            return false;
+        }
+        let next = grown_max_tokens(current);
+        if next <= current {
+            return false;
+        }
+        self.max_tokens.store(next, Ordering::Relaxed);
+        true
+    }
+
+    fn refuse_output_cap(&self) {
+        self.max_tokens.store(0, Ordering::Relaxed);
+    }
+
     fn body(&self, messages: &[Message], tools: &[Value], stream: bool) -> Value {
         // Some models (DeepSeek-class) require every assistant message to carry
         // its reasoning back — Pi calls this `requiresReasoningContentOnAssistantMessages`.
@@ -119,6 +143,18 @@ impl Backend for OpenAi {
             "model": self.model,
             "messages": messages,
         });
+        // The ceiling that leaves room for the reasoning tokens as well as the
+        // answer. OpenAI reads `max_completion_tokens` on its reasoning models
+        // and rejects `max_tokens` there; OpenRouter takes `max_tokens`.
+        let ceiling = self.max_tokens.load(Ordering::Relaxed);
+        if ceiling > 0 {
+            let field = if self.openrouter {
+                "max_tokens"
+            } else {
+                "max_completion_tokens"
+            };
+            body[field] = serde_json::json!(ceiling);
+        }
         if stream {
             body["stream"] = serde_json::json!(true);
             body["stream_options"] = serde_json::json!({ "include_usage": true });
