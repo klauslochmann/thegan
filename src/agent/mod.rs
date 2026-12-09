@@ -1012,6 +1012,7 @@ mod tests {
             system_prompt: String::new(),
             language: "en".into(),
             max_turns: 1,
+            context_window: None,
             compact_threshold: 1000,
             utility_model: String::new(),
             summary_interval: 15,

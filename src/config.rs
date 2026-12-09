@@ -162,6 +162,10 @@ pub struct Config {
     /// generated status line and the `/jobs` descriptions.
     pub language: String,
     pub max_turns: u32,
+    /// The model's context window in tokens (`THEGAN_CONTEXT_WINDOW`). `None`
+    /// means the window is unknown, which is worth saying out loud: the
+    /// compaction trigger then cannot be sized to the model.
+    pub context_window: Option<u64>,
     /// Approximate token budget before the history is compacted.
     pub compact_threshold: u64,
     /// Cheap model that summarises tool calls for the Telegram status line
@@ -322,6 +326,8 @@ impl Config {
         } else {
             (env_api, env_key, env_model)
         };
+        // Read once, so the threshold and the reported window agree.
+        let context_window = env_u64("THEGAN_CONTEXT_WINDOW");
         let mut models = model_list(&model);
         // A resumed model stays visible (and selectable) even when the
         // configured list has moved on.
@@ -389,7 +395,12 @@ impl Config {
             }),
             language: resolve_language(),
             max_turns: (env_usize("THEGAN_MAX_TURNS", 50) as u32).max(1),
-            compact_threshold: (env_usize("THEGAN_COMPACT_AT", 100_000) as u64).max(1),
+            context_window,
+            compact_threshold: compact_threshold_for(
+                env_u64("THEGAN_COMPACT_AT"),
+                context_window,
+                env_u64("THEGAN_COMPACT_RESERVE").unwrap_or(DEFAULT_COMPACT_RESERVE),
+            ),
             utility_model: env::var("THEGAN_UTILITY_MODEL")
                 .unwrap_or_else(|_| "google/gemma-4-26b-a4b-it".to_string()),
             summary_interval: env_usize("THEGAN_SUMMARY_INTERVAL", 15).max(5) as u64,
@@ -735,6 +746,40 @@ fn env_usize(key: &str, default: usize) -> usize {
         .unwrap_or(default)
 }
 
+/// A positive integer setting. Zero, blank and unparseable all mean "unset",
+/// so a stray `THEGAN_CONTEXT_WINDOW=0` cannot ask for a zero-token window.
+fn env_u64(key: &str) -> Option<u64> {
+    env::var(key)
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|n| *n > 0)
+}
+
+/// Compaction trigger when nothing is known about the model.
+pub const DEFAULT_COMPACT_AT: u64 = 100_000;
+
+/// Tokens kept free below the window so the summary request itself still fits.
+/// Pi's `compaction.reserveTokens` has the same default.
+pub const DEFAULT_COMPACT_RESERVE: u64 = 16_384;
+
+/// Resolve the compaction trigger, in prompt tokens.
+///
+/// An explicit `THEGAN_COMPACT_AT` wins. Otherwise the trigger is the window
+/// minus a reserve — the model's own limit is the only value that makes the
+/// number mean anything. A fixed threshold against an unknown window fires too
+/// late for a small model (the provider truncates or errors before compaction
+/// runs) and far too early for a large one (context is thrown away for
+/// nothing).
+fn compact_threshold_for(explicit: Option<u64>, window: Option<u64>, reserve: u64) -> u64 {
+    if let Some(explicit) = explicit {
+        return explicit.max(1);
+    }
+    match window {
+        Some(window) if window > 0 => window.saturating_sub(reserve).max(1),
+        _ => DEFAULT_COMPACT_AT,
+    }
+}
+
 /// A comma-separated list setting. Empty entries are dropped, so a trailing
 /// comma, a blank value or an unset variable all mean "no filter" instead of
 /// a filter that matches no tool at all.
@@ -945,5 +990,23 @@ mod tests {
         std::env::remove_var(&shell_key);
         std::env::remove_var(&file_key);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The window is the only value that makes the threshold mean something:
+    /// leave the reserve free, never fall to zero, and let the explicit
+    /// setting win outright.
+    #[test]
+    fn compact_threshold_follows_the_window() {
+        let reserve = DEFAULT_COMPACT_RESERVE;
+        assert_eq!(compact_threshold_for(None, Some(200_000), reserve), 183_616);
+        // A tiny window must not produce a zero-token budget (which would
+        // compact on every single call).
+        assert_eq!(compact_threshold_for(None, Some(1_000), reserve), 1);
+        assert_eq!(compact_threshold_for(None, Some(0), reserve), DEFAULT_COMPACT_AT);
+        // Unknown window: the documented fixed default, and the caller warns.
+        assert_eq!(compact_threshold_for(None, None, reserve), DEFAULT_COMPACT_AT);
+        // Explicit wins over everything.
+        assert_eq!(compact_threshold_for(Some(5_000), Some(200_000), reserve), 5_000);
+        assert_eq!(compact_threshold_for(Some(0), Some(200_000), reserve), 1);
     }
 }

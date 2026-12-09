@@ -199,7 +199,8 @@ helper.
   chat assistant that should act on the machine rather than answer abstractly.
   It also asks to be economical (gather what is needed, then stop) and to batch
   independent tool calls into one message, since they run at the same time and
-  the batch costs about what its slowest call costs. It asks to stay
+  the batch costs about what its slowest call costs. Every claim carries its
+  evidence: the path, or the command whose output was read. It asks to stay
   on task, and — a firm guardrail — to ask before changing anything: read-only
   inspection is free, but any state change (file writes, config/service edits,
   git push) must be stated verbatim and confirmed first.
@@ -270,7 +271,9 @@ environment win; `THEGAN_ENV_FILE` points at a different file.
 | `THEGAN_PROMPT` | no | built-in |
 | `THEGAN_LANGUAGE` | no | OS locale, else `en` (`de`, `fr`, …; language of the status line and `/jobs` descriptions) |
 | `THEGAN_MAX_TURNS` | no | `50` |
-| `THEGAN_COMPACT_AT` | no | `100000` |
+| `THEGAN_CONTEXT_WINDOW` | no | — (unset: the trigger is the fixed `THEGAN_COMPACT_AT` and startup warns) |
+| `THEGAN_COMPACT_RESERVE` | no | `16384` (tokens kept free under the window) |
+| `THEGAN_COMPACT_AT` | no | `100000`, or `window - reserve` when the window is known |
 | `THEGAN_BASH_TIMEOUT` | no | `60` (seconds) |
 | `TAVILY_API_KEY` | no | — (enables the Tavily backend) |
 | `THEGAN_TAVILY_URL` | no | `https://api.tavily.com/search` (endpoint override) |
