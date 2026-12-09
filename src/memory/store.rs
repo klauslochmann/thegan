@@ -174,6 +174,21 @@ pub fn ts_for_epoch(secs: i64) -> String {
     format_ts(secs)
 }
 
+/// The date the curated profile was last written, as `YYYY-MM-DD`, for the
+/// `[memory/core] as of …` header. A profile written three weeks ago is a
+/// different claim than one written this morning, and the model cannot see the
+/// difference on its own. Falls back to today when the file is missing or its
+/// time cannot be read.
+pub fn core_as_of(dir: &Path) -> String {
+    let secs = fs::metadata(core_path(dir))
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or_else(now_epoch_secs);
+    ts_for_epoch(secs).chars().take(10).collect()
+}
+
 /// Format seconds since the Unix epoch as `YYYY-MM-DDThh:mm:ssZ`.
 fn format_ts(secs: i64) -> String {
     let days = secs.div_euclid(86_400);
