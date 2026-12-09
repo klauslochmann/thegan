@@ -127,7 +127,7 @@ import json
 def ld(obj): return '<script type="application/ld+json">'+json.dumps(obj,ensure_ascii=False)+'</script>'
 
 FAQ = [
- ("What is Thegan?","Thegan is a minimal AI agent written in Rust that you talk to through a local CLI or Telegram. It has its own agent loop, eleven built-in tools (bash, read, write, edit, grep, list, memory, web_search, web_fetch, send_file, spawn), small file-based memory and talks to OpenAI, Anthropic, Google or any model OpenRouter offers. The release binary is about 2.2 MB on ARM."),
+ ("What is Thegan?","Thegan is a minimal AI agent written in Rust that you talk to through a local CLI or Telegram. It is, in effect, a Rust reimplementation of the Pi agent: the same turn loop, the same system-prompt structure and the same eleven built-in tools (bash, read, write, edit, grep, list, memory, web_search, web_fetch, send_file, spawn) — but small enough for a Raspberry Pi. It has small file-based memory and talks to OpenAI, Anthropic, Google or any model OpenRouter offers. The release binary is about 2.2 MB on ARM."),
  ("Does Thegan run on a Raspberry Pi?","Yes — that is what it is built for. Thegan ships a static 2.2 MB ARMv7 binary for 32-bit Raspberry Pi OS and an arm64 build for 64-bit systems. On a Raspberry Pi 3 Model B it uses about 2 MB of RAM at idle. Install it with: curl -fsSL https://thegan.klauslochmann.com/install.sh | sh"),
  ("Which Raspberry Pi models are supported?","Any Pi that runs Raspberry Pi OS or another Linux with systemd: Pi 2, 3, 4, 5, Zero 2 W and Pi 400. 32-bit systems use the ARMv7 build, 64-bit systems the arm64 build. The installer picks the right one automatically. The Pi Zero (ARMv6) and Pi 1 are not covered by the prebuilt binaries."),
  ("Does Thegan run on Windows?","Yes \u2014 there is a prebuilt x86_64 Windows binary. Install it in PowerShell with: irm https://thegan.klauslochmann.com/install.ps1 | iex. There is no systemd on Windows, so background jobs run through Task Scheduler, and the shell tool uses cmd.exe."),
@@ -164,7 +164,7 @@ def home():
 <div class="hero"><div class="wrap">
 <span class="pill"><b>Built for Raspberry Pi</b> · Rust · v{VERSION} · MIT OR Apache-2.0</span>
 <h1>Your AI agent.<br><em>On your Raspberry Pi.</em></h1>
-<p class="lead">Thegan is a self-hosted AI agent you control through a local CLI or Telegram: one static Rust binary, about 2&nbsp;MB of RAM at idle, no Docker, no database and no inbound ports.</p>
+<p class="lead">Thegan is a self-hosted AI agent you control through a local CLI or Telegram: one static Rust binary, about 2&nbsp;MB of RAM at idle, no Docker, no database and no inbound ports — in effect, a Rust reimplementation of the <a href="https://github.com/earendil-works/pi" rel="noopener">Pi agent</a>.</p>
 <div class="term" style="max-width:640px;margin:0 auto 26px"><pre class="cp">curl -fsSL https://thegan.klauslochmann.com/<wbr><span style="white-space:nowrap">install.sh | sh</span></pre></div>
 <div class="cta"><a class="btn p" href="#install">Install Thegan</a><a class="btn" href="#raspberry-pi">Why Raspberry Pi</a><a class="btn" href="{REPO}" rel="noopener">View on GitHub ↗</a></div>
 <div class="stats">
@@ -208,7 +208,7 @@ thegan: env template written to ~/.config/thegan/env.example
 <p class="sub">Every feature earns its place. Everything else is left to the tools you already trust — Linux, systemd and plain files.</p>
 <div class="grid">
 <article class="card"><div class="ico">🦀</div><h3>100% Rust</h3><p>Only tokio, reqwest, serde and serde_json. No framework, no SDK — the Telegram Bot API and every model provider are hand-rolled.</p></article>
-<article class="card"><div class="ico">🔁</div><h3>Own agent loop</h3><p>One turn loop with a hard <code>max_turns</code> cap, ported from the Pi agent. A batch of independent tool calls runs at the same time; results stay in call order. Easy to read, easy to audit.</p></article>
+<article class="card"><div class="ico">🔁</div><h3>A Rust port of the Pi agent</h3><p>The turn loop, the tool set and the system-prompt structure are the <a href="https://github.com/earendil-works/pi" rel="noopener">Pi agent</a>'s, reimplemented in Rust: one turn loop with a hard <code>max_turns</code> cap, and a batch of independent tool calls runs at the same time with results in call order. Easy to read, easy to audit.</p></article>
 <article class="card"><div class="ico">🌐</div><h3>Web search, built in</h3><p><code>web_search</code> and <code>web_fetch</code>: Tavily, Google Programmable Search, your own SearxNG, DuckDuckGo or Wikipedia — tried in the order you set. No extra service, and no scraping of the big engines.</p></article>
 <article class="card"><div class="ico">🧠</div><h3>File-based memory</h3><p>A curated <code>core.md</code> injected every turn plus a searchable <code>log.jsonl</code>. No database, no embeddings — just files you can <code>grep</code>.</p></article>
 <article class="card"><div class="ico">📎</div><h3>Files in, files out</h3><p>Send a photo, PDF or voice note and Thegan fetches it, saves it and drops its path into the prompt. Images go straight to a vision model — no extra service.</p></article>

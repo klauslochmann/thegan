@@ -10,14 +10,17 @@ rendered, not a phone recording.*
 
 Thegan is a self-hosted agent for people who want an assistant that can
 inspect files, logs and services on their own machine — without Docker, a web
-dashboard or a large runtime. It is a single static Rust binary that runs
-outbound-only through Telegram long polling. It builds for Linux (ARMv7, arm64,
-x86_64), macOS and Windows.
+dashboard or a large runtime. It is, in effect, a Rust reimplementation of the
+[Pi agent](https://github.com/earendil-works/pi): the same turn loop, the same
+tool set and the same system-prompt structure, ported to Rust. It is a single
+static binary that runs outbound-only through Telegram long polling. It builds
+for Linux (ARMv7, arm64, x86_64), macOS and Windows.
 
 - **2.2 MB** static ARMv7 binary
 - **About 2 MB RAM** at idle on a Raspberry Pi 3
 - **No Docker, runtime or database**
 - **No inbound ports** or port forwarding
+- In effect a **Rust reimplementation of the Pi agent** — same tools, prompt structure and loop
 - Bring your own **OpenAI, Anthropic, Google or OpenRouter** model
 - **MIT / Apache-2.0** licensed
 
@@ -84,7 +87,9 @@ helper.
   `grep-searcher`, `grep-regex`, `grep-matcher`, `globset`), so `.gitignore`,
   `--glob` and context lines work without an `rg` installed anywhere. No
   framework, no SDK.
-- **Our own agent loop**, ported from the Pi agent. One turn loop, a hard
+- **In effect a Rust reimplementation of the Pi agent.** The turn loop, the
+  tool set and the system-prompt structure are the Pi agent's, ported to Rust:
+  one turn loop, a hard
   `max_turns` cap, and a model that batches independent tool calls gets them
   executed at the same time — file mutations stay ordered by call.
 - **Telegram or a local CLI.** `thegan --serve` runs the Telegram interface:
