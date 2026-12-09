@@ -10,6 +10,22 @@ readme = "README.md"
 keywords = ["agent", "telegram", "llm", "openrouter", "assistant"]
 categories = ["command-line-utilities"]
 
+[features]
+# The binary needs the interactive surfaces; a host that only drives the agent
+# in-process (errwise) takes the library with `default-features = false`.
+default = ["chat"]
+# The local REPL, the slash commands, the Telegram service and its Markdown.
+chat = ["mcp"]
+# External MCP servers: connected as subprocesses when the registry is built.
+# Off means `ToolRegistry::new` never looks at `THEGAN_MCP_SERVERS` and the
+# `mcp__*` tools are not offered.
+mcp = []
+
+[[bin]]
+name = "thegan"
+path = "src/main.rs"
+required-features = ["chat"]
+
 [dependencies]
 tokio = { version = "1", default-features = false, features = ["rt-multi-thread", "macros", "time", "signal", "net", "io-util"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "multipart"] }

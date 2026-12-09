@@ -12,7 +12,10 @@ use std::collections::HashMap;
 
 use serde_json::{json, Value};
 
-use super::{env_str, Backend, Content, FunctionCall, Message, Part, StreamState, ToolCall, Usage};
+use super::{
+    endpoint, Backend, Content, FunctionCall, Message, Part, StreamState, ToolCall, Usage,
+    GOOGLE_URL_ENV,
+};
 
 const GOOGLE_BASE: &str = "https://generativelanguage.googleapis.com/v1beta/models";
 
@@ -33,7 +36,7 @@ impl Google {
         Self {
             key: key.into(),
             model: model.into(),
-            base: env_str("THEGAN_GOOGLE_URL", GOOGLE_BASE),
+            base: endpoint(GOOGLE_URL_ENV, GOOGLE_BASE),
             max_tokens,
         }
     }
@@ -76,6 +79,10 @@ fn user_parts(content: Option<&Content>) -> Vec<Value> {
 impl Backend for Google {
     fn label(&self) -> &'static str {
         "google"
+    }
+
+    fn header_names(&self) -> Vec<&'static str> {
+        vec!["x-goog-api-key"]
     }
 
     fn url(&self, stream: bool) -> String {

@@ -1,22 +1,7 @@
 //! thegan — a local CLI agent with an optional Telegram interface.
 
-mod agent;
-mod cli;
-mod commands;
-mod config;
-mod cost;
-mod headless;
-mod log;
-mod memory;
-mod status;
-mod telegram;
-mod tgmd;
-mod tools;
-
-use agent::Agent;
-use config::Config;
-use memory::Memory;
-use tools::ToolRegistry;
+use thegan::config::Config;
+use thegan::{cli, config, headless, telegram, tools};
 
 /// Printed for `--help` and for an unrecognised argument. Unknown flags must
 /// never fall through to the service: a stray `thegan --help` used to start a
@@ -175,7 +160,7 @@ fn list_arg(value: Option<&String>, flag: &str) -> Result<Vec<String>, String> {
 #[tokio::main]
 async fn main() {
     if let Err(e) = run().await {
-        crate::error!("{e}");
+        thegan::error!("{e}");
         std::process::exit(1);
     }
 }
@@ -200,7 +185,7 @@ async fn run() -> Result<(), String> {
     // for systemd. Existing shell/systemd variables win; --help/--version have
     // already returned above and stay independent of local configuration.
     match config::load_env_file() {
-        Ok(Some(path)) => crate::debug!("environment: loaded {}", path.display()),
+        Ok(Some(path)) => thegan::debug!("environment: loaded {}", path.display()),
         Ok(None) => {}
         Err(e) => {
             // A service started by systemd already has its EnvironmentFile
@@ -212,7 +197,7 @@ async fn run() -> Result<(), String> {
             if explicit || !(mode == "send" || (service_has_env && mode != "cli")) {
                 return Err(e);
             }
-            crate::error!("env file ignored: {e}");
+            thegan::error!("env file ignored: {e}");
         }
     }
 
@@ -222,7 +207,7 @@ async fn run() -> Result<(), String> {
         "cli" => {
             let mut cfg = Config::from_env_cli()?;
             apply_tool_filter(&mut cfg, &args)?;
-            let agent = prepare(&cfg)?;
+            let agent = thegan::build_agent(&cfg)?;
             cli::run(agent, cfg).await?;
         }
         // One turn, then exit. Built for scripts: see src/headless.rs.
@@ -238,7 +223,7 @@ async fn run() -> Result<(), String> {
                 Some(t) if t != "-" => t,
                 _ => read_stdin_prompt()?,
             };
-            let agent = prepare(&cfg)?;
+            let agent = thegan::build_agent(&cfg)?;
             headless::run(agent, cfg, prompt, args.json).await?;
         }
         // The Telegram service is explicit now; a bare invocation never opens
@@ -246,7 +231,7 @@ async fn run() -> Result<(), String> {
         "serve" => {
             let mut cfg = Config::from_env()?;
             apply_tool_filter(&mut cfg, &args)?;
-            let agent = prepare(&cfg)?;
+            let agent = thegan::build_agent(&cfg)?;
             telegram::serve(&cfg, agent).await?;
         }
         "send" => {
@@ -258,17 +243,7 @@ async fn run() -> Result<(), String> {
         // model call, but reports the result into the configured chat.
         "curate" => {
             let cfg = Config::from_env()?;
-            let mem = Memory::new(cfg.memory.clone());
-            if !args.force && !mem.needs_curation() {
-                crate::info!("memory: no staged proposals; skipping curation");
-                return Ok(());
-            }
-            let provider = agent::Provider::new(cfg.api, &cfg.api_key, &cfg.model);
-            let (report, usage) = mem.curate(&provider).await?;
-            crate::info!("memory: {report}");
-            let footer = status::memory_footer(provider.label(), &cfg.model, &usage);
-            let message = telegram::curate_notice(&report, &footer);
-            telegram::send_message(&cfg, &message).await?;
+            thegan::curate_memory(&cfg, args.force).await?;
         }
         "check" => {
             let cfg = Config::from_env()?;
@@ -356,33 +331,10 @@ fn read_stdin_prompt() -> Result<String, String> {
     Ok(prompt)
 }
 
-/// Rotate the memory log and build the agent. Shared by both interactive
-/// channels; nothing here touches Telegram.
-fn prepare(cfg: &Config) -> Result<Agent, String> {
-    if let Err(e) = Memory::new(cfg.memory.clone()).maintain() {
-        crate::error!("memory maintain: {e}");
-    }
-    let jobs_root = crate::tools::spawn::jobs_root(&cfg.memory.dir);
-    // `send_file` only exists where a chat does: the Telegram service installs
-    // the uploader, the CLI does not and therefore never advertises the tool.
-    let registry = match cfg.send_chat {
-        Some(_) => ToolRegistry::new(jobs_root)
-            .with_sender(std::sync::Arc::new(telegram::TelegramSender::new(cfg))),
-        None => ToolRegistry::new(jobs_root),
-    }
-    .with_filter(cfg.tools_allow.clone(), cfg.tools_deny.clone());
-    // Refuse a filter that leaves nothing to call, before the run starts. A
-    // wildcard that matches no tool (say `mcp__*` without MCP servers) would
-    // otherwise look exactly like a model that refuses to work.
-    if let Some(problem) = registry.filter_problem(cfg.memory.enabled.then_some("memory")) {
-        return Err(problem);
-    }
-    Ok(Agent::new(cfg.clone(), registry))
-}
-
 #[cfg(test)]
 mod tests {
     use super::{parse_args, tool_filter_summary, Args};
+    use thegan::agent::Api;
 
     fn args(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| s.to_string()).collect()
@@ -442,9 +394,9 @@ mod tests {
 
     #[test]
     fn check_summarises_the_filter() {
-        let mut cfg = crate::config::Config {
+        let mut cfg = thegan::config::Config {
             telegram_token: String::new(),
-            api: crate::agent::Api::OpenRouter,
+            api: Api::OpenRouter,
             api_key: "k".into(),
             model: "m".into(),
             models: Vec::new(),
@@ -470,7 +422,7 @@ mod tests {
             cost_max_lines: 10,
             tools_allow: Vec::new(),
             tools_deny: Vec::new(),
-            memory: crate::config::MemoryConfig {
+            memory: thegan::config::MemoryConfig {
                 enabled: false,
                 log_enabled: false,
                 dir: std::env::temp_dir(),

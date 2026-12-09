@@ -3,7 +3,11 @@
 mod compact;
 mod provider;
 
-pub use provider::{Api, Content, Message, Part, Provider, Usage};
+pub use provider::{
+    Api, Backend, Content, Message, Part, Provider, StreamState, ToolAccum, Transport, TurnFuture,
+    Usage, ANTHROPIC_URL_ENV, DEBUG_DIR_ENV, ENDPOINT_ENV, GOOGLE_URL_ENV, HEADERS_ENV,
+    INSECURE_TLS_ENV, OPENAI_URL_ENV, OPENROUTER_URL_ENV, REASONING_EFFORT_ENV, REASONING_ENV,
+};
 
 use serde_json::Value;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -59,10 +63,6 @@ pub struct Agent {
 
 impl Agent {
     pub fn new(cfg: Config, tools: ToolRegistry) -> Self {
-        let provider = Provider::new(cfg.api, &cfg.api_key, &cfg.model);
-        crate::debug!("provider: {} / {}", provider.label(), cfg.model);
-        let memory = Memory::new(cfg.memory.clone());
-
         // Pi's prompt carries the working directory; do the same so the model
         // knows where it is on the machine.
         let system = match std::env::current_dir() {
@@ -76,8 +76,33 @@ impl Agent {
                 cfg.system_prompt.clone()
             }
         };
+        Self::with_system_prompt(cfg, tools, system)
+    }
 
-        let mut history = vec![Message::system(&system)];
+    /// Build the agent with the system prompt exactly as given: the working
+    /// directory is not appended.
+    ///
+    /// A host whose prompt is a contract it records and hashes — a review
+    /// prompt — needs the first message to be the string it wrote, not that
+    /// string plus a line the host did not author.
+    pub fn with_system_prompt(cfg: Config, tools: ToolRegistry, system_prompt: String) -> Self {
+        let provider = Provider::new(cfg.api, &cfg.api_key, &cfg.model);
+        Self::with_provider(cfg, tools, provider, system_prompt)
+    }
+
+    /// Build the agent around a caller-supplied [`Provider`] — one built from
+    /// a custom [`provider::Backend`], say a test double. The prompt is used
+    /// verbatim, as in [`Agent::with_system_prompt`].
+    pub fn with_provider(
+        cfg: Config,
+        tools: ToolRegistry,
+        provider: Provider,
+        system_prompt: String,
+    ) -> Self {
+        crate::debug!("provider: {} / {}", provider.label(), cfg.model);
+        let memory = Memory::new(cfg.memory.clone());
+
+        let mut history = vec![Message::system(&system_prompt)];
         let memory_index = match memory.core_message() {
             Some(msg) => {
                 history.push(msg);
@@ -158,6 +183,20 @@ impl Agent {
             .await
     }
 
+    /// Run one turn and return only the answer. The library entry point for a
+    /// host that does not want to render text or tool activity as it happens;
+    /// the CLI and the Telegram service use [`Agent::run_turn_stream`] for
+    /// that. Tool calls still run, and `cancel` still stops the turn at the
+    /// next await point.
+    pub async fn run_turn(
+        &mut self,
+        user_input: &str,
+        cancel: &AtomicBool,
+    ) -> Result<String, String> {
+        self.run_turn_stream(user_input, |_| {}, |_| {}, cancel)
+            .await
+    }
+
     /// As [`run_turn_stream`], taking a fully built user [`Message`] so the
     /// Telegram layer can attach inline images and notes about saved files.
     /// If the provider rejects image input (a text-only model), the images are
@@ -165,8 +204,29 @@ impl Agent {
     pub async fn run_turn_stream_msg<F: FnMut(&str) + Send, G: FnMut(&str) + Send>(
         &mut self,
         user: Message,
+        on_text: F,
+        on_tool: G,
+        cancel: &AtomicBool,
+    ) -> Result<String, String> {
+        self.run_turn_stream_observed(user, on_text, on_tool, |_| {}, cancel)
+            .await
+    }
+
+    /// As [`run_turn_stream_msg`], with one more callback: the result of every
+    /// tool call, in call order, right after it ran.
+    ///
+    /// A host that records what the model was *shown* — a review trace, an
+    /// audit log — needs the answers, not only the calls.
+    pub async fn run_turn_stream_observed<
+        F: FnMut(&str) + Send,
+        G: FnMut(&str) + Send,
+        H: FnMut(&str) + Send,
+    >(
+        &mut self,
+        user: Message,
         mut on_text: F,
         mut on_tool: G,
+        mut on_result: H,
         cancel: &AtomicBool,
     ) -> Result<String, String> {
         self.refresh_memory();
@@ -225,7 +285,7 @@ impl Agent {
             stats.tools += msg.tool_calls.as_ref().map(|c| c.len() as u32).unwrap_or(0);
             stats.elapsed_ms = started.elapsed().as_millis() as u64;
             self.last = Some(stats.clone());
-            let finished = self.absorb(msg, &mut on_tool, cancel);
+            let finished = self.absorb(msg, &mut on_tool, &mut on_result, cancel);
             if self.should_compact(usage.prompt_tokens, compacted)
                 && !cancel.load(Ordering::Relaxed)
             {
@@ -248,6 +308,7 @@ impl Agent {
         &mut self,
         msg: Message,
         on_tool: &mut (dyn FnMut(&str) + Send),
+        on_result: &mut (dyn FnMut(&str) + Send),
         cancel: &AtomicBool,
     ) -> Option<String> {
         let calls = match msg.tool_calls.clone() {
@@ -280,6 +341,7 @@ impl Agent {
         let results = run_tool_batch(&self.tools, &self.memory, &calls, cancel);
         for (call, result) in calls.iter().zip(results) {
             crate::debug!("  ↳ {} bytes returned", result.len());
+            on_result(&result);
             self.history.push(Message::tool(&call.id, &result));
         }
         None
@@ -575,12 +637,14 @@ impl Agent {
     }
 
     /// `/mcp` — per-server transport, tool count and connection state.
+    #[cfg(feature = "mcp")]
     pub fn mcp_report(&self) -> String {
         mcp_report(self.tools.mcp_health().as_deref())
     }
 
     /// A live handle to the MCP pool, so Telegram can answer `/mcp` without
     /// waiting for the agent lock. `None` means no usable pool was configured.
+    #[cfg(feature = "mcp")]
     pub(crate) fn mcp_pool(&self) -> Option<std::sync::Arc<crate::tools::mcp::Pool>> {
         self.tools.mcp_pool()
     }
@@ -735,6 +799,7 @@ impl Agent {
 }
 
 /// `/mcp` — the server report, or a line naming the two ways it can be empty.
+#[cfg(feature = "mcp")]
 pub fn mcp_report(health: Option<&str>) -> String {
     match health {
         Some(text) => text.to_string(),
@@ -948,10 +1013,13 @@ fn tool_activity(name: &str, args_json: &str) -> String {
     });
     // An MCP tool carries a namespaced name; the log line reads better with
     // `server/tool` than with the raw `mcp__server__tool`.
+    #[cfg(feature = "mcp")]
     let name = match crate::tools::mcp::split_exposed(name) {
         Some((server, tool)) => format!("mcp {server}/{tool}"),
         None => name.to_string(),
     };
+    #[cfg(not(feature = "mcp"))]
+    let name = name.to_string();
     match arg {
         Some(s) if !s.is_empty() => format!("{name}: {}", crate::log::snippet(&s, 100)),
         _ => format!("{name} {}", crate::log::snippet(args_json, 100)),
