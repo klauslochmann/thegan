@@ -11,6 +11,7 @@
 mod bash;
 mod edit;
 mod grep;
+#[cfg(feature = "mcp")]
 pub(crate) mod mcp;
 mod read;
 mod send_file;
@@ -111,7 +112,9 @@ pub struct ToolRegistry {
     deny: Vec<String>,
     /// External MCP servers (`THEGAN_MCP_SERVERS`), connected once at startup.
     /// `None` when nothing is configured, which is the default and keeps the
-    /// whole MCP path — and its subprocesses — out of the way.
+    /// whole MCP path — and its subprocesses — out of the way. Absent entirely
+    /// without the `mcp` feature.
+    #[cfg(feature = "mcp")]
     mcp: Option<Arc<mcp::Pool>>,
     /// How to reach the chat, installed by the serving channel. `None` in the
     /// local CLI: there is no chat, so `send_file` is not offered at all
@@ -137,14 +140,21 @@ pub struct CustomTool {
 
 impl ToolRegistry {
     pub fn new(jobs_root: std::path::PathBuf) -> Self {
-        let mcp = mcp::Pool::from_env().map(Arc::new);
-        if let Some(pool) = &mcp {
-            pool.report();
-        }
+        // MCP servers are subprocesses; without the feature the registry does
+        // not even read `THEGAN_MCP_SERVERS`.
+        #[cfg(feature = "mcp")]
+        let mcp = {
+            let pool = mcp::Pool::from_env().map(Arc::new);
+            if let Some(pool) = &pool {
+                pool.report();
+            }
+            pool
+        };
         ToolRegistry {
             jobs_root,
             allow: Vec::new(),
             deny: Vec::new(),
+            #[cfg(feature = "mcp")]
             mcp,
             sender: None,
             custom: Vec::new(),
@@ -180,6 +190,7 @@ impl ToolRegistry {
         if self.sender.is_some() {
             specs.push(send_file::spec());
         }
+        #[cfg(feature = "mcp")]
         if let Some(pool) = &self.mcp {
             specs.extend(pool.specs());
         }
@@ -247,7 +258,9 @@ impl ToolRegistry {
 
     /// JSON schemas advertised to the model, after the filter.
     pub fn specs(&self) -> Vec<Value> {
+        #[cfg_attr(not(feature = "mcp"), allow(unused_mut))]
         let mut specs = self.builtin_specs();
+        #[cfg(feature = "mcp")]
         if let Some(pool) = &self.mcp {
             specs.extend(pool.specs().into_iter().filter(|s| spec_enabled(self, s)));
         }
@@ -434,6 +447,7 @@ impl ToolRegistry {
             "send_file" => send_file::run(&value, self.sender.as_deref()),
             // MCP tools carry the `mcp__<server>__<tool>` prefix, so a built-in
             // name can never be shadowed by a remote one.
+            #[cfg(feature = "mcp")]
             other if mcp::is_mcp_tool(other) => match &self.mcp {
                 Some(pool) => {
                     let args = match mcp::parse_args(args) {
@@ -537,11 +551,13 @@ impl ToolRegistry {
     }
 
     /// One line per configured MCP server, or `None` when none are configured.
+    #[cfg(feature = "mcp")]
     pub(crate) fn mcp_health(&self) -> Option<String> {
         self.mcp.as_ref().map(|pool| pool.health())
     }
 
     /// Clone the pool handle for lock-free status reporting.
+    #[cfg(feature = "mcp")]
     pub(crate) fn mcp_pool(&self) -> Option<Arc<mcp::Pool>> {
         self.mcp.clone()
     }

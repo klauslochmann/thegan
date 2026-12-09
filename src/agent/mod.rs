@@ -589,12 +589,14 @@ impl Agent {
     }
 
     /// `/mcp` — per-server transport, tool count and connection state.
+    #[cfg(feature = "mcp")]
     pub fn mcp_report(&self) -> String {
         mcp_report(self.tools.mcp_health().as_deref())
     }
 
     /// A live handle to the MCP pool, so Telegram can answer `/mcp` without
     /// waiting for the agent lock. `None` means no usable pool was configured.
+    #[cfg(feature = "mcp")]
     pub(crate) fn mcp_pool(&self) -> Option<std::sync::Arc<crate::tools::mcp::Pool>> {
         self.tools.mcp_pool()
     }
@@ -749,6 +751,7 @@ impl Agent {
 }
 
 /// `/mcp` — the server report, or a line naming the two ways it can be empty.
+#[cfg(feature = "mcp")]
 pub fn mcp_report(health: Option<&str>) -> String {
     match health {
         Some(text) => text.to_string(),
@@ -962,10 +965,13 @@ fn tool_activity(name: &str, args_json: &str) -> String {
     });
     // An MCP tool carries a namespaced name; the log line reads better with
     // `server/tool` than with the raw `mcp__server__tool`.
+    #[cfg(feature = "mcp")]
     let name = match crate::tools::mcp::split_exposed(name) {
         Some((server, tool)) => format!("mcp {server}/{tool}"),
         None => name.to_string(),
     };
+    #[cfg(not(feature = "mcp"))]
+    let name = name.to_string();
     match arg {
         Some(s) if !s.is_empty() => format!("{name}: {}", crate::log::snippet(&s, 100)),
         _ => format!("{name} {}", crate::log::snippet(args_json, 100)),

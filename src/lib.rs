@@ -28,7 +28,9 @@
 //! come from.
 
 pub mod agent;
+#[cfg(feature = "chat")]
 pub mod cli;
+#[cfg(feature = "chat")]
 pub mod commands;
 pub mod config;
 pub mod cost;
@@ -36,10 +38,13 @@ pub mod headless;
 pub mod log;
 pub mod memory;
 pub mod status;
+#[cfg(feature = "chat")]
 pub mod telegram;
+#[cfg(feature = "chat")]
 pub mod tgmd;
 pub mod tools;
 
+#[cfg(feature = "chat")]
 use std::sync::Arc;
 
 use agent::Agent;
@@ -49,7 +54,9 @@ use tools::ToolRegistry;
 
 /// Fold the memory log and the staged proposals into a fresh core profile, and
 /// report the result into the configured chat. Meant to run from a systemd
-/// timer; needs no Telegram connection for the model call itself.
+/// timer; needs no Telegram connection for the model call itself. Needs the
+/// `chat` feature: the report is delivered to a chat.
+#[cfg(feature = "chat")]
 pub async fn curate_memory(cfg: &Config, force: bool) -> Result<(), String> {
     let mem = Memory::new(cfg.memory.clone());
     if !force && !mem.needs_curation() {
@@ -76,12 +83,19 @@ pub fn build_agent(cfg: &Config) -> Result<Agent, String> {
         crate::error!("memory maintain: {e}");
     }
     let jobs_root = crate::tools::spawn::jobs_root(&cfg.memory.dir);
+    // `send_file` only exists where a chat does: the Telegram service installs
+    // the uploader, a plain run does not and therefore never advertises the
+    // tool. Without the `chat` feature there is no chat at all.
+    #[cfg(feature = "chat")]
     let registry = match cfg.send_chat {
-        Some(_) => ToolRegistry::new(jobs_root)
-            .with_sender(Arc::new(telegram::TelegramSender::new(cfg))),
+        Some(_) => {
+            ToolRegistry::new(jobs_root).with_sender(Arc::new(telegram::TelegramSender::new(cfg)))
+        }
         None => ToolRegistry::new(jobs_root),
-    }
-    .with_filter(cfg.tools_allow.clone(), cfg.tools_deny.clone());
+    };
+    #[cfg(not(feature = "chat"))]
+    let registry = ToolRegistry::new(jobs_root);
+    let registry = registry.with_filter(cfg.tools_allow.clone(), cfg.tools_deny.clone());
     // Refuse a filter that leaves nothing to call, before the run starts. A
     // wildcard that matches no tool (say `mcp__*` without MCP servers) would
     // otherwise look exactly like a model that refuses to work.
