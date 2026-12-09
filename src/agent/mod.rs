@@ -1013,6 +1013,7 @@ mod tests {
             language: "en".into(),
             max_turns: 1,
             context_window: None,
+            compact_at_set: false,
             compact_threshold: 1000,
             utility_model: String::new(),
             summary_interval: 15,

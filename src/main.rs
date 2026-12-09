@@ -300,22 +300,11 @@ async fn run() -> Result<(), String> {
     Ok(())
 }
 
-/// One line for `--check`: the model's window and the compaction trigger it
-/// produced, or a plain statement that the window is unknown. The threshold is
-/// the number that matters — it is what fires mid-run.
+/// One line for `--check`: the context budget and the compaction trigger it
+/// produced. The threshold is the number that matters — it is what fires
+/// mid-run — so it is always printed.
 fn context_summary(cfg: &Config) -> String {
-    match cfg.context_window {
-        Some(window) => format!(
-            "window {} tok, compacting at {} tok (reserve {})",
-            window,
-            cfg.compact_threshold,
-            window.saturating_sub(cfg.compact_threshold)
-        ),
-        None => format!(
-            "compacting at {} tok; window unknown (set THEGAN_CONTEXT_WINDOW to size it)",
-            cfg.compact_threshold
-        ),
-    }
+    cfg.compaction_notice().1
 }
 
 /// Overlay the command-line tool filter on the environment one. Both sources
@@ -465,6 +454,7 @@ mod tests {
             language: "en".into(),
             max_turns: 1,
             context_window: None,
+            compact_at_set: false,
             compact_threshold: 1000,
             utility_model: String::new(),
             summary_interval: 15,

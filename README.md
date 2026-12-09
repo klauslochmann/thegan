@@ -210,9 +210,11 @@ extra model call once the context grows large, and it **distills** durable
 memory at the same moments — both cheap, both bounded.
 
 Compaction is where a long run can quietly lose its evidence, so it is built to
-keep pointers instead of vouching for claims. The trigger is the model's window
-(`THEGAN_CONTEXT_WINDOW`) minus a reserve, not a fixed number against an unknown
-limit. The span is replaced by a **structured checkpoint** (goal, constraints,
+keep pointers instead of vouching for claims. The trigger comes from the context
+budget you state (`THEGAN_CONTEXT_WINDOW`) minus a reserve, rather than from a
+fixed number against an unknown limit — and the budget is the point you want to
+stay under, which is not always the model's maximum (`THEGAN_COMPACT_AT` states
+the trigger outright when you would rather say the number itself). The span is replaced by a **structured checkpoint** (goal, constraints,
 progress, decisions, next steps, critical context) and, when a checkpoint is
 already there, the update preserves what is still true instead of writing a
 fresh summary. A **file ledger** written by the code — which files were read,
@@ -271,9 +273,9 @@ environment win; `THEGAN_ENV_FILE` points at a different file.
 | `THEGAN_PROMPT` | no | built-in |
 | `THEGAN_LANGUAGE` | no | OS locale, else `en` (`de`, `fr`, …; language of the status line and `/jobs` descriptions) |
 | `THEGAN_MAX_TURNS` | no | `50` |
-| `THEGAN_CONTEXT_WINDOW` | no | — (unset: the trigger is the fixed `THEGAN_COMPACT_AT` and startup warns) |
-| `THEGAN_COMPACT_RESERVE` | no | `16384` (tokens kept free under the window) |
-| `THEGAN_COMPACT_AT` | no | `100000`, or `window - reserve` when the window is known |
+| `THEGAN_CONTEXT_WINDOW` | no | — (the budget to stay *within*; not necessarily the model's maximum. Unset: the trigger is the fixed `THEGAN_COMPACT_AT`, and startup warns if that is only the default) |
+| `THEGAN_COMPACT_RESERVE` | no | `16384` (tokens kept free under the budget) |
+| `THEGAN_COMPACT_AT` | no | `100000`, or `budget − reserve` when the budget is set (an explicit value always wins) |
 | `THEGAN_BASH_TIMEOUT` | no | `60` (seconds) |
 | `TAVILY_API_KEY` | no | — (enables the Tavily backend) |
 | `THEGAN_TAVILY_URL` | no | `https://api.tavily.com/search` (endpoint override) |

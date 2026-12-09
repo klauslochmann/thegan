@@ -167,10 +167,16 @@ pub struct Config {
     /// generated status line and the `/jobs` descriptions.
     pub language: String,
     pub max_turns: u32,
-    /// The model's context window in tokens (`THEGAN_CONTEXT_WINDOW`). `None`
-    /// means the window is unknown, which is worth saying out loud: the
-    /// compaction trigger then cannot be sized to the model.
+    /// The context budget Thegan works within, in tokens
+    /// (`THEGAN_CONTEXT_WINDOW`). Not necessarily the model's raw maximum: a
+    /// model can be good to 1M and sloppy past 200k, and the useful number is
+    /// the one to stay under. `None` means nothing is stated, which is worth
+    /// saying out loud when the trigger rests on the built-in default.
     pub context_window: Option<u64>,
+    /// Whether `THEGAN_COMPACT_AT` was given outright. A stated trigger is a
+    /// decision and is never warned about — and the value alone cannot say so,
+    /// because `100000` is both the default and a perfectly good stated choice.
+    pub compact_at_set: bool,
     /// Approximate token budget before the history is compacted.
     pub compact_threshold: u64,
     /// Cheap model that summarises tool calls for the Telegram status line
@@ -255,6 +261,18 @@ pub struct MemoryConfig {
 }
 
 impl Config {
+    /// One line describing how the compaction trigger was chosen, and whether
+    /// it is a guess. `true` means the operator should state the budget: the
+    /// trigger is then resting on the built-in default rather than on anything
+    /// about the model.
+    ///
+    /// An explicit `THEGAN_COMPACT_AT` is a decision, not a guess, so it never
+    /// warns — that is exactly the shape of "a 1M model that gets sloppy past
+    /// 200k, compact at 100k".
+    pub fn compaction_notice(&self) -> (bool, String) {
+        compaction_notice_for(self.context_window, self.compact_threshold, self.compact_at_set)
+    }
+
     /// Full Telegram configuration: token and chat are required. Used by
     /// `--serve`, `--curate` and `--check`, which cannot work without them.
     pub fn from_env() -> Result<Self, String> {
@@ -401,6 +419,7 @@ impl Config {
             language: resolve_language(),
             max_turns: (env_usize("THEGAN_MAX_TURNS", 50) as u32).max(1),
             context_window,
+            compact_at_set: env_u64("THEGAN_COMPACT_AT").is_some(),
             compact_threshold: compact_threshold_for(
                 env_u64("THEGAN_COMPACT_AT"),
                 context_window,
@@ -769,12 +788,13 @@ pub const DEFAULT_COMPACT_RESERVE: u64 = 16_384;
 
 /// Resolve the compaction trigger, in prompt tokens.
 ///
-/// An explicit `THEGAN_COMPACT_AT` wins. Otherwise the trigger is the window
-/// minus a reserve — the model's own limit is the only value that makes the
-/// number mean anything. A fixed threshold against an unknown window fires too
-/// late for a small model (the provider truncates or errors before compaction
-/// runs) and far too early for a large one (context is thrown away for
-/// nothing).
+/// An explicit `THEGAN_COMPACT_AT` wins. Otherwise the trigger is the budget
+/// minus a reserve: a stated budget is the only value that makes the number
+/// mean anything, and it is deliberately not the model's raw maximum — a model
+/// good to 1M can be sloppy past 200k, and that lower point is what the number
+/// should express. A fixed threshold against an unknown budget fires too late
+/// for a small model (the provider truncates or errors before compaction runs)
+/// and far too early for a large one (context is thrown away for nothing).
 fn compact_threshold_for(explicit: Option<u64>, window: Option<u64>, reserve: u64) -> u64 {
     if let Some(explicit) = explicit {
         return explicit.max(1);
@@ -782,6 +802,34 @@ fn compact_threshold_for(explicit: Option<u64>, window: Option<u64>, reserve: u6
     match window {
         Some(window) if window > 0 => window.saturating_sub(reserve).max(1),
         _ => DEFAULT_COMPACT_AT,
+    }
+}
+
+/// The wording of [`Config::compaction_notice`], split out so the three cases
+/// can be tested without building a whole [`Config`].
+fn compaction_notice_for(window: Option<u64>, threshold: u64, stated: bool) -> (bool, String) {
+    match (window, stated) {
+        (Some(window), _) => (
+            false,
+            format!(
+                "context budget {window} tok; compacting at {threshold} tok leaves {} tok free \
+                 for the summary",
+                window.saturating_sub(threshold)
+            ),
+        ),
+        (None, true) => (
+            false,
+            format!("no context budget set; compacting at the explicit {threshold} tok"),
+        ),
+        (None, false) => (
+            true,
+            format!(
+                "context budget unknown; compacting at the default {threshold} tok against \
+                 whatever the model allows. Set THEGAN_CONTEXT_WINDOW (tokens) — the budget to \
+                 stay within, which is not always the model's maximum — or set THEGAN_COMPACT_AT \
+                 to state the trigger outright"
+            ),
+        ),
     }
 }
 
@@ -1013,5 +1061,28 @@ mod tests {
         // Explicit wins over everything.
         assert_eq!(compact_threshold_for(Some(5_000), Some(200_000), reserve), 5_000);
         assert_eq!(compact_threshold_for(Some(0), Some(200_000), reserve), 1);
+    }
+
+    /// Only the built-in default is a guess. A stated budget is a decision, and
+    /// so is an explicit trigger — the "1M model, sloppy past 200k, compact at
+    /// 100k" configuration must not be nagged about.
+    #[test]
+    fn only_the_untouched_default_warns() {
+        let (warn, note) = compaction_notice_for(Some(200_000), 183_616, false);
+        assert!(!warn, "{note}");
+        assert!(note.contains("200000"), "{note}");
+
+        // A stated trigger is not a guess, even when it names the default value
+        // — which is exactly the shape of "1M model, sloppy past 200k, compact
+        // at 100k".
+        let (warn, note) = compaction_notice_for(None, DEFAULT_COMPACT_AT, true);
+        assert!(!warn, "a stated trigger is not a guess: {note}");
+        assert!(note.contains("explicit"), "{note}");
+        let (warn, note) = compaction_notice_for(None, 100_000, true);
+        assert!(!warn, "{note}");
+
+        let (warn, note) = compaction_notice_for(None, DEFAULT_COMPACT_AT, false);
+        assert!(warn, "{note}");
+        assert!(note.contains("THEGAN_CONTEXT_WINDOW"), "{note}");
     }
 }
