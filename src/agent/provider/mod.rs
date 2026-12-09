@@ -703,6 +703,10 @@ pub trait Transport: Send + Sync {
 pub struct Provider {
     inner: Inner,
     model: String,
+    /// Headers from `THEGAN_HEADERS`, applied *after* the backend's own — so an
+    /// explicitly configured `Authorization` replaces the bearer token instead
+    /// of being silently overridden by it.
+    extra: HeaderMap,
 }
 
 /// Where a request actually goes: Thegan's HTTP client over a [`Backend`], or a
@@ -757,6 +761,7 @@ impl Provider {
                 backend: Arc::from(backend),
             },
             model: model.into(),
+            extra: extra_headers(),
         }
     }
 
@@ -769,6 +774,23 @@ impl Provider {
         Self {
             inner: Inner::Custom(transport),
             model,
+            extra: HeaderMap::new(),
+        }
+    }
+
+    /// The request builder with credentials and configured headers attached.
+    /// The configured ones come last: an explicit `Authorization` must win over
+    /// the backend's own bearer token.
+    fn authorize(
+        &self,
+        backend: &dyn Backend,
+        rb: reqwest::RequestBuilder,
+    ) -> reqwest::RequestBuilder {
+        let rb = backend.auth(rb);
+        if self.extra.is_empty() {
+            rb
+        } else {
+            rb.headers(self.extra.clone())
         }
     }
 
@@ -875,7 +897,7 @@ impl Provider {
         let mut body = backend.body(messages, tools, false);
         let mut relaxed = false;
         loop {
-            let rb = backend.auth(client.post(backend.url(false)));
+            let rb = self.authorize(backend.as_ref(), client.post(backend.url(false)));
             let resp = rb
                 .json(&body)
                 .timeout(http_timeout())
@@ -963,8 +985,8 @@ impl Provider {
         let deadline = http_timeout();
         let mut relaxed = false;
         let mut resp = loop {
-            let send = backend
-                .auth(client.post(backend.url(true)))
+            let send = self
+                .authorize(backend.as_ref(), client.post(backend.url(true)))
                 .json(&body)
                 .send();
             let resp = tokio::time::timeout(deadline, send)
