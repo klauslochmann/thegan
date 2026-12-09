@@ -16,8 +16,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::env;
 use std::future::Future;
+use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -91,6 +92,14 @@ pub const INSECURE_TLS_ENV: &str = "THEGAN_INSECURE_TLS";
 pub(crate) fn env_str(key: &str) -> String {
     env::var(key).unwrap_or_default()
 }
+
+/// Dump every request and response as JSON, one numbered pair per call, when
+/// this names a directory. For a bug report about a provider rejection: the
+/// dump carries the URL, the body and the header *names*, and never a
+/// credential — the bearer token and a configured `Authorization` are replaced
+/// by a note, so a dump directory can be attached to a report without leaking
+/// a key.
+pub const DEBUG_DIR_ENV: &str = "THEGAN_DEBUG_DIR";
 
 /// The reasoning effort to ask the provider for (`THEGAN_REASONING_EFFORT`).
 /// One provider-neutral spelling on the outside, translated per backend:
@@ -191,20 +200,6 @@ fn parse_headers(raw: &str) -> (HeaderMap, Vec<String>) {
         }
     }
     (map, bad)
-}
-
-/// The names of the `THEGAN_HEADERS` entries, for the endpoint record.
-fn extra_header_names() -> Vec<String> {
-    let Some(raw) = env::var(HEADERS_ENV).ok().filter(|v| !v.trim().is_empty()) else {
-        return Vec::new();
-    };
-    let mut names: Vec<String> = parse_headers(&raw)
-        .0
-        .keys()
-        .map(|name| name.as_str().to_string())
-        .collect();
-    names.sort();
-    names
 }
 
 fn extra_headers() -> HeaderMap {
@@ -668,6 +663,89 @@ pub trait Backend: Send + Sync {
     ) -> Result<(), String>;
 }
 
+/// The dump directory, when one was asked for.
+#[derive(Clone)]
+struct DebugSink {
+    dir: PathBuf,
+    seq: Arc<AtomicUsize>,
+}
+
+impl DebugSink {
+    fn from_env() -> Option<Self> {
+        let dir = env::var(DEBUG_DIR_ENV)
+            .ok()
+            .filter(|v| !v.trim().is_empty())?;
+        let dir = PathBuf::from(dir);
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            crate::warn!("{DEBUG_DIR_ENV}: cannot create {}: {e}", dir.display());
+            return None;
+        }
+        Some(Self {
+            dir,
+            seq: Arc::new(AtomicUsize::new(0)),
+        })
+    }
+
+    /// A failed write is a warning, never an error: a debugging aid must not be
+    /// able to end a run.
+    fn write(&self, name: &str, value: &Value) {
+        let path = self.dir.join(name);
+        match serde_json::to_string_pretty(value) {
+            Ok(text) => {
+                if let Err(e) = std::fs::write(&path, text) {
+                    crate::warn!("{DEBUG_DIR_ENV}: cannot write {}: {e}", path.display());
+                }
+            }
+            Err(e) => crate::warn!("{DEBUG_DIR_ENV}: cannot encode a dump: {e}"),
+        }
+    }
+
+    fn request(&self, url: &str, authorization: &str, headers: Vec<String>, body: &Value) -> usize {
+        let id = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
+        self.write(
+            &format!("{id:04}-request.json"),
+            &serde_json::json!({
+                "url": url,
+                "method": "POST",
+                "authorization": authorization,
+                "extra_header_names": headers,
+                "body": body,
+            }),
+        );
+        id
+    }
+
+    fn response(&self, id: usize, status: u16, body: &str) {
+        self.write(
+            &format!("{id:04}-response.json"),
+            &serde_json::json!({ "status": status, "body": body }),
+        );
+    }
+}
+
+/// The note a dump carries instead of a credential.
+fn authorization_note(extra: &HeaderMap) -> &'static str {
+    if extra.contains_key(reqwest::header::AUTHORIZATION) {
+        "<redacted: from the environment>"
+    } else {
+        "<redacted: bearer token>"
+    }
+}
+
+/// The header names a request carries: the backend's own plus the configured
+/// ones. Names only, never values.
+fn header_names(backend: &dyn Backend, extra: &HeaderMap) -> Vec<String> {
+    let mut names: Vec<String> = backend
+        .header_names()
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    names.extend(extra.keys().map(|name| name.as_str().to_string()));
+    names.sort();
+    names.dedup();
+    names
+}
+
 /// Where a request went and which header names it carried, for a run record.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EndpointRecord {
@@ -719,6 +797,8 @@ pub struct Provider {
     /// not worth repeating — and the notice is printed once per provider
     /// instead of once per round.
     filter_refused: Arc<AtomicBool>,
+    /// The dump directory, when `THEGAN_DEBUG_DIR` named one.
+    debug: Option<DebugSink>,
 }
 
 /// Where a request actually goes: Thegan's HTTP client over a [`Backend`], or a
@@ -775,6 +855,7 @@ impl Provider {
             model: model.into(),
             extra: extra_headers(),
             filter_refused: Arc::new(AtomicBool::new(false)),
+            debug: DebugSink::from_env(),
         }
     }
 
@@ -789,6 +870,7 @@ impl Provider {
             model,
             extra: HeaderMap::new(),
             filter_refused: Arc::new(AtomicBool::new(false)),
+            debug: DebugSink::from_env(),
         }
     }
 
@@ -815,15 +897,9 @@ impl Provider {
         let Inner::Http { backend, .. } = &self.inner else {
             return None;
         };
-        let mut headers: Vec<String> = backend
-            .header_names()
-            .into_iter()
-            .map(str::to_string)
-            .collect();
-        headers.extend(extra_header_names());
         Some(EndpointRecord {
             url: backend.url(false),
-            headers,
+            headers: header_names(backend.as_ref(), &self.extra),
         })
     }
 
@@ -914,6 +990,14 @@ impl Provider {
         }
         let mut relaxed = false;
         loop {
+            let dump = self.debug.as_ref().map(|sink| {
+                sink.request(
+                    &backend.url(false),
+                    authorization_note(&self.extra),
+                    header_names(backend.as_ref(), &self.extra),
+                    &body,
+                )
+            });
             let rb = self.authorize(backend.as_ref(), client.post(backend.url(false)));
             let resp = rb
                 .json(&body)
@@ -922,15 +1006,20 @@ impl Provider {
                 .await
                 .map_err(|e| format!("request failed: {e}"))?;
 
-            if resp.status().is_success() {
-                let parsed: Value = resp
-                    .json()
+            let status = resp.status();
+            if status.is_success() {
+                let text = resp
+                    .text()
                     .await
                     .map_err(|e| format!("bad response: {e}"))?;
+                if let (Some(sink), Some(id)) = (&self.debug, dump) {
+                    sink.response(id, status.as_u16(), &text);
+                }
+                let parsed: Value =
+                    serde_json::from_str(&text).map_err(|e| format!("bad response: {e}"))?;
                 return backend.parse(parsed);
             }
 
-            let status = resp.status();
             let text = match resp.text().await {
                 Ok(t) => t,
                 Err(e) => {
@@ -938,6 +1027,9 @@ impl Provider {
                     format!("<body unavailable: {e}>")
                 }
             };
+            if let (Some(sink), Some(id)) = (&self.debug, dump) {
+                sink.response(id, status.as_u16(), &text);
+            }
             if !relaxed && relax_parameter_filter(&mut body, status.as_u16(), &text) {
                 if !self.filter_refused.swap(true, Ordering::Relaxed) {
                     crate::info!(
@@ -1006,7 +1098,18 @@ impl Provider {
         // per-chunk stall timeout below.
         let deadline = http_timeout();
         let mut relaxed = false;
+        #[allow(unused_assignments)]
+        let mut dump_id: Option<usize> = None;
         let mut resp = loop {
+            let dump = self.debug.as_ref().map(|sink| {
+                sink.request(
+                    &backend.url(true),
+                    authorization_note(&self.extra),
+                    header_names(backend.as_ref(), &self.extra),
+                    &body,
+                )
+            });
+            dump_id = dump;
             let send = self
                 .authorize(backend.as_ref(), client.post(backend.url(true)))
                 .json(&body)
@@ -1027,6 +1130,9 @@ impl Provider {
                 }
                 Err(_) => "<body read timed out after 10s>".to_string(),
             };
+            if let (Some(sink), Some(id)) = (&self.debug, dump) {
+                sink.response(id, status.as_u16(), &text);
+            }
             if !relaxed && relax_parameter_filter(&mut body, status.as_u16(), &text) {
                 if !self.filter_refused.swap(true, Ordering::Relaxed) {
                     crate::info!(
@@ -1040,6 +1146,11 @@ impl Provider {
             return Err(format!("{} {status}: {text}", backend.label()));
         };
 
+        let status = resp.status().as_u16();
+        // The bytes the provider sent, kept only when a dump was asked for: the
+        // assembled message is Thegan's shape, and a rejection is easier to
+        // quote from what actually arrived.
+        let mut raw: Vec<u8> = Vec::new();
         let mut st = StreamState::default();
         // Byte buffer: we only decode complete SSE lines, so a multi-byte
         // character split across two network chunks cannot be corrupted.
@@ -1062,6 +1173,9 @@ impl Provider {
                     return Err(format!("stream stalled: no data for {}s", stall.as_secs()));
                 }
             };
+            if self.debug.is_some() {
+                raw.extend_from_slice(&chunk);
+            }
             buf.extend_from_slice(&chunk);
             while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
                 let line: Vec<u8> = buf.drain(..=pos).collect();
@@ -1094,7 +1208,11 @@ impl Provider {
             }
         }
 
-        finalize(st)
+        let finished = finalize(st)?;
+        if let (Some(sink), Some(id)) = (&self.debug, dump_id) {
+            sink.response(id, status, &String::from_utf8_lossy(&raw));
+        }
+        Ok(finished)
     }
 }
 
