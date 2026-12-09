@@ -17,6 +17,7 @@ use serde_json::Value;
 use std::env;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -131,10 +132,16 @@ fn relax_parameter_filter(body: &mut Value, status: u16, text: &str) -> bool {
     if status != 404 || !parameter_filter_rejected(text) || !requests_parameter_filter(body) {
         return false;
     }
+    set_parameter_filter_off(body);
+    true
+}
+
+/// Switch the filter off without asking whether it was on. Used for the rounds
+/// after the pool has already refused it once.
+fn set_parameter_filter_off(body: &mut Value) {
     if let Some(provider) = body.get_mut("provider").and_then(Value::as_object_mut) {
         provider.insert("require_parameters".into(), serde_json::json!(false));
     }
-    true
 }
 
 /// The provider-specific endpoint variables, one per backend. Public with
@@ -707,6 +714,11 @@ pub struct Provider {
     /// explicitly configured `Authorization` replaces the bearer token instead
     /// of being silently overridden by it.
     extra: HeaderMap,
+    /// Set once the pool has refused the parameter filter. The next round then
+    /// sends the request without it from the start — a request known to fail is
+    /// not worth repeating — and the notice is printed once per provider
+    /// instead of once per round.
+    filter_refused: Arc<AtomicBool>,
 }
 
 /// Where a request actually goes: Thegan's HTTP client over a [`Backend`], or a
@@ -762,6 +774,7 @@ impl Provider {
             },
             model: model.into(),
             extra: extra_headers(),
+            filter_refused: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -775,6 +788,7 @@ impl Provider {
             inner: Inner::Custom(transport),
             model,
             extra: HeaderMap::new(),
+            filter_refused: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -895,6 +909,9 @@ impl Provider {
             Inner::Http { client, backend } => (client, backend),
         };
         let mut body = backend.body(messages, tools, false);
+        if self.filter_refused.load(Ordering::Relaxed) {
+            set_parameter_filter_off(&mut body);
+        }
         let mut relaxed = false;
         loop {
             let rb = self.authorize(backend.as_ref(), client.post(backend.url(false)));
@@ -922,10 +939,12 @@ impl Provider {
                 }
             };
             if !relaxed && relax_parameter_filter(&mut body, status.as_u16(), &text) {
-                crate::info!(
-                    "{}: the pool refused the parameter filter; retrying without it",
-                    backend.label()
-                );
+                if !self.filter_refused.swap(true, Ordering::Relaxed) {
+                    crate::info!(
+                        "{}: the pool refused the parameter filter; retrying without it",
+                        backend.label()
+                    );
+                }
                 relaxed = true;
                 continue;
             }
@@ -980,6 +999,9 @@ impl Provider {
             Inner::Http { client, backend } => (client, backend),
         };
         let mut body = backend.body(messages, tools, true);
+        if self.filter_refused.load(Ordering::Relaxed) {
+            set_parameter_filter_off(&mut body);
+        }
         // Bound the wait for response headers; the body is covered by the
         // per-chunk stall timeout below.
         let deadline = http_timeout();
@@ -1006,10 +1028,12 @@ impl Provider {
                 Err(_) => "<body read timed out after 10s>".to_string(),
             };
             if !relaxed && relax_parameter_filter(&mut body, status.as_u16(), &text) {
-                crate::info!(
-                    "{}: the pool refused the parameter filter; retrying without it",
-                    backend.label()
-                );
+                if !self.filter_refused.swap(true, Ordering::Relaxed) {
+                    crate::info!(
+                        "{}: the pool refused the parameter filter; retrying without it",
+                        backend.label()
+                    );
+                }
                 relaxed = true;
                 continue;
             }
