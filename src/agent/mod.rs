@@ -204,8 +204,29 @@ impl Agent {
     pub async fn run_turn_stream_msg<F: FnMut(&str) + Send, G: FnMut(&str) + Send>(
         &mut self,
         user: Message,
+        on_text: F,
+        on_tool: G,
+        cancel: &AtomicBool,
+    ) -> Result<String, String> {
+        self.run_turn_stream_observed(user, on_text, on_tool, |_| {}, cancel)
+            .await
+    }
+
+    /// As [`run_turn_stream_msg`], with one more callback: the result of every
+    /// tool call, in call order, right after it ran.
+    ///
+    /// A host that records what the model was *shown* — a review trace, an
+    /// audit log — needs the answers, not only the calls.
+    pub async fn run_turn_stream_observed<
+        F: FnMut(&str) + Send,
+        G: FnMut(&str) + Send,
+        H: FnMut(&str) + Send,
+    >(
+        &mut self,
+        user: Message,
         mut on_text: F,
         mut on_tool: G,
+        mut on_result: H,
         cancel: &AtomicBool,
     ) -> Result<String, String> {
         self.refresh_memory();
@@ -264,7 +285,7 @@ impl Agent {
             stats.tools += msg.tool_calls.as_ref().map(|c| c.len() as u32).unwrap_or(0);
             stats.elapsed_ms = started.elapsed().as_millis() as u64;
             self.last = Some(stats.clone());
-            let finished = self.absorb(msg, &mut on_tool, cancel);
+            let finished = self.absorb(msg, &mut on_tool, &mut on_result, cancel);
             if self.should_compact(usage.prompt_tokens, compacted)
                 && !cancel.load(Ordering::Relaxed)
             {
@@ -287,6 +308,7 @@ impl Agent {
         &mut self,
         msg: Message,
         on_tool: &mut (dyn FnMut(&str) + Send),
+        on_result: &mut (dyn FnMut(&str) + Send),
         cancel: &AtomicBool,
     ) -> Option<String> {
         let calls = match msg.tool_calls.clone() {
@@ -319,6 +341,7 @@ impl Agent {
         let results = run_tool_batch(&self.tools, &self.memory, &calls, cancel);
         for (call, result) in calls.iter().zip(results) {
             crate::debug!("  ↳ {} bytes returned", result.len());
+            on_result(&result);
             self.history.push(Message::tool(&call.id, &result));
         }
         None
