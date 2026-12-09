@@ -15,6 +15,8 @@ mod openai;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::env;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -588,13 +590,51 @@ pub trait Backend: Send + Sync {
     ) -> Result<(), String>;
 }
 
+/// One turn's transport: a single completion, or a stream.
+///
+/// [`Provider`] speaks this over HTTP. A host can hand over its own — a test
+/// double, an in-process gateway — and the agent loop will not know the
+/// difference.
+///
+/// It sits above [`Backend`]: a `Backend` still goes through Thegan's HTTP
+/// client and only replaces the wire format, while a `Transport` replaces the
+/// client itself.
+pub type TurnFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<(Message, Usage), String>> + Send + 'a>>;
+
+pub trait Transport: Send + Sync {
+    /// Name for logs and the status footer ("openrouter", "scripted", …).
+    fn label(&self) -> &'static str;
+    /// Model id, for cost records.
+    fn model(&self) -> &str;
+    /// One completion.
+    fn complete<'a>(&'a self, messages: &'a [Message], tools: &'a [Value]) -> TurnFuture<'a>;
+    /// One streaming completion, forwarding text deltas to `on_text`.
+    fn stream<'a>(
+        &'a self,
+        messages: &'a [Message],
+        tools: &'a [Value],
+        on_text: &'a mut (dyn FnMut(&str) + Send),
+    ) -> TurnFuture<'a>;
+}
+
 /// Cheap to clone (the HTTP client is internally reference-counted, the backend
-/// is shared), so the agent can hand a copy to a background task.
+/// or transport is shared), so the agent can hand a copy to a background task.
 #[derive(Clone)]
 pub struct Provider {
-    client: reqwest::Client,
-    backend: Arc<dyn Backend>,
+    inner: Inner,
     model: String,
+}
+
+/// Where a request actually goes: Thegan's HTTP client over a [`Backend`], or a
+/// [`Transport`] the caller supplied.
+#[derive(Clone)]
+enum Inner {
+    Http {
+        client: reqwest::Client,
+        backend: Arc<dyn Backend>,
+    },
+    Custom(Arc<dyn Transport>),
 }
 
 impl Provider {
@@ -633,15 +673,32 @@ impl Provider {
             reqwest::Client::new()
         });
         Self {
-            client,
-            backend: Arc::from(backend),
+            inner: Inner::Http {
+                client,
+                backend: Arc::from(backend),
+            },
             model: model.into(),
+        }
+    }
+
+    /// Build a provider around a caller-supplied [`Transport`], which replaces
+    /// the HTTP client entirely. This is the seam a test double uses: the agent
+    /// loop, the retries and the usage accounting stay Thegan's, only the wire
+    /// is the caller's.
+    pub fn with_transport(transport: Arc<dyn Transport>) -> Self {
+        let model = transport.model().to_string();
+        Self {
+            inner: Inner::Custom(transport),
+            model,
         }
     }
 
     /// Provider name for logs and the status footer ("openrouter", "openai", …).
     pub fn label(&self) -> &'static str {
-        self.backend.label()
+        match &self.inner {
+            Inner::Http { backend, .. } => backend.label(),
+            Inner::Custom(transport) => transport.label(),
+        }
     }
 
     /// Model id this provider was built with, for cost records.
@@ -713,8 +770,12 @@ impl Provider {
         messages: &[Message],
         tools: &[Value],
     ) -> Result<(Message, Usage), String> {
-        let body = self.backend.body(messages, tools, false);
-        let rb = self.backend.auth(self.client.post(self.backend.url(false)));
+        let (client, backend) = match &self.inner {
+            Inner::Custom(transport) => return transport.complete(messages, tools).await,
+            Inner::Http { client, backend } => (client, backend),
+        };
+        let body = backend.body(messages, tools, false);
+        let rb = backend.auth(client.post(backend.url(false)));
         let resp = rb
             .json(&body)
             .timeout(http_timeout())
@@ -731,14 +792,14 @@ impl Provider {
                     format!("<body unavailable: {e}>")
                 }
             };
-            return Err(format!("{} {status}: {text}", self.backend.label()));
+            return Err(format!("{} {status}: {text}", backend.label()));
         }
 
         let parsed: Value = resp
             .json()
             .await
             .map_err(|e| format!("bad response: {e}"))?;
-        self.backend.parse(parsed)
+        backend.parse(parsed)
     }
 
     /// Streaming completion, retrying once when nothing was emitted yet (so a
@@ -781,10 +842,15 @@ impl Provider {
         tools: &[Value],
         on_text: &mut (dyn FnMut(&str) + Send),
     ) -> Result<(Message, Usage), String> {
-        let body = self.backend.body(messages, tools, true);
-        let send = self
-            .backend
-            .auth(self.client.post(self.backend.url(true)))
+        let (client, backend) = match &self.inner {
+            Inner::Custom(transport) => {
+                return transport.stream(messages, tools, on_text).await;
+            }
+            Inner::Http { client, backend } => (client, backend),
+        };
+        let body = backend.body(messages, tools, true);
+        let send = backend
+            .auth(client.post(backend.url(true)))
             .json(&body)
             .send();
         // Bound the wait for response headers; the body is covered by the
@@ -805,7 +871,7 @@ impl Provider {
                 }
                 Err(_) => "<body read timed out after 10s>".to_string(),
             };
-            return Err(format!("{} {status}: {text}", self.backend.label()));
+            return Err(format!("{} {status}: {text}", backend.label()));
         }
 
         let mut st = StreamState::default();
@@ -847,7 +913,7 @@ impl Provider {
                     st.done = true;
                     break 'stream;
                 }
-                self.backend.stream_event(data, &mut st, on_text)?;
+                backend.stream_event(data, &mut st, on_text)?;
                 if st.done {
                     break 'stream;
                 }

@@ -4,9 +4,9 @@ mod compact;
 mod provider;
 
 pub use provider::{
-    Api, Backend, Content, Message, Part, Provider, StreamState, ToolAccum, Usage,
-    ANTHROPIC_URL_ENV, ENDPOINT_ENV, GOOGLE_URL_ENV, HEADERS_ENV, INSECURE_TLS_ENV, OPENAI_URL_ENV,
-    OPENROUTER_URL_ENV,
+    Api, Backend, Content, Message, Part, Provider, StreamState, ToolAccum, Transport, TurnFuture,
+    Usage, ANTHROPIC_URL_ENV, ENDPOINT_ENV, GOOGLE_URL_ENV, HEADERS_ENV, INSECURE_TLS_ENV,
+    OPENAI_URL_ENV, OPENROUTER_URL_ENV,
 };
 
 use serde_json::Value;
