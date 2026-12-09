@@ -274,6 +274,8 @@ environment win; `THEGAN_ENV_FILE` points at a different file.
 | `THEGAN_BOOT_NOTICE` | no | on (`off`: no "new process started" notice on boot) |
 | `THEGAN_DAILY_BUDGET` | no | — (USD; report-only daily budget for the status footer and `/cost`) |
 | `THEGAN_COST_MAX` | no | `2000` (lines in `cost.jsonl` before the oldest move to `cost.1.jsonl`) |
+| `THEGAN_TOOLS` | no | — (comma-separated allow-list of tool names; unset means every tool, and a trailing `*` matches a family such as `mcp__*`) |
+| `THEGAN_NO_TOOLS` | no | — (comma-separated deny-list, applied after `THEGAN_TOOLS`; `--no-tools` overrides it) |
 | `THEGAN_PRICE_IN` | no | — (USD per 1M prompt tokens; fallback only) |
 | `THEGAN_PRICE_OUT` | no | — (USD per 1M completion tokens; fallback only) |
 | `THEGAN_VISION` | no | `on` (`off` never inlines images; only the saved path is sent) |
@@ -304,6 +306,14 @@ Prebuilt binaries (Linux, macOS and Windows; x86_64, arm64, armv7) are attached 
 ```sh
 # local CLI (default): stdin/stdout, Telegram is not loaded
 thegan
+
+# headless: one turn, then exit. The answer is the only thing on stdout; tool
+# activity and the cost footer go to stderr. With no prompt (or `-`) the prompt
+# is read from stdin, and nothing is written to memory. `--json` turns stdout
+# into one JSON object per line instead of prose; `--tools` narrows the tools
+# this run may use — no write/edit here, so it cannot change the repository.
+thegan -p "explain src/main.rs"
+thegan -p --json --tools read,grep,bash < task.md > events.jsonl
 
 # long-running Telegram listener
 thegan --serve

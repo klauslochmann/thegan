@@ -307,6 +307,8 @@ ENV = [
 ("THEGAN_SOCKET","no","/tmp/thegan.sock","Unix socket (or loopback port file) that --send talks to; default /tmp/thegan.sock, %TEMP%\\thegan.sock on Windows."),
 ("THEGAN_DAILY_BUDGET","no","—","Report-only daily spend budget in USD; the footer shows today's cost and one chat notice per day is sent when it is exceeded. Turns are never blocked."),
 ("THEGAN_COST_MAX","no","2000","Lines kept in cost.jsonl before the oldest move to cost.1.jsonl."),
+("THEGAN_TOOLS","no","—","Comma-separated allow-list of tool names the agent may use; unset means every tool the process can offer. A trailing * matches a family, so mcp__* reaches every MCP tool. --tools overrides it."),
+("THEGAN_NO_TOOLS","no","—","Comma-separated deny-list, applied after the allow-list so it always wins. --no-tools overrides it."),
 ("THEGAN_LOG","no","info","quiet, info or debug."),
 ("THEGAN_MEMORY","no","core+log","off, core or core+log."),
 ("THEGAN_MEMORY_DIR","no","$XDG_DATA_HOME/thegan","Where core.md and log.jsonl live."),
