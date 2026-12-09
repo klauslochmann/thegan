@@ -667,7 +667,6 @@ pub trait Backend: Send + Sync {
 #[derive(Clone)]
 struct DebugSink {
     dir: PathBuf,
-    seq: Arc<AtomicUsize>,
 }
 
 impl DebugSink {
@@ -680,10 +679,7 @@ impl DebugSink {
             crate::warn!("{DEBUG_DIR_ENV}: cannot create {}: {e}", dir.display());
             return None;
         }
-        Some(Self {
-            dir,
-            seq: Arc::new(AtomicUsize::new(0)),
-        })
+        Some(Self { dir })
     }
 
     /// A failed write is a warning, never an error: a debugging aid must not be
@@ -701,7 +697,12 @@ impl DebugSink {
     }
 
     fn request(&self, url: &str, authorization: &str, headers: Vec<String>, body: &Value) -> usize {
-        let id = self.seq.fetch_add(1, Ordering::Relaxed) + 1;
+        // One counter for the process, not one per provider: a run builds a
+        // provider per unit, and a per-provider counter would restart at 0001
+        // and overwrite the earlier unit's dump.
+        static SEQ: std::sync::OnceLock<AtomicUsize> = std::sync::OnceLock::new();
+        let seq = SEQ.get_or_init(|| AtomicUsize::new(0));
+        let id = seq.fetch_add(1, Ordering::Relaxed) + 1;
         self.write(
             &format!("{id:04}-request.json"),
             &serde_json::json!({
