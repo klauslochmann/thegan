@@ -59,10 +59,6 @@ pub struct Agent {
 
 impl Agent {
     pub fn new(cfg: Config, tools: ToolRegistry) -> Self {
-        let provider = Provider::new(cfg.api, &cfg.api_key, &cfg.model);
-        crate::debug!("provider: {} / {}", provider.label(), cfg.model);
-        let memory = Memory::new(cfg.memory.clone());
-
         // Pi's prompt carries the working directory; do the same so the model
         // knows where it is on the machine.
         let system = match std::env::current_dir() {
@@ -76,8 +72,21 @@ impl Agent {
                 cfg.system_prompt.clone()
             }
         };
+        Self::with_system_prompt(cfg, tools, system)
+    }
 
-        let mut history = vec![Message::system(&system)];
+    /// Build the agent with the system prompt exactly as given: the working
+    /// directory is not appended.
+    ///
+    /// A host whose prompt is a contract it records and hashes — a review
+    /// prompt — needs the first message to be the string it wrote, not that
+    /// string plus a line the host did not author.
+    pub fn with_system_prompt(cfg: Config, tools: ToolRegistry, system_prompt: String) -> Self {
+        let provider = Provider::new(cfg.api, &cfg.api_key, &cfg.model);
+        crate::debug!("provider: {} / {}", provider.label(), cfg.model);
+        let memory = Memory::new(cfg.memory.clone());
+
+        let mut history = vec![Message::system(&system_prompt)];
         let memory_index = match memory.core_message() {
             Some(msg) => {
                 history.push(msg);
