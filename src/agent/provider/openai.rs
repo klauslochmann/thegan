@@ -7,7 +7,8 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use super::{
-    endpoint, Backend, Message, StreamState, ToolAccum, Usage, OPENAI_URL_ENV, OPENROUTER_URL_ENV,
+    endpoint, env_str, Backend, Message, StreamState, ToolAccum, Usage, OPENAI_URL_ENV,
+    OPENROUTER_URL_ENV,
 };
 
 const OPENROUTER_URL: &str = "https://openrouter.ai/api/v1/chat/completions";
@@ -18,9 +19,14 @@ pub(crate) struct OpenAi {
     key: String,
     model: String,
     url: String,
-    /// OpenRouter accepts `usage: {"include": true}`; OpenAI rejects unknown
-    /// fields, so it is only sent for OpenRouter.
+    /// OpenRouter accepts `usage: {"include": true}` and a `reasoning` object;
+    /// OpenAI rejects unknown fields, so those are only sent for OpenRouter.
     openrouter: bool,
+    /// Reasoning effort (`THEGAN_REASONING_EFFORT`), in the provider's spelling.
+    reasoning_effort: Option<String>,
+    /// `THEGAN_REASONING=off` asks the provider to omit reasoning tokens.
+    /// `None` leaves the provider default.
+    reasoning_enabled: Option<bool>,
 }
 
 impl OpenAi {
@@ -31,6 +37,8 @@ impl OpenAi {
             model: model.into(),
             url: endpoint(OPENROUTER_URL_ENV, OPENROUTER_URL),
             openrouter: true,
+            reasoning_effort: reasoning_effort(),
+            reasoning_enabled: reasoning_enabled(),
         }
     }
 
@@ -43,13 +51,39 @@ impl OpenAi {
             model: model.into(),
             url: endpoint(OPENAI_URL_ENV, OPENAI_URL),
             openrouter: false,
+            reasoning_effort: reasoning_effort(),
+            reasoning_enabled: reasoning_enabled(),
         }
+    }
+}
+
+/// The reasoning effort, or `None` when nothing is stated.
+fn reasoning_effort() -> Option<String> {
+    let value = env_str(super::REASONING_EFFORT_ENV);
+    (!value.trim().is_empty()).then_some(value)
+}
+
+/// `THEGAN_REASONING=off` asks the provider to omit reasoning tokens. Unset
+/// leaves the provider default, which for a reasoning model is on.
+fn reasoning_enabled() -> Option<bool> {
+    match env_str(super::REASONING_ENV)
+        .trim()
+        .to_ascii_lowercase()
+        .as_str()
+    {
+        "" => None,
+        "off" | "none" | "0" | "false" | "no" | "disabled" => Some(false),
+        _ => Some(true),
     }
 }
 
 impl Backend for OpenAi {
     fn label(&self) -> &'static str {
         self.label
+    }
+
+    fn header_names(&self) -> Vec<&'static str> {
+        vec!["authorization"]
     }
 
     fn url(&self, _stream: bool) -> String {
@@ -71,6 +105,27 @@ impl Backend for OpenAi {
         }
         if self.openrouter {
             body["usage"] = serde_json::json!({ "include": true });
+            // `require_parameters` deliberates between a 404 and a silently
+            // dropped parameter: it asks OpenRouter to route only to endpoints
+            // that advertise everything in the request. The client relaxes it
+            // when the pool refuses the filter outright.
+            body["provider"] = serde_json::json!({ "require_parameters": true });
+            let mut reasoning = serde_json::Map::new();
+            if let Some(effort) = &self.reasoning_effort {
+                reasoning.insert("effort".into(), serde_json::json!(effort));
+            }
+            if let Some(enabled) = self.reasoning_enabled {
+                reasoning.insert("enabled".into(), serde_json::json!(enabled));
+            }
+            if !reasoning.is_empty() {
+                body["reasoning"] = Value::Object(reasoning);
+            }
+        } else if let Some(effort) = &self.reasoning_effort {
+            // OpenAI has no `reasoning` object — it would be rejected as
+            // unknown — and reads a flat `reasoning_effort`. On OpenAI the
+            // effort is what makes a tool call possible at all: Chat
+            // Completions refuses a function tool while reasoning is on.
+            body["reasoning_effort"] = serde_json::json!(effort);
         }
         if !tools.is_empty() {
             body["tools"] = serde_json::json!(tools);

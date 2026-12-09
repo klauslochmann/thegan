@@ -80,6 +80,10 @@ impl Backend for Anthropic {
         "anthropic"
     }
 
+    fn header_names(&self) -> Vec<&'static str> {
+        vec!["x-api-key", "anthropic-version"]
+    }
+
     fn url(&self, _stream: bool) -> String {
         self.url.clone()
     }

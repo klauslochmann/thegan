@@ -86,6 +86,57 @@ pub const HEADERS_ENV: &str = "THEGAN_HEADERS";
 /// nothing else.
 pub const INSECURE_TLS_ENV: &str = "THEGAN_INSECURE_TLS";
 
+/// A string from the environment, or the empty string.
+pub(crate) fn env_str(key: &str) -> String {
+    env::var(key).unwrap_or_default()
+}
+
+/// The reasoning effort to ask the provider for (`THEGAN_REASONING_EFFORT`).
+/// One provider-neutral spelling on the outside, translated per backend:
+/// OpenRouter reads `reasoning.effort`, OpenAI a flat `reasoning_effort`.
+pub const REASONING_EFFORT_ENV: &str = "THEGAN_REASONING_EFFORT";
+
+/// Turn reasoning off (`THEGAN_REASONING=off`). Unset leaves the provider
+/// default, which for a reasoning model is on.
+pub const REASONING_ENV: &str = "THEGAN_REASONING";
+
+/// Whether a response body is OpenRouter's refusal to route because of the
+/// parameter filter, rather than a genuine "no such model".
+///
+/// The two arrive as the same 404 and only this distinction says whether
+/// retrying without the filter can help. The message is matched as well as
+/// `failed_routing_step`, because the step name is the part OpenRouter is more
+/// likely to keep stable and the prose the part a reader recognises.
+fn parameter_filter_rejected(body: &str) -> bool {
+    const MARKERS: [&str; 2] = [
+        "No endpoints found that can handle the requested parameters",
+        "Filter by Parameters",
+    ];
+    MARKERS.iter().any(|marker| body.contains(marker))
+}
+
+/// Whether the request asked OpenRouter to route only to endpoints that
+/// advertise every parameter it carries.
+fn requests_parameter_filter(body: &Value) -> bool {
+    body.pointer("/provider/require_parameters")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+/// Switch the parameter filter off, leaving the rest of the `provider` block
+/// alone. Returns whether anything was changed, so the caller retries exactly
+/// once: a 404 that is not about the filter, or a request that never asked for
+/// it, is a real failure and must not be repeated.
+fn relax_parameter_filter(body: &mut Value, status: u16, text: &str) -> bool {
+    if status != 404 || !parameter_filter_rejected(text) || !requests_parameter_filter(body) {
+        return false;
+    }
+    if let Some(provider) = body.get_mut("provider").and_then(Value::as_object_mut) {
+        provider.insert("require_parameters".into(), serde_json::json!(false));
+    }
+    true
+}
+
 /// The provider-specific endpoint variables, one per backend. Public with
 /// [`Api::url_env`] so a host that keeps its own configuration can name them.
 pub const OPENROUTER_URL_ENV: &str = "THEGAN_OPENROUTER_URL";
@@ -133,6 +184,20 @@ fn parse_headers(raw: &str) -> (HeaderMap, Vec<String>) {
         }
     }
     (map, bad)
+}
+
+/// The names of the `THEGAN_HEADERS` entries, for the endpoint record.
+fn extra_header_names() -> Vec<String> {
+    let Some(raw) = env::var(HEADERS_ENV).ok().filter(|v| !v.trim().is_empty()) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = parse_headers(&raw)
+        .0
+        .keys()
+        .map(|name| name.as_str().to_string())
+        .collect();
+    names.sort();
+    names
 }
 
 fn extra_headers() -> HeaderMap {
@@ -573,6 +638,12 @@ pub(crate) fn finalize(st: StreamState) -> Result<(Message, Usage), String> {
 /// implementation only has to speak the wire format.
 pub trait Backend: Send + Sync {
     fn label(&self) -> &'static str;
+    /// The names of the headers this backend sets. Names only, never values:
+    /// a run record may say a request carried an `authorization` header, and
+    /// must never say what was in it.
+    fn header_names(&self) -> Vec<&'static str> {
+        Vec::new()
+    }
     /// Request URL (`stream` selects the streaming endpoint where it differs).
     fn url(&self, stream: bool) -> String;
     /// Attach credentials and any version headers.
@@ -588,6 +659,14 @@ pub trait Backend: Send + Sync {
         st: &mut StreamState,
         on_text: &mut (dyn FnMut(&str) + Send),
     ) -> Result<(), String>;
+}
+
+/// Where a request went and which header names it carried, for a run record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EndpointRecord {
+    pub url: String,
+    /// Header *names*, sorted, never values.
+    pub headers: Vec<String>,
 }
 
 /// One turn's transport: a single completion, or a stream.
@@ -693,6 +772,25 @@ impl Provider {
         }
     }
 
+    /// The endpoint and the header *names* of the request, for a run record.
+    /// `None` for a transport the caller supplied, which has no endpoint to
+    /// name. Header values never appear here.
+    pub fn endpoint_record(&self) -> Option<EndpointRecord> {
+        let Inner::Http { backend, .. } = &self.inner else {
+            return None;
+        };
+        let mut headers: Vec<String> = backend
+            .header_names()
+            .into_iter()
+            .map(str::to_string)
+            .collect();
+        headers.extend(extra_header_names());
+        Some(EndpointRecord {
+            url: backend.url(false),
+            headers,
+        })
+    }
+
     /// Provider name for logs and the status footer ("openrouter", "openai", …).
     pub fn label(&self) -> &'static str {
         match &self.inner {
@@ -774,16 +872,25 @@ impl Provider {
             Inner::Custom(transport) => return transport.complete(messages, tools).await,
             Inner::Http { client, backend } => (client, backend),
         };
-        let body = backend.body(messages, tools, false);
-        let rb = backend.auth(client.post(backend.url(false)));
-        let resp = rb
-            .json(&body)
-            .timeout(http_timeout())
-            .send()
-            .await
-            .map_err(|e| format!("request failed: {e}"))?;
+        let mut body = backend.body(messages, tools, false);
+        let mut relaxed = false;
+        loop {
+            let rb = backend.auth(client.post(backend.url(false)));
+            let resp = rb
+                .json(&body)
+                .timeout(http_timeout())
+                .send()
+                .await
+                .map_err(|e| format!("request failed: {e}"))?;
 
-        if !resp.status().is_success() {
+            if resp.status().is_success() {
+                let parsed: Value = resp
+                    .json()
+                    .await
+                    .map_err(|e| format!("bad response: {e}"))?;
+                return backend.parse(parsed);
+            }
+
             let status = resp.status();
             let text = match resp.text().await {
                 Ok(t) => t,
@@ -792,14 +899,16 @@ impl Provider {
                     format!("<body unavailable: {e}>")
                 }
             };
+            if !relaxed && relax_parameter_filter(&mut body, status.as_u16(), &text) {
+                crate::info!(
+                    "{}: the pool refused the parameter filter; retrying without it",
+                    backend.label()
+                );
+                relaxed = true;
+                continue;
+            }
             return Err(format!("{} {status}: {text}", backend.label()));
         }
-
-        let parsed: Value = resp
-            .json()
-            .await
-            .map_err(|e| format!("bad response: {e}"))?;
-        backend.parse(parsed)
     }
 
     /// Streaming completion, retrying once when nothing was emitted yet (so a
@@ -848,20 +957,23 @@ impl Provider {
             }
             Inner::Http { client, backend } => (client, backend),
         };
-        let body = backend.body(messages, tools, true);
-        let send = backend
-            .auth(client.post(backend.url(true)))
-            .json(&body)
-            .send();
+        let mut body = backend.body(messages, tools, true);
         // Bound the wait for response headers; the body is covered by the
         // per-chunk stall timeout below.
         let deadline = http_timeout();
-        let mut resp = tokio::time::timeout(deadline, send)
-            .await
-            .map_err(|_| format!("no response headers within {}s", deadline.as_secs()))?
-            .map_err(|e| format!("request failed: {e}"))?;
-
-        if !resp.status().is_success() {
+        let mut relaxed = false;
+        let mut resp = loop {
+            let send = backend
+                .auth(client.post(backend.url(true)))
+                .json(&body)
+                .send();
+            let resp = tokio::time::timeout(deadline, send)
+                .await
+                .map_err(|_| format!("no response headers within {}s", deadline.as_secs()))?
+                .map_err(|e| format!("request failed: {e}"))?;
+            if resp.status().is_success() {
+                break resp;
+            }
             let status = resp.status();
             let text = match tokio::time::timeout(Duration::from_secs(10), resp.text()).await {
                 Ok(Ok(t)) => t,
@@ -871,8 +983,16 @@ impl Provider {
                 }
                 Err(_) => "<body read timed out after 10s>".to_string(),
             };
+            if !relaxed && relax_parameter_filter(&mut body, status.as_u16(), &text) {
+                crate::info!(
+                    "{}: the pool refused the parameter filter; retrying without it",
+                    backend.label()
+                );
+                relaxed = true;
+                continue;
+            }
             return Err(format!("{} {status}: {text}", backend.label()));
-        }
+        };
 
         let mut st = StreamState::default();
         // Byte buffer: we only decode complete SSE lines, so a multi-byte
@@ -937,6 +1057,50 @@ mod tests {
     use super::{
         endpoint_of, env_flag, parse_headers, ENDPOINT_ENV, HEADERS_ENV, INSECURE_TLS_ENV,
     };
+
+    #[test]
+    fn the_parameter_filter_is_relaxed_once_and_only_when_it_was_asked_for() {
+        let filtered = "{\"error\":{\"code\":404,\"message\":\"No endpoints found that can handle the requested parameters\",\"metadata\":{\"failed_routing_step\":\"Filter by Parameters\"}}}";
+        let mut body = serde_json::json!({
+            "model": "m",
+            "provider": {"require_parameters": true, "only": ["openai"]}
+        });
+        assert!(relax_parameter_filter(&mut body, 404, filtered));
+        assert_eq!(body["provider"]["require_parameters"], false);
+        // The rest of the block is left alone: a pinned upstream stays pinned.
+        assert_eq!(body["provider"]["only"][0], "openai");
+        // A second pass changes nothing, so the caller retries exactly once.
+        assert!(!relax_parameter_filter(&mut body, 404, filtered));
+
+        // A 404 that is not about the filter is a real failure.
+        let mut body = serde_json::json!({"provider": {"require_parameters": true}});
+        assert!(!relax_parameter_filter(&mut body, 404, "no such model"));
+        // And a request that never asked for the filter has nothing to relax.
+        let mut body = serde_json::json!({"model": "m"});
+        assert!(!relax_parameter_filter(&mut body, 404, filtered));
+        assert!(!parameter_filter_rejected("no such model"));
+    }
+
+    #[test]
+    fn the_endpoint_record_names_the_url_and_the_header_names_never_values() {
+        let provider = Provider::new(Api::OpenRouter, "secret-key", "m");
+        let record = provider
+            .endpoint_record()
+            .expect("an HTTP provider has one");
+        assert!(
+            record.url.starts_with("https://openrouter.ai/"),
+            "{}",
+            record.url
+        );
+        assert_eq!(record.headers, vec!["authorization".to_string()]);
+        assert!(!record.url.contains("secret-key"));
+        assert!(!record.headers.iter().any(|h| h.contains("secret-key")));
+
+        let anthropic = Provider::new(Api::Anthropic, "secret-key", "m");
+        let record = anthropic.endpoint_record().unwrap();
+        assert!(record.headers.contains(&"x-api-key".to_string()));
+        assert!(record.headers.contains(&"anthropic-version".to_string()));
+    }
 
     #[test]
     fn the_endpoint_override_prefers_the_provider_then_the_generic_one() {

@@ -360,7 +360,7 @@ impl ToolRegistry {
                 "type": "function",
                 "function": {
                     "name": "grep",
-                    "description": "Search file contents for a pattern. Returns matching lines with file paths and line numbers. Respects .gitignore. Output is truncated to 100 matches or 50KB (whichever is hit first). Long lines are truncated to 500 chars.",
+                    "description": "Search file contents for a pattern. Returns matching lines with file paths and line numbers. Respects .gitignore. Output is truncated to 100 matches or 50KB (whichever is hit first). Long lines are truncated to 500 chars. The pattern is a regular expression unless `literal` is true: `a|b` is an alternation, not the text \"a|b\", so pass `literal: true` for a name that contains regex characters.",
                     "parameters": {
                         "type": "object",
                         "properties": {

@@ -81,6 +81,10 @@ impl Backend for Google {
         "google"
     }
 
+    fn header_names(&self) -> Vec<&'static str> {
+        vec!["x-goog-api-key"]
+    }
+
     fn url(&self, stream: bool) -> String {
         if stream {
             format!("{}/{}:streamGenerateContent?alt=sse", self.base, self.model)
