@@ -484,6 +484,13 @@ pub struct Message {
     pub tool_calls: Option<Vec<ToolCall>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
+    /// The model's own reasoning for this assistant turn, sent back with it on
+    /// the next request. Some models require it
+    /// (`requiresReasoningContentOnAssistantMessages` in the model catalogue);
+    /// without it a multi-turn run loses the plan it made in the previous round
+    /// and starts over from the same files.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_content: Option<String>,
 }
 
 impl Message {
@@ -493,6 +500,7 @@ impl Message {
             content: Some(Content::Text(content.into())),
             tool_calls: None,
             tool_call_id: None,
+            reasoning_content: None,
         }
     }
 
@@ -511,6 +519,7 @@ impl Message {
             content: Some(Content::Parts(parts)),
             tool_calls: None,
             tool_call_id: None,
+            reasoning_content: None,
         }
     }
 
@@ -521,6 +530,7 @@ impl Message {
             content: Some(Content::Text(content.into())),
             tool_calls: None,
             tool_call_id: Some(tool_call_id.into()),
+            reasoning_content: None,
         }
     }
 
@@ -568,6 +578,8 @@ pub struct ToolAccum {
 #[derive(Default)]
 pub struct StreamState {
     pub content: String,
+    /// The model's reasoning deltas, accumulated for the assistant message.
+    pub reasoning: String,
     pub tool_calls: Vec<ToolAccum>,
     pub usage: Usage,
     /// Finish reason as reported by the provider (`stop`, `tool_use`,
@@ -648,6 +660,13 @@ pub(crate) fn finalize(st: StreamState) -> Result<(Message, Usage), String> {
         },
         tool_calls: tool_calls_from(st.tool_calls),
         tool_call_id: None,
+        // Carry the model's reasoning back: a run that drops it cannot see its
+        // own plan on the next round.
+        reasoning_content: if st.reasoning.is_empty() {
+            None
+        } else {
+            Some(st.reasoning)
+        },
     };
     Ok((message, st.usage))
 }
@@ -1371,6 +1390,7 @@ mod tests {
                     },
                 }]),
                 tool_call_id: None,
+                reasoning_content: None,
             },
             Message::tool("call_1", "a.txt\nb.txt"),
         ]

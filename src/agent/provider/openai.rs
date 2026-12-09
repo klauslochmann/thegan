@@ -95,6 +95,26 @@ impl Backend for OpenAi {
     }
 
     fn body(&self, messages: &[Message], tools: &[Value], stream: bool) -> Value {
+        // Some models (DeepSeek-class) require every assistant message to carry
+        // its reasoning back — Pi calls this `requiresReasoningContentOnAssistantMessages`.
+        // When reasoning is asked for on OpenRouter, make sure the field is
+        // present: the message's stored text, or empty when the turn had none.
+        let messages: Vec<Message> = if self.openrouter
+            && (self.reasoning_effort.is_some() || self.reasoning_enabled == Some(true))
+        {
+            messages
+                .iter()
+                .cloned()
+                .map(|mut m| {
+                    if m.role == "assistant" && m.reasoning_content.is_none() {
+                        m.reasoning_content = Some(String::new());
+                    }
+                    m
+                })
+                .collect()
+        } else {
+            messages.to_vec()
+        };
         let mut body = serde_json::json!({
             "model": self.model,
             "messages": messages,
@@ -175,6 +195,17 @@ impl Backend for OpenAi {
         for choice in parsed.choices {
             if let Some(fr) = choice.finish_reason {
                 st.finish = Some(fr);
+            }
+            // The model's reasoning, when the provider streams it. Kept for the
+            // assistant message: some models require it back on the next
+            // request, and a run that drops it cannot see its own plan.
+            if let Some(r) = choice
+                .delta
+                .reasoning
+                .as_deref()
+                .or(choice.delta.reasoning_content.as_deref())
+            {
+                st.reasoning.push_str(r);
             }
             if let Some(text) = choice.delta.content {
                 if !text.is_empty() {
@@ -271,6 +302,10 @@ struct StreamChoice {
 #[derive(Deserialize, Default)]
 struct Delta {
     content: Option<String>,
+    /// OpenRouter spells the streamed reasoning `reasoning`; some upstreams use
+    /// `reasoning_content`. Either way it is the model's thinking for this turn.
+    reasoning: Option<String>,
+    reasoning_content: Option<String>,
     tool_calls: Option<Vec<ToolCallDelta>>,
 }
 

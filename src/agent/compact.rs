@@ -507,6 +507,7 @@ mod tests {
             content: Some("x".into()),
             tool_calls: None,
             tool_call_id: None,
+            reasoning_content: None,
         }
     }
 
@@ -685,12 +686,14 @@ mod tests {
                 content: Some("hello".into()),
                 tool_calls: None,
                 tool_call_id: None,
+                reasoning_content: None,
             },
             Message {
                 role: "assistant".into(),
                 content: Some("checking".into()),
                 tool_calls: Some(vec![tool("read", r#"{"path":"a.rs"}"#)]),
                 tool_call_id: None,
+                reasoning_content: None,
             },
             Message::tool("c", &big),
         ];
