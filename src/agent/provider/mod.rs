@@ -88,6 +88,26 @@ pub const HEADERS_ENV: &str = "THEGAN_HEADERS";
 /// nothing else.
 pub const INSECURE_TLS_ENV: &str = "THEGAN_INSECURE_TLS";
 
+/// A transport failure, with its cause chain.
+///
+/// reqwest's own message is shallow — "error sending request" says nothing a
+/// reader can act on — and the useful part (a DNS failure, a refused
+/// connection, a TLS problem) is one or more levels down.
+fn transport_error(error: &reqwest::Error) -> String {
+    let mut message = format!("request failed: {error}");
+    let mut source: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(error);
+    let mut depth = 0;
+    while let Some(cause) = source {
+        message.push_str(&format!("\n  caused by: {cause}"));
+        source = cause.source();
+        depth += 1;
+        if depth >= 5 {
+            break;
+        }
+    }
+    message
+}
+
 /// A string from the environment, or the empty string.
 pub(crate) fn env_str(key: &str) -> String {
     env::var(key).unwrap_or_default()
@@ -1005,7 +1025,7 @@ impl Provider {
                 .timeout(http_timeout())
                 .send()
                 .await
-                .map_err(|e| format!("request failed: {e}"))?;
+                .map_err(|e| transport_error(&e))?;
 
             let status = resp.status();
             if status.is_success() {
@@ -1118,7 +1138,7 @@ impl Provider {
             let resp = tokio::time::timeout(deadline, send)
                 .await
                 .map_err(|_| format!("no response headers within {}s", deadline.as_secs()))?
-                .map_err(|e| format!("request failed: {e}"))?;
+                .map_err(|e| transport_error(&e))?;
             if resp.status().is_success() {
                 break resp;
             }
