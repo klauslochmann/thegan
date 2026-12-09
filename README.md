@@ -304,7 +304,8 @@ environment win; `THEGAN_ENV_FILE` points at a different file.
 | `THEGAN_MCP_MAX_TOOLS` | no | `64` (most tools accepted from one server) |
 | `THEGAN_HTTP_TIMEOUT` | no | `120` (seconds; non-streaming request deadline) |
 | `THEGAN_STREAM_STALL` | no | `60` (seconds; abort a stalled stream) |
-| `THEGAN_RETRIES` | no | `1` (extra attempts after a transient failure) |
+| `THEGAN_RETRIES` | no | `5` (extra attempts after a transient failure: a 408, a 429 or a 5xx) |
+| `THEGAN_RETRY_BASE_MS` | no | `1000` (base of the exponential backoff between attempts; doubled per attempt, capped at 30 s, with jitter) |
 | `THEGAN_TCP_KEEPALIVE` | no | `30` (seconds) |
 | `THEGAN_TURN_TIMEOUT` | no | `300` (seconds; force-stop a stuck turn) |
 | `THEGAN_STATUS` | no | on (`off` hides the status footer) |

@@ -56,11 +56,42 @@ fn keepalive_secs() -> u64 {
 }
 
 /// Extra attempts after a transient failure. Override with `THEGAN_RETRIES`.
+///
+/// Five: a rate limit or a cold gateway is worth waiting out, and the backoff
+/// below keeps those attempts from arriving as one burst.
+const DEFAULT_RETRIES: u32 = 5;
+
 fn retries() -> u32 {
     env::var("THEGAN_RETRIES")
         .ok()
         .and_then(|v| v.parse::<u32>().ok())
-        .unwrap_or(1)
+        .unwrap_or(DEFAULT_RETRIES)
+}
+
+/// The base delay of the retry backoff. Override with `THEGAN_RETRY_BASE_MS`.
+fn retry_base_ms() -> u64 {
+    env_u64("THEGAN_RETRY_BASE_MS", 1_000)
+}
+
+/// The delay before retry `attempt` (1-based), growing exponentially and capped.
+///
+/// Attempt `i` waits `base * 2^(i-1)` — base is `THEGAN_RETRY_BASE_MS` (1 s) —
+/// capped at 30 s, with up to a quarter of that as jitter. The jitter matters
+/// when several runs fail at once: errwise runs units in parallel, and without
+/// it they would all come back at the same moment and be rate limited again.
+fn backoff(base_ms: u64, attempt: u32) -> Duration {
+    let shift = attempt.saturating_sub(1).min(6);
+    let capped = base_ms.saturating_mul(1u64 << shift).min(30_000);
+    let quarter = capped / 4;
+    let jitter = if quarter == 0 {
+        0
+    } else {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.subsec_nanos() as u64 % quarter)
+            .unwrap_or(0)
+    };
+    Duration::from_millis(capped + jitter)
 }
 
 /// A positive integer from the environment, or `default`.
@@ -839,6 +870,10 @@ pub struct Provider {
     filter_refused: Arc<AtomicBool>,
     /// The dump directory, when `THEGAN_DEBUG_DIR` named one.
     debug: Option<DebugSink>,
+    /// Retries after a transient failure, when the caller pinned them instead
+    /// of leaving it to `THEGAN_RETRIES` and `THEGAN_RETRY_BASE_MS`.
+    retries: Option<u32>,
+    retry_base_ms: Option<u64>,
 }
 
 /// Where a request actually goes: Thegan's HTTP client over a [`Backend`], or a
@@ -896,6 +931,8 @@ impl Provider {
             extra: extra_headers(),
             filter_refused: Arc::new(AtomicBool::new(false)),
             debug: DebugSink::from_env(),
+            retries: None,
+            retry_base_ms: None,
         }
     }
 
@@ -911,7 +948,30 @@ impl Provider {
             extra: HeaderMap::new(),
             filter_refused: Arc::new(AtomicBool::new(false)),
             debug: DebugSink::from_env(),
+            retries: None,
+            retry_base_ms: None,
         }
+    }
+
+    /// Pin the retry policy of this provider instead of reading it from the
+    /// environment.
+    ///
+    /// A host that runs the loop itself needs this: a scripted transport that
+    /// answers a fixed number of rounds must not be surprised by a retry, and a
+    /// run that would rather fail fast than wait out a limit can say so.
+    pub fn with_retries(mut self, retries: u32, base_ms: u64) -> Self {
+        self.retries = Some(retries);
+        self.retry_base_ms = Some(base_ms);
+        self
+    }
+
+    /// Attempts in total: the first call plus the retries.
+    fn attempts(&self) -> u32 {
+        self.retries.unwrap_or_else(retries) + 1
+    }
+
+    fn backoff(&self, attempt: u32) -> Duration {
+        backoff(self.retry_base_ms.unwrap_or_else(retry_base_ms), attempt)
     }
 
     /// The request builder with credentials and configured headers attached.
@@ -963,7 +1023,7 @@ impl Provider {
         messages: &[Message],
         tools: &[Value],
     ) -> Result<(Message, Usage), String> {
-        let attempts = retries() + 1;
+        let attempts = self.attempts();
         let mut last = String::new();
         for i in 1..=attempts {
             match self.complete_once(messages, tools).await {
@@ -976,7 +1036,12 @@ impl Provider {
                     if i == attempts || !is_retryable(&last) {
                         return Err(last);
                     }
-                    crate::info!("completion failed ({last}); retrying {i}");
+                    let wait = self.backoff(i);
+                    crate::info!(
+                        "completion failed ({last}); retrying {i}/{attempts} in {:.1}s",
+                        wait.as_secs_f64()
+                    );
+                    tokio::time::sleep(wait).await;
                 }
             }
         }
@@ -1093,7 +1158,7 @@ impl Provider {
         tools: &[Value],
         mut on_text: F,
     ) -> Result<(Message, Usage), String> {
-        let attempts = retries() + 1;
+        let attempts = self.attempts();
         let mut last = String::new();
         for i in 1..=attempts {
             let mut emitted = false;
@@ -1111,7 +1176,12 @@ impl Provider {
                     if emitted || i == attempts || !is_retryable(&last) {
                         return Err(last);
                     }
-                    crate::info!("stream failed ({last}); retrying {i}");
+                    let wait = self.backoff(i);
+                    crate::info!(
+                        "stream failed ({last}); retrying {i}/{attempts} in {:.1}s",
+                        wait.as_secs_f64()
+                    );
+                    tokio::time::sleep(wait).await;
                 }
             }
         }
@@ -1576,6 +1646,28 @@ mod tests {
             st.tool_calls.is_empty(),
             "must not allocate the accumulator"
         );
+    }
+
+    #[test]
+    fn a_rate_limit_is_retryable_and_a_bad_request_is_not() {
+        assert!(is_retryable("openrouter 429: rate limited"));
+        assert!(is_retryable("openai 503: unavailable"));
+        assert!(is_retryable("openai 408: timeout"));
+        assert!(!is_retryable("openrouter 404: no such model"));
+        assert!(!is_retryable("openai 400: bad request"));
+        // No status at all is a network or stall failure, which is transient.
+        assert!(is_retryable("connection reset by peer"));
+    }
+
+    #[test]
+    fn the_backoff_grows_then_holds() {
+        // One second, then double, and no more than thirty seconds plus a
+        // quarter of jitter.
+        let millis = |attempt| backoff(1_000, attempt).as_millis() as u64;
+        assert!((1_000..=1_250).contains(&millis(1)), "{}", millis(1));
+        assert!((2_000..=2_500).contains(&millis(2)), "{}", millis(2));
+        assert!((4_000..=5_000).contains(&millis(3)), "{}", millis(3));
+        assert!((30_000..=37_500).contains(&millis(9)), "{}", millis(9));
     }
 
     #[test]
