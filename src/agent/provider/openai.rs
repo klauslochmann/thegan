@@ -6,7 +6,7 @@
 use serde::Deserialize;
 use serde_json::Value;
 
-use super::{env_str, Backend, Message, StreamState, ToolAccum, Usage};
+use super::{endpoint, Backend, Message, StreamState, ToolAccum, Usage};
 
 const OPENROUTER_URL: &str = "https://openrouter.ai/api/v1/chat/completions";
 const OPENAI_URL: &str = "https://api.openai.com/v1/chat/completions";
@@ -27,7 +27,7 @@ impl OpenAi {
             label: "openrouter",
             key: key.into(),
             model: model.into(),
-            url: env_str("THEGAN_OPENROUTER_URL", OPENROUTER_URL),
+            url: endpoint("THEGAN_OPENROUTER_URL", OPENROUTER_URL),
             openrouter: true,
         }
     }
@@ -39,7 +39,7 @@ impl OpenAi {
             label: "openai",
             key: key.into(),
             model: model.into(),
-            url: env_str("THEGAN_OPENAI_URL", OPENAI_URL),
+            url: endpoint("THEGAN_OPENAI_URL", OPENAI_URL),
             openrouter: false,
         }
     }

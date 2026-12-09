@@ -12,7 +12,9 @@ use std::collections::HashMap;
 
 use serde_json::{json, Value};
 
-use super::{env_str, Backend, Content, FunctionCall, Message, Part, StreamState, ToolCall, Usage};
+use super::{
+    endpoint, Backend, Content, FunctionCall, Message, Part, StreamState, ToolCall, Usage,
+};
 
 const GOOGLE_BASE: &str = "https://generativelanguage.googleapis.com/v1beta/models";
 
@@ -33,7 +35,7 @@ impl Google {
         Self {
             key: key.into(),
             model: model.into(),
-            base: env_str("THEGAN_GOOGLE_URL", GOOGLE_BASE),
+            base: endpoint("THEGAN_GOOGLE_URL", GOOGLE_BASE),
             max_tokens,
         }
     }

@@ -18,6 +18,8 @@ use std::env;
 use std::sync::Arc;
 use std::time::Duration;
 
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+
 use anthropic::Anthropic;
 use google::Google;
 use openai::OpenAi;
@@ -66,9 +68,88 @@ pub(crate) fn env_u64(key: &str, default: u64) -> u64 {
         .unwrap_or(default)
 }
 
-/// A string from the environment, or `default`.
-pub(crate) fn env_str(key: &str, default: &str) -> String {
-    env::var(key).unwrap_or_else(|_| default.to_string())
+/// Generic endpoint override, used by every provider unless its own variable
+/// is set. Exists so a run can be pointed at a gateway, a proxy or a mock
+/// server without a code change. For Google it replaces the *base* URL (the
+/// model and method are still appended), because that provider builds its URL
+/// from a base.
+pub const ENDPOINT_ENV: &str = "THEGAN_ENDPOINT";
+
+/// Extra headers sent on every request: a `;`-separated list of `Name: value`
+/// pairs, for a gateway that wants `CF-Access-Client-Id` or a version header.
+pub const HEADERS_ENV: &str = "THEGAN_HEADERS";
+
+/// Opt-in switch that stops verifying TLS certificates. Named so it says what
+/// it costs: it exists for a self-signed endpoint on a private network, and for
+/// nothing else.
+pub const INSECURE_TLS_ENV: &str = "THEGAN_INSECURE_TLS";
+
+/// The URL of one backend: its own variable first, then the generic
+/// [`ENDPOINT_ENV`], then the built-in default. An empty value is treated as
+/// unset — an empty override is a mistake, not an instruction to post nowhere.
+pub(crate) fn endpoint(own_var: &str, default: &str) -> String {
+    endpoint_of(env::var(own_var).ok(), env::var(ENDPOINT_ENV).ok(), default)
+}
+
+fn endpoint_of(own: Option<String>, generic: Option<String>, default: &str) -> String {
+    let set = |v: Option<String>| v.filter(|s| !s.trim().is_empty());
+    set(own)
+        .or_else(|| set(generic))
+        .unwrap_or_else(|| default.to_string())
+}
+
+/// Parse [`HEADERS_ENV`] into a header map. A pair that does not parse is
+/// returned in the second value so the caller can say so and carry on: a
+/// gateway that needs one header should still get the others.
+fn parse_headers(raw: &str) -> (HeaderMap, Vec<String>) {
+    let mut map = HeaderMap::new();
+    let mut bad = Vec::new();
+    for pair in raw.split(';') {
+        let pair = pair.trim();
+        if pair.is_empty() {
+            continue;
+        }
+        let Some((name, value)) = pair.split_once(':') else {
+            bad.push(pair.to_string());
+            continue;
+        };
+        match (
+            HeaderName::from_bytes(name.trim().as_bytes()),
+            HeaderValue::from_str(value.trim()),
+        ) {
+            (Ok(name), Ok(value)) => {
+                map.insert(name, value);
+            }
+            _ => bad.push(pair.to_string()),
+        }
+    }
+    (map, bad)
+}
+
+fn extra_headers() -> HeaderMap {
+    let Some(raw) = env::var(HEADERS_ENV).ok().filter(|v| !v.trim().is_empty()) else {
+        return HeaderMap::new();
+    };
+    let (map, bad) = parse_headers(&raw);
+    for pair in bad {
+        crate::warn!("{HEADERS_ENV}: '{pair}' is not a 'Name: value' header; ignored");
+    }
+    map
+}
+
+/// Whether [`INSECURE_TLS_ENV`] asks for certificate verification to be off.
+fn insecure_tls() -> bool {
+    env::var(INSECURE_TLS_ENV).is_ok_and(|v| env_flag(&v))
+}
+
+/// A switch that is on unless it is explicitly off. `THEGAN_INSECURE_TLS=1`,
+/// `=true`, `=yes`, `=on` and a bare `THEGAN_INSECURE_TLS=` (systemd's
+/// `Environment=` with no value) all mean on; `0`/`false`/`no`/`off` mean off.
+fn env_flag(value: &str) -> bool {
+    !matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "0" | "false" | "no" | "off"
+    )
 }
 
 /// A 4xx (other than 408/429) is the caller's fault — do not retry it. HTTP
@@ -498,16 +579,27 @@ impl Provider {
         // A connect timeout keeps a black-holed TCP handshake from hanging the
         // request; per-request deadlines are layered on in `complete` and
         // `stream_complete`.
-        let client = reqwest::Client::builder()
+        let mut builder = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(15))
-            .tcp_keepalive(Duration::from_secs(keepalive_secs()))
-            .build()
-            .unwrap_or_else(|e| {
-                crate::error!(
-                    "provider: http client build failed ({e}); using a client without the configured timeouts"
-                );
-                reqwest::Client::new()
-            });
+            .tcp_keepalive(Duration::from_secs(keepalive_secs()));
+        let headers = extra_headers();
+        if !headers.is_empty() {
+            crate::debug!(
+                "{HEADERS_ENV}: {} header(s) on every request",
+                headers.len()
+            );
+            builder = builder.default_headers(headers);
+        }
+        if insecure_tls() {
+            crate::warn!("{INSECURE_TLS_ENV} is set: TLS certificates are not verified");
+            builder = builder.danger_accept_invalid_certs(true);
+        }
+        let client = builder.build().unwrap_or_else(|e| {
+            crate::error!(
+                "provider: http client build failed ({e}); using a client without the configured timeouts"
+            );
+            reqwest::Client::new()
+        });
         Self {
             client,
             backend: Arc::from(api.backend(api_key, model)),
@@ -744,6 +836,64 @@ impl Provider {
 
 #[cfg(test)]
 mod tests {
+    use super::{
+        endpoint_of, env_flag, parse_headers, ENDPOINT_ENV, HEADERS_ENV, INSECURE_TLS_ENV,
+    };
+
+    #[test]
+    fn the_endpoint_override_prefers_the_provider_then_the_generic_one() {
+        assert_eq!(
+            endpoint_of(None, None, "https://default"),
+            "https://default"
+        );
+        assert_eq!(
+            endpoint_of(None, Some("https://generic".into()), "https://default"),
+            "https://generic"
+        );
+        assert_eq!(
+            endpoint_of(
+                Some("https://own".into()),
+                Some("https://generic".into()),
+                "https://default"
+            ),
+            "https://own"
+        );
+        // An empty value is a mistake, not an instruction to post nowhere.
+        assert_eq!(
+            endpoint_of(Some("  ".into()), Some("https://generic".into()), "d"),
+            "https://generic"
+        );
+        assert_eq!(endpoint_of(Some(String::new()), None, "d"), "d");
+    }
+
+    #[test]
+    fn the_generic_endpoint_constant_is_named_where_a_reader_looks() {
+        assert_eq!(ENDPOINT_ENV, "THEGAN_ENDPOINT");
+        assert_eq!(HEADERS_ENV, "THEGAN_HEADERS");
+        assert_eq!(INSECURE_TLS_ENV, "THEGAN_INSECURE_TLS");
+    }
+
+    #[test]
+    fn headers_parse_as_name_value_pairs_and_the_bad_ones_are_reported() {
+        let (map, bad) = parse_headers(
+            "X-Api-Version: 2025-11-01 ; CF-Access-Client-Id: abc; ;nonsense; : novalue",
+        );
+        assert_eq!(map.get("x-api-version").unwrap(), "2025-11-01");
+        assert_eq!(map.get("cf-access-client-id").unwrap(), "abc");
+        // `nonsense` has no colon; `: novalue` has no name.
+        assert_eq!(bad, vec!["nonsense".to_string(), ": novalue".to_string()]);
+        assert_eq!(parse_headers("").0.len(), 0);
+    }
+
+    #[test]
+    fn the_insecure_switch_is_on_unless_it_is_explicitly_off() {
+        for on in ["1", "true", "yes", "on", "", "TRUE", " On "] {
+            assert!(env_flag(on), "{on:?} should be on");
+        }
+        for off in ["0", "false", "no", "off", "OFF", " No "] {
+            assert!(!env_flag(off), "{off:?} should be off");
+        }
+    }
     use super::*;
     use serde_json::json;
 

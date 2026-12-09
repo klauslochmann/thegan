@@ -9,7 +9,7 @@
 
 use serde_json::{json, Value};
 
-use super::{env_str, env_u64, Backend, Content, Message, Part, StreamState, Usage};
+use super::{endpoint, env_u64, Backend, Content, Message, Part, StreamState, Usage};
 
 const ANTHROPIC_URL: &str = "https://api.anthropic.com/v1/messages";
 const ANTHROPIC_VERSION: &str = "2023-06-01";
@@ -28,7 +28,7 @@ impl Anthropic {
         Self {
             key: key.into(),
             model: model.into(),
-            url: env_str("THEGAN_ANTHROPIC_URL", ANTHROPIC_URL),
+            url: endpoint("THEGAN_ANTHROPIC_URL", ANTHROPIC_URL),
             max_tokens: env_u64("THEGAN_MAX_TOKENS", DEFAULT_MAX_TOKENS),
         }
     }
