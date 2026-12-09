@@ -116,6 +116,10 @@ pub struct ToolRegistry {
     /// without the `mcp` feature.
     #[cfg(feature = "mcp")]
     mcp: Option<Arc<mcp::Pool>>,
+    /// A root the read-only tools resolve relative paths against. `None` — the
+    /// default — means the process's working directory, which is what a CLI
+    /// wants; a host that reviews a tree somewhere else sets it.
+    root: Option<std::path::PathBuf>,
     /// How to reach the chat, installed by the serving channel. `None` in the
     /// local CLI: there is no chat, so `send_file` is not offered at all
     /// instead of failing at call time.
@@ -156,6 +160,7 @@ impl ToolRegistry {
             deny: Vec::new(),
             #[cfg(feature = "mcp")]
             mcp,
+            root: None,
             sender: None,
             custom: Vec::new(),
         }
@@ -234,6 +239,17 @@ impl ToolRegistry {
     /// therefore never sees the tool.
     pub fn with_sender(mut self, sender: Arc<dyn crate::config::Sender>) -> Self {
         self.sender = Some(sender);
+        self
+    }
+
+    /// Resolve a relative `path` argument under this root.
+    ///
+    /// A host that works on a tree other than the process's working directory —
+    /// a checkout in a temporary directory, say — points `read` and `grep` at it
+    /// here. An absolute path is left alone: setting a root gives relative paths
+    /// a home, it does not forbid absolute ones.
+    pub fn with_root(mut self, root: impl Into<std::path::PathBuf>) -> Self {
+        self.root = Some(root.into());
         self
     }
 
@@ -430,6 +446,10 @@ impl ToolRegistry {
             Ok(v) => v,
             Err(e) => return format!("error: invalid JSON arguments: {e}"),
         };
+        let value = match &self.root {
+            Some(root) => rooted(root, name, value),
+            None => value,
+        };
         // A host tool is dispatched before the built-ins: it was added
         // deliberately, and its name is not one the binary would answer.
         if let Some(tool) = self.custom.iter().find(|tool| tool.name == name) {
@@ -463,6 +483,36 @@ impl ToolRegistry {
         // bash keeps the tail (errors live at the bottom); the rest keep the head.
         cap(&raw, name == "bash")
     }
+}
+
+/// Rewrite a relative `path` argument so `read` and `grep` look under `root`.
+/// A `grep` with no path searches the root; a `read` with no path is left as it
+/// is, so the tool reports the missing argument instead of reading a directory.
+fn rooted(root: &std::path::Path, tool: &str, mut args: Value) -> Value {
+    if !matches!(tool, "read" | "grep") {
+        return args;
+    }
+    let current = args.get("path").and_then(Value::as_str);
+    let resolved = match current {
+        Some(path) if !path.is_empty() && path != "." => {
+            let path = std::path::Path::new(path);
+            if path.is_absolute() {
+                path.to_path_buf()
+            } else {
+                root.join(path)
+            }
+        }
+        Some(_) => root.to_path_buf(),
+        None if tool == "grep" => root.to_path_buf(),
+        None => return args,
+    };
+    if let Some(object) = args.as_object_mut() {
+        object.insert(
+            "path".into(),
+            Value::String(resolved.to_string_lossy().into_owned()),
+        );
+    }
+    args
 }
 
 /// A list for a message, or the word for "nothing was given".
