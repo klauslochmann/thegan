@@ -709,6 +709,66 @@ fn daily_budget_from_env() -> Option<f64> {
     }
 }
 
+/// Library defaults: nothing is configured.
+///
+/// A host that drives the agent in-process fills in the provider, the model and
+/// its prompt and takes the rest as-is — `Config { api, api_key, model,
+/// system_prompt, ..Config::default() }`. Everything that could act on its own
+/// is off: no chat is connected, memory is disabled so a programmatic run
+/// cannot change a profile, and the tool filter is empty for the host to set.
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            telegram_token: String::new(),
+            api: crate::agent::Api::OpenRouter,
+            api_key: String::new(),
+            model: String::new(),
+            models: Vec::new(),
+            persist_model: false,
+            allowed_chat: None,
+            system_prompt: String::new(),
+            language: "en".to_string(),
+            max_turns: 50,
+            context_window: None,
+            compact_at_set: false,
+            compact_threshold: DEFAULT_COMPACT_AT,
+            utility_model: String::new(),
+            summary_interval: 15,
+            summary_first: 10,
+            upload_dir: std::env::temp_dir(),
+            vision: false,
+            max_upload_bytes: 0,
+            send_chat: None,
+            max_send_bytes: 0,
+            boot_notice: false,
+            job_notify: false,
+            daily_budget: None,
+            cost_max_lines: 2_000,
+            tools_allow: Vec::new(),
+            tools_deny: Vec::new(),
+            memory: MemoryConfig::default(),
+        }
+    }
+}
+
+/// Library defaults: memory off. A host that wants it sets the directory and
+/// the switches itself; nothing here reads or writes the assistant's profile.
+impl Default for MemoryConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            log_enabled: false,
+            dir: data_dir().join("thegan"),
+            core_max_bytes: 8_192,
+            inject_bytes: 8_192,
+            log_max_lines: 20_000,
+            distill_on_new: false,
+            distill_on_shutdown: false,
+            curate_auto: false,
+        }
+    }
+}
+
 impl MemoryConfig {
     fn from_env() -> Self {
         // `off` | `core` | `core+log` (default). `core` keeps the profile but
