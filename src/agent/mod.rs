@@ -1005,7 +1005,15 @@ fn dispatch_tool(
 /// plus its most telling argument (a shell command, path or query) instead of
 /// raw JSON. The Telegram status still uses the compact raw label.
 fn tool_activity(name: &str, args_json: &str) -> String {
-    let arg = serde_json::from_str::<Value>(args_json).ok().and_then(|v| {
+    let parsed = serde_json::from_str::<Value>(args_json).ok();
+    // `read` selects a line window, and a log line that names only the file
+    // hides which part of it the model was shown, so print the range.
+    if name == "read" {
+        if let Some(window) = read_window(parsed.as_ref()) {
+            return window;
+        }
+    }
+    let arg = parsed.as_ref().and_then(|v| {
         let obj = v.as_object()?;
         [
             "command", "path", "query", "pattern", "content", "text", "url",
@@ -1027,6 +1035,27 @@ fn tool_activity(name: &str, args_json: &str) -> String {
         Some(s) if !s.is_empty() => format!("{name}: {}", crate::log::snippet(&s, 100)),
         _ => format!("{name} {}", crate::log::snippet(args_json, 100)),
     }
+}
+
+/// The `read` window as a log line: `read: path:120-179` for a bounded page,
+/// `read: path:120-` for a page to the end of the file, and `read: path` for
+/// the whole file. `None` when there is no usable path, so the generic
+/// formatter reports a malformed call instead.
+fn read_window(v: Option<&Value>) -> Option<String> {
+    let v = v?;
+    let path = v
+        .get("path")
+        .and_then(Value::as_str)
+        .filter(|p| !p.is_empty())?;
+    let offset = v.get("offset").and_then(Value::as_u64).unwrap_or(1).max(1);
+    let limit = v.get("limit").and_then(Value::as_u64).filter(|l| *l > 0);
+    let window = match (offset, limit) {
+        (1, None) => path.to_string(),
+        (1, Some(l)) => format!("{path}:1-{l}"),
+        (o, Some(l)) => format!("{path}:{o}-{}", o.saturating_add(l - 1)),
+        (o, None) => format!("{path}:{o}-"),
+    };
+    Some(format!("read: {window}"))
 }
 
 /// True when the most recent user message carries inline images.
@@ -1333,6 +1362,31 @@ mod tests {
                 arguments: args.to_string(),
             },
         }
+    }
+
+    /// The `read` log line names the line window, so a trace shows which part
+    /// of a file the model was shown, not only the file.
+    #[test]
+    fn a_read_activity_line_names_the_line_window() {
+        use super::tool_activity;
+        assert_eq!(
+            tool_activity("read", r#"{"path":"src/a.rs","offset":120,"limit":60}"#),
+            "read: src/a.rs:120-179"
+        );
+        assert_eq!(
+            tool_activity("read", r#"{"path":"src/a.rs","offset":120}"#),
+            "read: src/a.rs:120-"
+        );
+        assert_eq!(
+            tool_activity("read", r#"{"path":"src/a.rs","limit":60}"#),
+            "read: src/a.rs:1-60"
+        );
+        assert_eq!(
+            tool_activity("read", r#"{"path":"src/a.rs"}"#),
+            "read: src/a.rs"
+        );
+        // A call without a path falls back to the generic formatter.
+        assert!(tool_activity("read", "{}").starts_with("read"));
     }
 
     fn scratch(tag: &str) -> std::path::PathBuf {
