@@ -1005,7 +1005,22 @@ fn dispatch_tool(
 /// plus its most telling argument (a shell command, path or query) instead of
 /// raw JSON. The Telegram status still uses the compact raw label.
 fn tool_activity(name: &str, args_json: &str) -> String {
-    let arg = serde_json::from_str::<Value>(args_json).ok().and_then(|v| {
+    let parsed = serde_json::from_str::<Value>(args_json).ok();
+    // `read` selects a line window, and a log line that names only the file
+    // hides which part of it the model was shown, so print the range.
+    if name == "read" {
+        if let Some(window) = read_window(parsed.as_ref()) {
+            return window;
+        }
+    }
+    // `grep` carries two telling arguments; the generic formatter below can
+    // name only one (the path), which drops what was actually searched for.
+    if name == "grep" {
+        if let Some(line) = grep_activity(parsed.as_ref()) {
+            return line;
+        }
+    }
+    let arg = parsed.as_ref().and_then(|v| {
         let obj = v.as_object()?;
         [
             "command", "path", "query", "pattern", "content", "text", "url",
@@ -1027,6 +1042,49 @@ fn tool_activity(name: &str, args_json: &str) -> String {
         Some(s) if !s.is_empty() => format!("{name}: {}", crate::log::snippet(&s, 100)),
         _ => format!("{name} {}", crate::log::snippet(args_json, 100)),
     }
+}
+
+/// The `read` window as a log line: `read: path:120-179` for a bounded page,
+/// `read: path:120-` for a page to the end of the file, and `read: path` for
+/// the whole file. `None` when there is no usable path, so the generic
+/// formatter reports a malformed call instead.
+fn read_window(v: Option<&Value>) -> Option<String> {
+    let v = v?;
+    let path = v
+        .get("path")
+        .and_then(Value::as_str)
+        .filter(|p| !p.is_empty())?;
+    let offset = v.get("offset").and_then(Value::as_u64).unwrap_or(1).max(1);
+    let limit = v.get("limit").and_then(Value::as_u64).filter(|l| *l > 0);
+    let window = match (offset, limit) {
+        (1, None) => path.to_string(),
+        (1, Some(l)) => format!("{path}:1-{l}"),
+        (o, Some(l)) => format!("{path}:{o}-{}", o.saturating_add(l - 1)),
+        (o, None) => format!("{path}:{o}-"),
+    };
+    Some(format!("read: {window}"))
+}
+
+/// The `grep` log line: the pattern, and the scope it was searched in.
+/// `grep: pattern in path` when a path is given (`.` is the default scope and
+/// is left out), `grep: pattern` otherwise. `None` when there is no pattern,
+/// so the generic formatter reports a malformed call instead.
+fn grep_activity(v: Option<&Value>) -> Option<String> {
+    let v = v?;
+    let pattern = v
+        .get("pattern")
+        .and_then(Value::as_str)
+        .filter(|p| !p.is_empty())?;
+    let path = v
+        .get("path")
+        .and_then(Value::as_str)
+        .filter(|p| !p.is_empty() && *p != ".");
+    let mut line = format!("grep: {}", crate::log::snippet(pattern, 80));
+    if let Some(path) = path {
+        line.push_str(" in ");
+        line.push_str(path);
+    }
+    Some(line)
 }
 
 /// True when the most recent user message carries inline images.
@@ -1333,6 +1391,52 @@ mod tests {
                 arguments: args.to_string(),
             },
         }
+    }
+
+    /// The `read` log line names the line window, so a trace shows which part
+    /// of a file the model was shown, not only the file.
+    #[test]
+    fn a_read_activity_line_names_the_line_window() {
+        use super::tool_activity;
+        assert_eq!(
+            tool_activity("read", r#"{"path":"src/a.rs","offset":120,"limit":60}"#),
+            "read: src/a.rs:120-179"
+        );
+        assert_eq!(
+            tool_activity("read", r#"{"path":"src/a.rs","offset":120}"#),
+            "read: src/a.rs:120-"
+        );
+        assert_eq!(
+            tool_activity("read", r#"{"path":"src/a.rs","limit":60}"#),
+            "read: src/a.rs:1-60"
+        );
+        assert_eq!(
+            tool_activity("read", r#"{"path":"src/a.rs"}"#),
+            "read: src/a.rs"
+        );
+        // A call without a path falls back to the generic formatter.
+        assert!(tool_activity("read", "{}").starts_with("read"));
+    }
+
+    /// The `grep` log line names the pattern, not only its scope.
+    #[test]
+    fn a_grep_activity_line_keeps_the_pattern() {
+        use super::tool_activity;
+        assert_eq!(
+            tool_activity("grep", r#"{"pattern":"check_hop","path":"src"}"#),
+            "grep: check_hop in src"
+        );
+        assert_eq!(
+            tool_activity("grep", r#"{"pattern":"check_hop"}"#),
+            "grep: check_hop"
+        );
+        // `.` is the default scope and is left out.
+        assert_eq!(
+            tool_activity("grep", r#"{"pattern":"fn run","path":"."}"#),
+            "grep: fn run"
+        );
+        // A call without a pattern falls back to the generic formatter.
+        assert!(tool_activity("grep", "{}").starts_with("grep"));
     }
 
     fn scratch(tag: &str) -> std::path::PathBuf {
