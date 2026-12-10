@@ -3456,6 +3456,24 @@ mod tests {
         assert_eq!(tool_calls_status("en", 2), "2 tool calls …");
         assert_eq!(tool_calls_status("fr", 2), "2 tool calls …");
     }
+
+    /// The final reply falls back to plain text for its first Markdown chunk
+    /// only, so a chunk must never be longer than one Telegram message.
+    #[test]
+    fn markdown_chunks_never_exceed_the_message_limit() {
+        let long_line = "x".repeat(20_000);
+        let inputs = [
+            long_line.clone(),
+            format!("```\n{long_line}\n```"),
+            format!("text\n```rust\n{}\n```\n{long_line}", "let a = 1;\n".repeat(900)),
+            "ä".repeat(9_999),
+        ];
+        for text in &inputs {
+            for part in crate::tgmd::chunk_md(text, MD_CHUNK) {
+                assert!(part.chars().count() <= MAX_LEN, "part of {} chars", part.chars().count());
+            }
+        }
+    }
 }
 
 #[cfg(test)]

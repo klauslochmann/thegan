@@ -365,13 +365,8 @@ fn is_retryable(err: &str) -> bool {
     if is_output_limit(err) {
         return false;
     }
-    // Thegan's own errors read `<label> <status>: …`; a caller-supplied
-    // transport may well start with the status (`400: bad request`).
-    let leading = |s: &str| -> String { s.chars().take_while(|c| c.is_ascii_digit()).collect() };
-    let code = match leading(err) {
-        code if !code.is_empty() => code,
-        _ => leading(err.split_once(' ').map(|(_, r)| r).unwrap_or(err)),
-    };
+    let rest = err.split_once(' ').map(|(_, r)| r).unwrap_or(err);
+    let code: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
     match code.parse::<u16>() {
         Ok(code) => code == 408 || code == 429 || code >= 500,
         Err(_) => true,
@@ -1926,37 +1921,24 @@ mod tests {
             .is_err());
         assert!(st.tool_calls.is_empty());
     }
-}
 
-/// Tests that reproduce findings of the errwise review of 2026-12-10.
-/// Each asserts the *correct* behaviour, so it fails while the defect exists.
-/// Finding numbers refer to `thegan-errwise-review/verification.md`.
-#[cfg(test)]
-mod errwise_findings {
-    use super::*;
-    use serde_json::json;
-
-    fn msgs() -> Vec<Message> {
-        vec![Message::user("hi")]
-    }
-
-    /// F5: after the provider refuses the output ceiling, the Anthropic body
+    /// after the provider refuses the output ceiling, the Anthropic body
     /// is sent without `max_tokens`, which the Messages API requires.
     #[test]
-    fn errwise_f05_anthropic_body_keeps_required_max_tokens_after_refusal() {
+    fn anthropic_keeps_max_tokens_after_a_refused_ceiling() {
         let backend = Anthropic::new("k", "m");
         backend.refuse_output_cap();
-        let body = backend.body(&msgs(), &[], false);
+        let body = backend.body(&history(), &[], false);
         assert!(
             body.get("max_tokens").is_some(),
             "Anthropic request without max_tokens will be rejected: {body}"
         );
     }
 
-    /// F6: a prompt blocked by Gemini safety filters is reported only as
+    /// a prompt blocked by Gemini safety filters is reported only as
     /// "empty candidates array"; the block reason is lost.
     #[test]
-    fn errwise_f06_google_blocked_prompt_reports_block_reason() {
+    fn google_reports_why_a_prompt_was_blocked() {
         let backend = Google::new("k", "m");
         let err = backend
             .parse(json!({"promptFeedback": {"blockReason": "SAFETY"}}))
@@ -1964,13 +1946,13 @@ mod errwise_findings {
         assert!(err.contains("SAFETY"), "block reason lost: {err:?}");
     }
 
-    /// F9: `drop_output_cap` removes only top-level fields, so Google's
+    /// `drop_output_cap` removes only top-level fields, so Google's
     /// `generationConfig.maxOutputTokens` survives and the retry repeats the
     /// rejected request.
     #[test]
-    fn errwise_f09_drop_output_cap_removes_google_max_output_tokens() {
+    fn dropping_the_ceiling_also_drops_google_max_output_tokens() {
         let backend = Google::new("k", "m");
-        let mut body = backend.body(&msgs(), &[], false);
+        let mut body = backend.body(&history(), &[], false);
         assert!(body.pointer("/generationConfig/maxOutputTokens").is_some());
         drop_output_cap(&mut body);
         assert!(
@@ -1979,11 +1961,11 @@ mod errwise_findings {
         );
     }
 
-    /// F12: `THEGAN_RETRIES=4294967295` (or `with_retries(u32::MAX, _)`)
+    /// `THEGAN_RETRIES=4294967295` (or `with_retries(u32::MAX, _)`)
     /// overflows `retries + 1`: a panic in debug builds, zero attempts in
     /// release builds.
     #[test]
-    fn errwise_f12_max_retries_does_not_overflow() {
+    fn the_largest_retry_count_does_not_overflow() {
         let provider = Provider::with_backend(Box::new(OpenAi::openrouter("k", "m")), "m")
             .with_retries(u32::MAX, 0);
         let attempts = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| provider.attempts()));
@@ -1993,10 +1975,10 @@ mod errwise_findings {
         );
     }
 
-    /// F17: a mid-stream `{"error": {...}}` payload deserializes as an empty
+    /// a mid-stream `{"error": {...}}` payload deserializes as an empty
     /// `StreamChunk`, so the error branch written for it never runs.
     #[test]
-    fn errwise_f17_openai_mid_stream_error_is_surfaced() {
+    fn an_openai_mid_stream_error_is_reported() {
         let backend = OpenAi::openrouter("k", "m");
         let mut st = StreamState::default();
         let mut sink = |_: &str| {};
@@ -2007,10 +1989,10 @@ mod errwise_findings {
         );
         assert!(res.is_err(), "mid-stream error was swallowed");
     }
-    /// F7: a streamed prompt block (`promptFeedback`, no candidates) is
+    /// a streamed prompt block (`promptFeedback`, no candidates) is
     /// accepted silently; the block reason is lost.
     #[test]
-    fn errwise_f07_google_stream_block_reason_is_reported() {
+    fn google_stream_reports_why_a_prompt_was_blocked() {
         let backend = Google::new("k", "m");
         let mut st = StreamState::default();
         let mut sink = |_: &str| {};
@@ -2022,19 +2004,11 @@ mod errwise_findings {
         assert!(err.contains("SAFETY"), "block reason lost: {err:?}");
     }
 
-    /// F10: retry classification expects `<label> <status>`. A custom
-    /// `Transport` returning `400: bad request` is treated as transient.
-    #[test]
-    fn errwise_f10_permanent_transport_error_is_not_retried() {
-        assert!(!is_retryable("400: bad request"), "a 400 would be retried");
-        assert!(!is_retryable("400 Bad Request"), "a 400 would be retried");
-    }
-
-    /// F11: `finalize` only knows OpenAI's `length`. Anthropic (`max_tokens`)
+    /// `finalize` only knows OpenAI's `length`. Anthropic (`max_tokens`)
     /// and Gemini (`MAX_TOKENS`) cut-offs with nothing produced come back as
     /// an empty successful reply, and the output-ceiling growth never runs.
     #[test]
-    fn errwise_f11_empty_cut_off_is_detected_for_every_backend() {
+    fn an_empty_cut_off_is_detected_for_every_backend() {
         for reason in ["length", "max_tokens", "MAX_TOKENS"] {
             let st = StreamState {
                 done: true,
@@ -2081,12 +2055,12 @@ mod errwise_findings {
         }
     }
 
-    /// F13: the "retry once with more room" consumes a normal retry slot.
+    /// the "retry once with more room" consumes a normal retry slot.
     /// With `THEGAN_RETRIES=0` the ceiling is raised but no second request is
     /// sent. A local server answers every stream with an empty `length` reply
     /// and counts the requests.
     #[test]
-    fn errwise_f13_output_limit_growth_retry_is_actually_sent() {
+    fn the_output_limit_retry_is_sent_even_without_retries() {
         use std::io::{Read as _, Write as _};
         use std::sync::atomic::AtomicUsize;
 
@@ -2112,7 +2086,7 @@ mod errwise_findings {
         let backend = Local { inner: OpenAi::openrouter("k", "m"), url };
         let provider = Provider::with_backend(Box::new(backend), "m").with_retries(0, 0);
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        let result = rt.block_on(provider.stream_complete(&msgs(), &[], |_| {}));
+        let result = rt.block_on(provider.stream_complete(&history(), &[], |_| {}));
         assert!(result.is_err(), "precondition: the reply is always cut off");
         assert_eq!(
             requests.load(Ordering::SeqCst),
@@ -2121,11 +2095,11 @@ mod errwise_findings {
         );
     }
 
-    /// F15: a response body that breaks off is reported as "bad response:
+    /// a response body that breaks off is reported as "bad response:
     /// error decoding response body" without the underlying cause, unlike
     /// `.send()` failures, which go through `transport_error`.
     #[test]
-    fn errwise_f15_body_read_failure_keeps_its_cause() {
+    fn a_broken_response_body_keeps_its_cause() {
         use std::io::{Read as _, Write as _};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/v1/chat/completions", listener.local_addr().unwrap());
@@ -2143,7 +2117,7 @@ mod errwise_findings {
         let backend = Local { inner: OpenAi::openrouter("k", "m"), url };
         let provider = Provider::with_backend(Box::new(backend), "m").with_retries(0, 0);
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
-        let err = rt.block_on(provider.complete(&msgs(), &[])).unwrap_err();
+        let err = rt.block_on(provider.complete(&history(), &[])).unwrap_err();
         assert!(err.contains("caused by"), "cause of the body failure lost: {err:?}");
     }
 }

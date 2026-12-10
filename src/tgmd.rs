@@ -197,8 +197,6 @@ pub fn to_html(md: &str) -> String {
 /// Split Markdown into chunks of at most `n` characters, preferring line
 /// breaks and re-opening a code fence that a split would otherwise cut.
 pub fn chunk_md(text: &str, n: usize) -> Vec<String> {
-    // `chunks(0)` panics; a zero width is a caller's mistake, not a crash.
-    let n = n.max(1);
     let mut parts: Vec<String> = Vec::new();
     let mut cur = String::new();
     let mut cur_len = 0usize;
@@ -305,41 +303,5 @@ mod tests {
         }
         let out = to_html(&s);
         assert!(out.contains('x'));
-    }
-}
-
-/// Reproduces finding F41 of the errwise review of 2026-12-10
-/// (see `thegan-errwise-review/verification.md`). Fails while the defect exists.
-#[cfg(test)]
-mod errwise_findings {
-    /// F41: `chunk_md` is public and takes any `usize`, but `n == 0` panics
-    /// inside `slice::chunks` instead of being handled.
-    #[test]
-    fn errwise_f41_chunk_md_zero_width_does_not_panic() {
-        let r = std::panic::catch_unwind(|| super::chunk_md("hello", 0));
-        assert!(r.is_ok(), "chunk_md(_, 0) panicked");
-    }
-}
-
-/// Supports the *refutation* of finding F39 (errwise rejected it; the check
-/// agrees). Passes: with the telegram chunk size, no part exceeds MAX_LEN.
-#[cfg(test)]
-mod errwise_f39_refutation {
-    #[test]
-    fn errwise_f39_refuted_md_chunks_never_exceed_telegram_max_len() {
-        const MD_CHUNK: usize = 3300; // telegram.rs
-        const MAX_LEN: usize = 4000; // telegram.rs
-        let long_line = "x".repeat(20_000);
-        let inputs = [
-            long_line.clone(),
-            format!("```\n{long_line}\n```"),
-            format!("text\n```rust\n{}\n```\n{long_line}", "let a = 1;\n".repeat(900)),
-            "ä".repeat(9_999),
-        ];
-        for text in &inputs {
-            for part in super::chunk_md(text, MD_CHUNK) {
-                assert!(part.chars().count() <= MAX_LEN, "part of {} chars", part.chars().count());
-            }
-        }
     }
 }

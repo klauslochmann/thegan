@@ -1122,35 +1122,29 @@ mod tests {
         }
         let _ = std::fs::remove_dir_all(&d);
     }
-}
 
-/// Reproduces finding F53 of the errwise review of 2026-12-10
-/// (see `thegan-errwise-review/verification.md`). Fails while the defect exists.
-#[cfg(test)]
-mod errwise_findings {
-    use super::*;
-
-    /// F53: validation accepts `?` as a wildcard, but matching never
+    /// validation accepts `?` as a wildcard, but matching never
     /// implements it. `--deny-tools 'bash?'` passes validation and denies
     /// nothing, so the operator believes bash is off when it is not.
     #[test]
-    fn errwise_f53_question_mark_is_either_rejected_or_matched() {
-        let entry = "bas?".to_string();
-        let accepted = unknown_tool_names(&[], std::slice::from_ref(&entry)).is_empty();
-        let matches = filter_matches(&entry, "bash");
-        assert!(
-            !accepted || matches,
-            "'{entry}' passes validation but matches no tool"
-        );
+    fn a_pattern_that_cannot_match_is_rejected() {
+        // Matching knows `*` and one trailing `*`; anything else would pass
+        // validation and then switch nothing on or off.
+        let unknown = |entry: &str| super::unknown_tool_names(&[], &[entry.to_string()]);
+        assert_eq!(unknown("bas?"), vec!["bas?".to_string()]);
+        assert_eq!(unknown("b*sh"), vec!["b*sh".to_string()]);
+        assert!(unknown("*").is_empty());
+        assert!(unknown("mcp__*").is_empty());
+        assert!(unknown("ba*").is_empty());
     }
 
     /// The atomic write used by `edit` and `write` keeps a symlink a link and
     /// keeps the file's permissions.
     #[cfg(unix)]
     #[test]
-    fn errwise_f45_atomic_write_keeps_symlinks_and_permissions() {
+    fn atomic_write_keeps_symlinks_and_permissions() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!("thegan-errwise-atomic-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("thegan-atomic-write-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let real = dir.join("real.sh");
@@ -1159,7 +1153,7 @@ mod errwise_findings {
         std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o750)).unwrap();
         std::os::unix::fs::symlink(&real, &link).unwrap();
 
-        write_file_atomically(link.to_str().unwrap(), "new").unwrap();
+        super::write_file_atomically(link.to_str().unwrap(), "new").unwrap();
 
         let link_is_link = std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink();
         let content = std::fs::read_to_string(&real).unwrap();

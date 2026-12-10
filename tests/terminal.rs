@@ -1,8 +1,5 @@
-//! End-to-end reproductions of findings of the errwise review of 2026-12-10
-//! (see `thegan-errwise-review/verification.md`). Each test asserts the
-//! *correct* behaviour, so it fails while the defect exists.
-//!
-//! The binary talks to a fake OpenRouter endpoint on 127.0.0.1, with a
+//! How the binary behaves at the terminal: a reader that closes stdout, and
+//! Ctrl-C. The binary talks to a fake OpenRouter endpoint on 127.0.0.1, with a
 //! cleared environment and a temporary HOME.
 #![cfg(unix)]
 
@@ -58,7 +55,7 @@ fn fake_model(model: Model) -> String {
 }
 
 fn home(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("thegan-errwise-{tag}-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("thegan-terminal-{tag}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
@@ -87,12 +84,11 @@ fn wait_for_exit(child: &mut Child, limit: Duration) -> Option<std::process::Exi
     None
 }
 
-/// F18: stdout write errors are ignored while streaming, and the next
-/// `print!` panics. `thegan -p … | head -n 2` crashes with "failed printing
-/// to stdout: Broken pipe" (exit 101 in debug, SIGABRT in release, where
-/// `panic = "abort"`), instead of stopping cleanly.
+/// `thegan -p … | head -n 2`: once the reader is gone, the run ends quietly.
+/// `print!` would panic with "failed printing to stdout: Broken pipe", which
+/// is an abort in the release build (`panic = "abort"`).
 #[test]
-fn errwise_f18_closed_stdout_does_not_panic() {
+fn a_closed_stdout_ends_the_run_without_a_panic() {
     let mut failures = Vec::new();
     for (mode, args) in [("print", vec!["-p", "hi"]), ("cli", vec![])] {
         let url = fake_model(Model::Chatty);
@@ -128,11 +124,10 @@ fn errwise_f18_closed_stdout_does_not_panic() {
     assert!(failures.is_empty(), "closed stdout:\n{}", failures.join("\n"));
 }
 
-/// F25: headless mode promises that "a second [Ctrl-C] gives up on the
-/// process", but every SIGINT only sets the same flag again. With a request
-/// that hangs, two Ctrl-Cs leave the process running.
+/// In headless mode the first Ctrl-C stops the turn at the next step and the
+/// second gives up on the process, even while a model request hangs.
 #[test]
-fn errwise_f25_second_ctrl_c_exits_headless_mode() {
+fn a_second_ctrl_c_exits_headless_mode() {
     extern "C" {
         fn kill(pid: i32, sig: i32) -> i32;
     }

@@ -305,19 +305,13 @@ mod tests {
         let _ = std::fs::remove_file(&marker);
         assert!(!survived, "grandchild survived the group kill");
     }
-}
 
-/// Reproduces findings of the errwise review of 2026-12-10
-/// (see `thegan-errwise-review/verification.md`). Fails while the defect exists.
-#[cfg(all(test, unix))]
-mod errwise_findings {
-    use super::*;
-
-    /// F43: when a process outside the group (here started with `setsid`)
+    /// when a process outside the group (here started with `setsid`)
     /// keeps stdout open, `join_bounded` replaces *everything* already read
     /// with the warning, so the command's real output is lost.
+    #[cfg(unix)]
     #[test]
-    fn errwise_f43_output_read_before_abandoning_the_pipe_is_kept() {
+    fn output_read_before_abandoning_the_pipe_is_kept() {
         let cancel = AtomicBool::new(false);
         let out = run_with_timeout(
             "echo important-output; setsid sleep 6 &",

@@ -2964,28 +2964,20 @@ mod tests {
         let d = tool_description(&t2, &spec, None);
         assert!(d.ends_with("Do a thing."), "{d}");
     }
-}
-
-/// Reproduces finding F48 of the errwise review of 2026-12-10
-/// (see `thegan-errwise-review/verification.md`). Fails while the defect exists.
-#[cfg(test)]
-mod errwise_findings {
-    use std::io::{Read as _, Write as _};
-    use std::time::Duration;
 
     /// Serve one SSE response whose whole body arrives in a single chunk;
     /// `close` decides whether the server ends the stream afterwards.
-    fn sse_server(body: &'static str, close: bool) -> String {
+    fn serve_sse_once(body: &'static str, close: bool) -> String {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}/mcp", listener.local_addr().unwrap());
         std::thread::spawn(move || {
             let (mut s, _) = listener.accept().unwrap();
             let mut buf = [0u8; 65536];
-            let _ = s.read(&mut buf);
+            let _ = std::io::Read::read(&mut s, &mut buf);
             let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n";
-            let _ = write!(s, "{head}{:x}\r\n{body}\r\n", body.len());
+            let _ = std::io::Write::write_all(&mut s, format!("{head}{:x}\r\n{body}\r\n", body.len()).as_bytes());
             if close {
-                let _ = s.write_all(b"0\r\n\r\n");
+                let _ = std::io::Write::write_all(&mut s, b"0\r\n\r\n");
             } else {
                 std::thread::sleep(Duration::from_secs(30));
             }
@@ -2993,119 +2985,123 @@ mod errwise_findings {
         url
     }
 
-    fn read(url: String) -> Result<Result<serde_json::Value, String>, tokio::time::error::Elapsed> {
+    fn read_sse_from(url: String) -> Result<Result<serde_json::Value, String>, tokio::time::error::Elapsed> {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         rt.block_on(async {
             let resp = reqwest::Client::new().post(&url).send().await.unwrap();
-            tokio::time::timeout(Duration::from_secs(3), super::read_sse_reply(resp, Some(7), None))
+            tokio::time::timeout(Duration::from_secs(3), read_sse_reply(resp, Some(7), None))
                 .await
         })
     }
 
-    const NOTE: &str = "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{}}\n\n";
-    const REPLY: &str = "data: {\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"ok\":true}}\n\n";
+    const SSE_NOTE: &str = "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{}}\n\n";
+    const SSE_REPLY: &str = "data: {\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"ok\":true}}\n\n";
 
-    /// F48a: a notification and the reply arrive in one chunk and the server
+    /// a notification and the reply arrive in one chunk and the server
     /// keeps the stream open. Only one frame is taken per network read, so
     /// the buffered reply waits for a chunk that never comes.
     #[test]
-    fn errwise_f48a_buffered_reply_is_not_left_waiting() {
-        let body: &'static str = Box::leak(format!("{NOTE}{REPLY}").into_boxed_str());
-        let result = read(sse_server(body, false));
+    fn an_sse_reply_already_buffered_is_not_left_waiting() {
+        let body: &'static str = Box::leak(format!("{SSE_NOTE}{SSE_REPLY}").into_boxed_str());
+        let result = read_sse_from(serve_sse_once(body, false));
         assert!(
             matches!(result, Ok(Ok(_))),
             "reply already in the buffer was not returned: {result:?}"
         );
     }
 
-    /// F48b: two notifications and the reply arrive in one chunk, then the
+    /// two notifications and the reply arrive in one chunk, then the
     /// stream ends. After the first frame, the rest is parsed as *one* frame:
     /// the `data:` lines are glued together and the reply is lost.
     #[test]
-    fn errwise_f48b_several_frames_at_end_of_stream_are_all_parsed() {
-        let body: &'static str = Box::leak(format!("{NOTE}{NOTE}{REPLY}").into_boxed_str());
-        let result = read(sse_server(body, true));
+    fn several_sse_frames_at_the_end_of_a_stream_are_all_parsed() {
+        let body: &'static str = Box::leak(format!("{SSE_NOTE}{SSE_NOTE}{SSE_REPLY}").into_boxed_str());
+        let result = read_sse_from(serve_sse_once(body, true));
         assert!(
             matches!(result, Ok(Ok(_))),
             "reply lost at the end of the stream: {result:?}"
         );
     }
 
-    /// Control: the same reply on its own is read fine.
-    #[test]
-    fn errwise_f48_control_single_reply_is_read() {
-        let result = read(sse_server(REPLY, true));
-        assert!(matches!(result, Ok(Ok(_))), "{result:?}");
+    /// A minimal MCP server over HTTP (legacy handshake) with one tool,
+    /// `echo`. While `up` is false it answers 503, like a server that is
+    /// still starting when thegan does.
+    fn late_http_server(up: Arc<AtomicBool>) -> String {
+        use std::io::{BufRead, Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { break };
+                let mut reader = std::io::BufReader::new(stream.try_clone().unwrap());
+                let mut length = 0usize;
+                loop {
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
+                        break;
+                    }
+                    if let Some(v) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                        length = v.trim().parse().unwrap_or(0);
+                    }
+                }
+                let mut body = vec![0u8; length];
+                let _ = reader.read_exact(&mut body);
+                let request: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+                let reply = match (up.load(Ordering::SeqCst), request["method"].as_str()) {
+                    (false, _) => None,
+                    (true, Some("initialize")) => Some(json!({"protocolVersion": "2025-06-18",
+                        "capabilities": {"tools": {}}, "serverInfo": {"name": "late", "version": "1"}})),
+                    (true, Some("tools/list")) => Some(json!({"tools": [{"name": "echo",
+                        "description": "Echo the text.", "inputSchema": {"type": "object"}}]})),
+                    (true, Some("tools/call")) => Some(json!({"content": [{"type": "text",
+                        "text": format!("echo: {}", request["params"]["arguments"]["text"].as_str().unwrap_or(""))}]})),
+                    (true, _) => Some(Value::Null),
+                };
+                let response = match reply {
+                    None => "HTTP/1.1 503 Service Unavailable\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string(),
+                    Some(_) if request.get("id").is_none() => {
+                        "HTTP/1.1 202 Accepted\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string()
+                    }
+                    Some(result) => {
+                        let body = if result.is_null() {
+                            json!({"jsonrpc": "2.0", "id": request["id"], "error": {"code": -32601, "message": "no such method"}})
+                        } else {
+                            json!({"jsonrpc": "2.0", "id": request["id"], "result": result})
+                        }
+                        .to_string();
+                        format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    }
+                };
+                let _ = stream.write_all(response.as_bytes());
+            }
+        });
+        url
     }
 
-    /// A minimal stdio MCP server (legacy handshake) with one tool, `echo`.
-    /// It refuses to start until `ready` exists, like a server that is still
-    /// coming up when thegan starts.
-    const LATE_SERVER: &str = r#"
-import json, os, sys
-if not os.path.exists(sys.argv[1]):
-    sys.exit(1)
-for line in sys.stdin:
-    msg = json.loads(line)
-    method, mid = msg.get("method"), msg.get("id")
-    if mid is None:
-        continue
-    if method == "initialize":
-        result = {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}},
-                  "serverInfo": {"name": "late", "version": "1"}}
-    elif method == "tools/list":
-        result = {"tools": [{"name": "echo", "description": "Echo the text.",
-                             "inputSchema": {"type": "object", "properties": {"text": {"type": "string"}}}}]}
-    elif method == "tools/call":
-        result = {"content": [{"type": "text", "text": "echo: " + msg["params"]["arguments"]["text"]}]}
-    else:
-        print(json.dumps({"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": "no"}}), flush=True)
-        continue
-    print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": result}), flush=True)
-"#;
-
-    /// F50: a server that failed at startup was never tried again: its tools
-    /// were never registered, so no call could reach the lazy reconnect. Now
-    /// it is retried, and its tools appear once it is up.
-    #[cfg(unix)]
+    /// A server that is down at startup is retried, and its tools appear once
+    /// it is up. Before, it stayed off until a restart: its tools were never
+    /// registered, so no call could reach the lazy reconnect.
     #[test]
-    fn errwise_f50_a_server_that_was_late_at_startup_joins_later() {
-        use std::sync::atomic::AtomicBool;
-        let dir = std::env::temp_dir().join(format!("thegan-errwise-f50-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let script = dir.join("server.py");
-        let ready = dir.join("ready");
-        std::fs::write(&script, LATE_SERVER).unwrap();
-        let spec = super::ServerSpec::parse(&format!(
-            "late=stdio:python3 {} {}",
-            script.display(),
-            ready.display()
-        ))
-        .unwrap();
-
-        let pool = super::Pool::connect_all(vec![spec]);
+    fn a_server_that_was_down_at_startup_joins_later() {
+        let up = Arc::new(AtomicBool::new(false));
+        let url = late_http_server(up.clone());
+        let pool = Pool::connect_all(vec![ServerSpec::parse(&format!("late=http:{url}")).unwrap()]);
         assert!(pool.specs().is_empty(), "precondition: the server is down at startup");
         assert!(pool.health().contains("next try in"), "{}", pool.health());
 
-        std::fs::write(&ready, "").unwrap();
-        let next = pool.retry_pending(true);
+        up.store(true, Ordering::SeqCst);
+        assert!(pool.retry_pending(true).is_none(), "nothing should be pending any more");
         let names: Vec<String> = pool
             .specs()
             .iter()
             .filter_map(|s| s["function"]["name"].as_str().map(str::to_string))
             .collect();
-        let reply = pool.call(
-            &super::exposed_name("late", "echo"),
-            &serde_json::json!({"text": "hi"}),
-            &AtomicBool::new(false),
-        );
-        let health = pool.health();
-        drop(pool);
-        let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(names, vec![super::exposed_name("late", "echo")]);
+        assert_eq!(names, vec![exposed_name("late", "echo")]);
+        let reply = pool.call(&exposed_name("late", "echo"), &json!({"text": "hi"}), &AtomicBool::new(false));
         assert!(reply.contains("echo: hi"), "{reply}");
-        assert!(next.is_none(), "nothing should be pending any more");
-        assert!(health.contains("connected"), "{health}");
+        assert!(pool.health().contains("connected"), "{}", pool.health());
     }
 }

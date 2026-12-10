@@ -730,22 +730,15 @@ mod tests {
         let multi = "ä".repeat(TOOL_RESULT_MAX_CHARS);
         assert!(truncate_for_summary(&multi).starts_with('ä'));
     }
-}
 
-/// Reproduces finding F0 of the errwise review of 2026-12-10
-/// (see `thegan-errwise-review/verification.md`). Fails while the defect exists.
-#[cfg(test)]
-mod errwise_findings {
-    use crate::agent::provider::{FunctionCall, ToolCall};
-
-    /// F0: a tool call whose arguments are not valid JSON is rendered as
+    /// a tool call whose arguments are not valid JSON is rendered as
     /// `name()` in the compaction summary, as if it had no arguments.
     #[test]
-    fn errwise_f00_malformed_tool_arguments_are_not_silently_dropped() {
-        let call = ToolCall {
+    fn malformed_tool_arguments_are_shown_as_sent() {
+        let call = super::super::provider::ToolCall {
             id: "c".into(),
             kind: "function".into(),
-            function: FunctionCall {
+            function: super::super::provider::FunctionCall {
                 name: "edit".into(),
                 arguments: r#"{"path": "src/main.rs", "old": "x"#.into(),
             },
