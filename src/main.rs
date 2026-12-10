@@ -1,5 +1,7 @@
 //! thegan — a local CLI agent with an optional Telegram interface.
 
+// Smoke test for the errwise pull-request check: one changed line.
+
 use thegan::config::Config;
 use thegan::{cli, config, headless, telegram, tools};
 
