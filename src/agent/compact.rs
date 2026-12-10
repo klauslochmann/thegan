@@ -180,8 +180,15 @@ fn serialize(span: &[Message]) -> String {
 
 /// One tool call as `name(k=json(v), k=json(v))`, Pi's rendering.
 fn render_call(call: &super::provider::ToolCall) -> String {
-    let parsed: serde_json::Value =
-        serde_json::from_str(&call.function.arguments).unwrap_or(serde_json::Value::Null);
+    let parsed: serde_json::Value = match serde_json::from_str(&call.function.arguments) {
+        Ok(value) => value,
+        // Malformed arguments are shown as they came, not as `name()`: the
+        // summary must not suggest the call had none.
+        Err(_) => {
+            let raw: String = call.function.arguments.chars().take(200).collect();
+            return format!("{}(unparsed arguments: {raw})", call.function.name);
+        }
+    };
     let mut pairs: Vec<String> = Vec::new();
     if let serde_json::Value::Object(map) = &parsed {
         for (key, value) in map {
@@ -722,5 +729,21 @@ mod tests {
         // A cut that would split a multi-byte char must not panic.
         let multi = "ä".repeat(TOOL_RESULT_MAX_CHARS);
         assert!(truncate_for_summary(&multi).starts_with('ä'));
+    }
+
+    /// a tool call whose arguments are not valid JSON is rendered as
+    /// `name()` in the compaction summary, as if it had no arguments.
+    #[test]
+    fn malformed_tool_arguments_are_shown_as_sent() {
+        let call = super::super::provider::ToolCall {
+            id: "c".into(),
+            kind: "function".into(),
+            function: super::super::provider::FunctionCall {
+                name: "edit".into(),
+                arguments: r#"{"path": "src/main.rs", "old": "x"#.into(),
+            },
+        };
+        let rendered = super::render_call(&call);
+        assert_ne!(rendered, "edit()", "arguments silently dropped");
     }
 }

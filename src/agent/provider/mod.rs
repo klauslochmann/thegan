@@ -156,8 +156,15 @@ pub const INSECURE_TLS_ENV: &str = "THEGAN_INSECURE_TLS";
 /// reader can act on — and the useful part (a DNS failure, a refused
 /// connection, a TLS problem) is one or more levels down.
 fn transport_error(error: &reqwest::Error) -> String {
-    let mut message = format!("request failed: {error}");
-    let mut source: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(error);
+    format!("request failed: {}", with_causes(error))
+}
+
+/// An error with its source chain (at most five levels): reqwest's own
+/// message is often just "error decoding response body", and the cause
+/// (a reset connection, a short read) is what tells the reader why.
+fn with_causes(error: &dyn std::error::Error) -> String {
+    let mut message = error.to_string();
+    let mut source = error.source();
     let mut depth = 0;
     while let Some(cause) = source {
         message.push_str(&format!("\n  caused by: {cause}"));
@@ -242,6 +249,13 @@ fn drop_output_cap(body: &mut Value) {
     if let Some(obj) = body.as_object_mut() {
         obj.remove("max_tokens");
         obj.remove("max_completion_tokens");
+        // Gemini nests its ceiling.
+        if let Some(config) = obj.get_mut("generationConfig").and_then(Value::as_object_mut) {
+            config.remove("maxOutputTokens");
+            if config.is_empty() {
+                obj.remove("generationConfig");
+            }
+        }
     }
 }
 
@@ -747,7 +761,9 @@ pub(crate) fn finalize(st: StreamState) -> Result<(Message, Usage), String> {
     if !st.done && st.finish.is_none() {
         return Err("stream ended unexpectedly (connection closed before completion)".into());
     }
-    if st.finish.as_deref() == Some("length") && st.tool_calls.is_empty() && st.content.is_empty() {
+    // OpenAI says `length`, Anthropic `max_tokens`, Gemini `MAX_TOKENS`.
+    let cut_off = matches!(st.finish.as_deref(), Some("length" | "max_tokens" | "MAX_TOKENS"));
+    if cut_off && st.tool_calls.is_empty() && st.content.is_empty() {
         return Err("model hit its output limit without producing anything".into());
     }
     let message = Message {
@@ -806,6 +822,12 @@ pub trait Backend: Send + Sync {
     /// Drop the explicit output ceiling: the provider refused it. Remembered by
     /// the backend, so the next request does not repeat the refusal.
     fn refuse_output_cap(&self) {}
+    /// Take the refused ceiling out of an already built request body before it
+    /// is sent again. The default removes it; a provider that requires the
+    /// field (Anthropic) puts in a value every model accepts instead.
+    fn drop_output_cap(&self, body: &mut Value) {
+        drop_output_cap(body);
+    }
     /// Fold one SSE `data:` payload into the streaming state.
     fn stream_event(
         &self,
@@ -1049,7 +1071,7 @@ impl Provider {
 
     /// Attempts in total: the first call plus the retries.
     fn attempts(&self) -> u32 {
-        self.retries.unwrap_or_else(retries) + 1
+        self.retries.unwrap_or_else(retries).saturating_add(1)
     }
 
     fn backoff(&self, attempt: u32) -> Duration {
@@ -1117,7 +1139,11 @@ impl Provider {
         let attempts = self.attempts();
         let mut last = String::new();
         let mut grew = false;
-        for i in 1..=attempts {
+        // The one growth retry below does not count as an attempt: with
+        // `THEGAN_RETRIES=0` it would otherwise be logged and never sent.
+        let mut i = 0;
+        while i < attempts {
+            i += 1;
             match self.complete_once(messages, tools).await {
                 Ok((message, usage)) => {
                     let usage = self.record_usage(usage);
@@ -1131,6 +1157,7 @@ impl Provider {
                             crate::info!(
                                 "completion was cut off at the output ceiling with nothing in it; retrying once with more room"
                             );
+                            i -= 1;
                             continue;
                         }
                         return Err(last);
@@ -1219,7 +1246,7 @@ impl Provider {
                 let text = resp
                     .text()
                     .await
-                    .map_err(|e| format!("bad response: {e}"))?;
+                    .map_err(|e| format!("bad response: {}", with_causes(&e)))?;
                 if let (Some(sink), Some(id)) = (&self.debug, dump) {
                     sink.response(id, status.as_u16(), &text);
                 }
@@ -1254,7 +1281,7 @@ impl Provider {
                     backend.label()
                 );
                 backend.refuse_output_cap();
-                drop_output_cap(&mut body);
+                backend.drop_output_cap(&mut body);
                 cap_dropped = true;
                 continue;
             }
@@ -1274,7 +1301,9 @@ impl Provider {
         let attempts = self.attempts();
         let mut last = String::new();
         let mut grew = false;
-        for i in 1..=attempts {
+        let mut i = 0;
+        while i < attempts {
+            i += 1;
             let mut emitted = false;
             let mut sink = |s: &str| {
                 emitted = true;
@@ -1293,6 +1322,7 @@ impl Provider {
                             crate::info!(
                                 "stream was cut off at the output ceiling with nothing in it; retrying once with more room"
                             );
+                            i -= 1;
                             continue;
                         }
                         return Err(last);
@@ -1384,7 +1414,7 @@ impl Provider {
                     backend.label()
                 );
                 backend.refuse_output_cap();
-                drop_output_cap(&mut body);
+                backend.drop_output_cap(&mut body);
                 cap_dropped = true;
                 continue;
             }
@@ -1409,7 +1439,7 @@ impl Provider {
             let chunk = match tokio::time::timeout(stall, resp.chunk()).await {
                 Ok(Ok(Some(c))) => c,
                 Ok(Ok(None)) => break,
-                Ok(Err(e)) => return Err(format!("stream error: {e}")),
+                Ok(Err(e)) => return Err(format!("stream error: {}", with_causes(&e))),
                 Err(_) => {
                     // No data: fine if the provider already signalled the end.
                     if st.done || st.finish.is_some() {
@@ -1890,5 +1920,204 @@ mod tests {
             .stream_event(&data.to_string(), &mut st, &mut sink)
             .is_err());
         assert!(st.tool_calls.is_empty());
+    }
+
+    /// after the provider refuses the output ceiling, the Anthropic body
+    /// is sent without `max_tokens`, which the Messages API requires.
+    #[test]
+    fn anthropic_keeps_max_tokens_after_a_refused_ceiling() {
+        let backend = Anthropic::new("k", "m");
+        backend.refuse_output_cap();
+        let body = backend.body(&history(), &[], false);
+        assert!(
+            body.get("max_tokens").is_some(),
+            "Anthropic request without max_tokens will be rejected: {body}"
+        );
+    }
+
+    /// a prompt blocked by Gemini safety filters is reported only as
+    /// "empty candidates array"; the block reason is lost.
+    #[test]
+    fn google_reports_why_a_prompt_was_blocked() {
+        let backend = Google::new("k", "m");
+        let err = backend
+            .parse(json!({"promptFeedback": {"blockReason": "SAFETY"}}))
+            .unwrap_err();
+        assert!(err.contains("SAFETY"), "block reason lost: {err:?}");
+    }
+
+    /// `drop_output_cap` removes only top-level fields, so Google's
+    /// `generationConfig.maxOutputTokens` survives and the retry repeats the
+    /// rejected request.
+    #[test]
+    fn dropping_the_ceiling_also_drops_google_max_output_tokens() {
+        let backend = Google::new("k", "m");
+        let mut body = backend.body(&history(), &[], false);
+        assert!(body.pointer("/generationConfig/maxOutputTokens").is_some());
+        drop_output_cap(&mut body);
+        assert!(
+            body.pointer("/generationConfig/maxOutputTokens").is_none(),
+            "ceiling still sent after it was refused: {body}"
+        );
+    }
+
+    /// `THEGAN_RETRIES=4294967295` (or `with_retries(u32::MAX, _)`)
+    /// overflows `retries + 1`: a panic in debug builds, zero attempts in
+    /// release builds.
+    #[test]
+    fn the_largest_retry_count_does_not_overflow() {
+        let provider = Provider::with_backend(Box::new(OpenAi::openrouter("k", "m")), "m")
+            .with_retries(u32::MAX, 0);
+        let attempts = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| provider.attempts()));
+        assert!(
+            matches!(attempts, Ok(n) if n >= 1),
+            "attempts() overflowed: {attempts:?}"
+        );
+    }
+
+    /// a mid-stream `{"error": {...}}` payload deserializes as an empty
+    /// `StreamChunk`, so the error branch written for it never runs.
+    #[test]
+    fn an_openai_mid_stream_error_is_reported() {
+        let backend = OpenAi::openrouter("k", "m");
+        let mut st = StreamState::default();
+        let mut sink = |_: &str| {};
+        let res = backend.stream_event(
+            r#"{"error":{"message":"upstream exploded"}}"#,
+            &mut st,
+            &mut sink,
+        );
+        assert!(res.is_err(), "mid-stream error was swallowed");
+    }
+    /// a streamed prompt block (`promptFeedback`, no candidates) is
+    /// accepted silently; the block reason is lost.
+    #[test]
+    fn google_stream_reports_why_a_prompt_was_blocked() {
+        let backend = Google::new("k", "m");
+        let mut st = StreamState::default();
+        let mut sink = |_: &str| {};
+        let event = r#"{"promptFeedback":{"blockReason":"SAFETY"}}"#;
+        let err = match backend.stream_event(event, &mut st, &mut sink) {
+            Err(e) => e,
+            Ok(()) => finalize(st).err().unwrap_or_default(),
+        };
+        assert!(err.contains("SAFETY"), "block reason lost: {err:?}");
+    }
+
+    /// `finalize` only knows OpenAI's `length`. Anthropic (`max_tokens`)
+    /// and Gemini (`MAX_TOKENS`) cut-offs with nothing produced come back as
+    /// an empty successful reply, and the output-ceiling growth never runs.
+    #[test]
+    fn an_empty_cut_off_is_detected_for_every_backend() {
+        for reason in ["length", "max_tokens", "MAX_TOKENS"] {
+            let st = StreamState {
+                done: true,
+                finish: Some(reason.into()),
+                ..StreamState::default()
+            };
+            assert!(
+                finalize(st).is_err(),
+                "finish reason {reason:?} with no output was returned as success"
+            );
+        }
+    }
+
+    struct Local {
+        inner: OpenAi,
+        url: String,
+    }
+    impl Backend for Local {
+        fn label(&self) -> &'static str {
+            "local"
+        }
+        fn url(&self, _stream: bool) -> String {
+            self.url.clone()
+        }
+        fn auth(&self, rb: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
+            rb
+        }
+        fn body(&self, m: &[Message], t: &[Value], s: bool) -> Value {
+            self.inner.body(m, t, s)
+        }
+        fn parse(&self, v: Value) -> Result<(Message, Usage), String> {
+            self.inner.parse(v)
+        }
+        fn grow_output_limit(&self) -> bool {
+            self.inner.grow_output_limit()
+        }
+        fn stream_event(
+            &self,
+            d: &str,
+            st: &mut StreamState,
+            f: &mut (dyn FnMut(&str) + Send),
+        ) -> Result<(), String> {
+            self.inner.stream_event(d, st, f)
+        }
+    }
+
+    /// the "retry once with more room" consumes a normal retry slot.
+    /// With `THEGAN_RETRIES=0` the ceiling is raised but no second request is
+    /// sent. A local server answers every stream with an empty `length` reply
+    /// and counts the requests.
+    #[test]
+    fn the_output_limit_retry_is_sent_even_without_retries() {
+        use std::io::{Read as _, Write as _};
+        use std::sync::atomic::AtomicUsize;
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1/chat/completions", listener.local_addr().unwrap());
+        let requests = Arc::new(AtomicUsize::new(0));
+        let counter = requests.clone();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut s) = stream else { break };
+                counter.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 65536];
+                let _ = s.read(&mut buf);
+                let body = "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}\n\ndata: [DONE]\n\n";
+                let _ = write!(
+                    s,
+                    "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+
+        let backend = Local { inner: OpenAi::openrouter("k", "m"), url };
+        let provider = Provider::with_backend(Box::new(backend), "m").with_retries(0, 0);
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let result = rt.block_on(provider.stream_complete(&history(), &[], |_| {}));
+        assert!(result.is_err(), "precondition: the reply is always cut off");
+        assert_eq!(
+            requests.load(Ordering::SeqCst),
+            2,
+            "the growth retry was logged but never sent"
+        );
+    }
+
+    /// a response body that breaks off is reported as "bad response:
+    /// error decoding response body" without the underlying cause, unlike
+    /// `.send()` failures, which go through `transport_error`.
+    #[test]
+    fn a_broken_response_body_keeps_its_cause() {
+        use std::io::{Read as _, Write as _};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1/chat/completions", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut s) = stream else { break };
+                let mut buf = [0u8; 65536];
+                let _ = s.read(&mut buf);
+                // Promise 1000 bytes, send 10, hang up.
+                let _ = s.write_all(
+                    b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 1000\r\n\r\n{\"choices",
+                );
+            }
+        });
+        let backend = Local { inner: OpenAi::openrouter("k", "m"), url };
+        let provider = Provider::with_backend(Box::new(backend), "m").with_retries(0, 0);
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let err = rt.block_on(provider.complete(&history(), &[])).unwrap_err();
+        assert!(err.contains("caused by"), "cause of the body failure lost: {err:?}");
     }
 }

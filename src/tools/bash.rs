@@ -3,6 +3,7 @@ use std::io::Read;
 use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use super::arg;
@@ -67,8 +68,19 @@ fn run_with_timeout(
     // a full pipe buffer while we are waiting for the process to exit.
     let mut out = child.stdout.take().expect("stdout piped");
     let mut err = child.stderr.take().expect("stderr piped");
-    let out_h = std::thread::spawn(move || drain(&mut out));
-    let err_h = std::thread::spawn(move || drain(&mut err));
+    // The buffers are shared, not returned by the threads: a reader that has
+    // to be abandoned (see `join_bounded`) must not take what it already read
+    // with it.
+    let out_buf = Arc::new(Mutex::new(Vec::new()));
+    let err_buf = Arc::new(Mutex::new(Vec::new()));
+    let out_h = {
+        let buf = out_buf.clone();
+        std::thread::spawn(move || drain(&mut out, &buf))
+    };
+    let err_h = {
+        let buf = err_buf.clone();
+        std::thread::spawn(move || drain(&mut err, &buf))
+    };
 
     let deadline = Instant::now() + timeout;
     let mut timed_out = false;
@@ -108,8 +120,8 @@ fn run_with_timeout(
         }
     }
 
-    let stdout = join_bounded(out_h);
-    let stderr = join_bounded(err_h);
+    let stdout = join_bounded(out_h, &out_buf);
+    let stderr = join_bounded(err_h, &err_buf);
     let mut text = String::from_utf8_lossy(&stdout).into_owned();
     let err = String::from_utf8_lossy(&stderr);
     if !err.is_empty() {
@@ -141,17 +153,31 @@ fn run_with_timeout(
 
 /// Join a drain thread, but never wait longer than a couple of seconds: if
 /// something escaped the group and still holds the pipe we give up on the rest
-/// of its output (the thread ends when the pipe finally closes).
-fn join_bounded(h: std::thread::JoinHandle<Vec<u8>>) -> Vec<u8> {
+/// of its output (the thread ends when the pipe finally closes). What was read
+/// until then is kept.
+fn join_bounded(h: std::thread::JoinHandle<()>, buf: &Mutex<Vec<u8>>) -> Vec<u8> {
     let deadline = Instant::now() + Duration::from_secs(2);
+    let mut abandoned = false;
     while !h.is_finished() {
         if Instant::now() >= deadline {
-            return b"\n[output reader abandoned: a background process kept the pipe open]"
-                .to_vec();
+            abandoned = true;
+            break;
         }
         std::thread::sleep(Duration::from_millis(20));
     }
-    h.join().unwrap_or_default()
+    if !abandoned {
+        let _ = h.join();
+    }
+    let mut out = match buf.lock() {
+        Ok(mut b) => std::mem::take(&mut *b),
+        Err(poisoned) => std::mem::take(&mut *poisoned.into_inner()),
+    };
+    if abandoned {
+        out.extend_from_slice(
+            b"\n[output reader abandoned: a background process kept the pipe open]",
+        );
+    }
+    out
 }
 
 /// Kill a whole process group (negative pid) so grandchildren cannot keep the
@@ -202,13 +228,13 @@ fn kill_group(pid: u32) {
 /// Read to EOF, keeping only the last `MAX_RAW_BYTES` bytes. Trimming is
 /// amortized: only drop once a full extra MB accumulated, so a gushing command
 /// does not memmove the whole buffer on every 16 KB chunk.
-fn drain(reader: &mut impl Read) -> Vec<u8> {
-    let mut buf: Vec<u8> = Vec::new();
+fn drain(reader: &mut impl Read, shared: &Mutex<Vec<u8>>) {
     let mut chunk = [0u8; 16 * 1024];
     loop {
         match reader.read(&mut chunk) {
             Ok(0) => break,
             Ok(n) => {
+                let Ok(mut buf) = shared.lock() else { break };
                 buf.extend_from_slice(&chunk[..n]);
                 if buf.len() > MAX_RAW_BYTES + 1024 * 1024 {
                     let drop = buf.len() - MAX_RAW_BYTES;
@@ -217,15 +243,21 @@ fn drain(reader: &mut impl Read) -> Vec<u8> {
             }
             Err(e) => {
                 crate::error!("bash: could not read the command output: {e}");
+                // Say so in the output too: partial output must not pass for
+                // the complete one.
+                if let Ok(mut buf) = shared.lock() {
+                    buf.extend_from_slice(format!("\n[output cut short: {e}]").as_bytes());
+                }
                 break;
             }
         }
     }
-    if buf.len() > MAX_RAW_BYTES {
-        let drop = buf.len() - MAX_RAW_BYTES;
-        buf.drain(..drop);
+    if let Ok(mut buf) = shared.lock() {
+        if buf.len() > MAX_RAW_BYTES {
+            let drop = buf.len() - MAX_RAW_BYTES;
+            buf.drain(..drop);
+        }
     }
-    buf
 }
 
 #[cfg(test)]
@@ -272,5 +304,22 @@ mod tests {
         let survived = marker.exists();
         let _ = std::fs::remove_file(&marker);
         assert!(!survived, "grandchild survived the group kill");
+    }
+
+    /// when a process outside the group (here started with `setsid`)
+    /// keeps stdout open, `join_bounded` replaces *everything* already read
+    /// with the warning, so the command's real output is lost.
+    #[cfg(unix)]
+    #[test]
+    fn output_read_before_abandoning_the_pipe_is_kept() {
+        let cancel = AtomicBool::new(false);
+        let out = run_with_timeout(
+            "echo important-output; setsid sleep 6 &",
+            Duration::from_secs(20),
+            &cancel,
+        )
+        .unwrap();
+        assert!(out.contains("abandoned"), "precondition: reader was abandoned: {out}");
+        assert!(out.contains("important-output"), "captured output lost: {out}");
     }
 }

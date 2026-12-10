@@ -16,6 +16,10 @@ use super::{
 };
 
 const ANTHROPIC_URL: &str = "https://api.anthropic.com/v1/messages";
+
+/// `max_tokens` after the provider refused the configured ceiling. 4096 is
+/// the output limit of the smallest Claude models, so every model accepts it.
+const REFUSED_CAP_FALLBACK: u64 = 4096;
 const ANTHROPIC_VERSION: &str = "2023-06-01";
 
 pub(crate) struct Anthropic {
@@ -133,6 +137,12 @@ impl Backend for Anthropic {
         self.max_tokens.store(0, Ordering::Relaxed);
     }
 
+    /// Anthropic requires `max_tokens`, so a refused ceiling is replaced by
+    /// one every Claude model accepts rather than removed.
+    fn drop_output_cap(&self, body: &mut Value) {
+        body["max_tokens"] = json!(REFUSED_CAP_FALLBACK);
+    }
+
     fn body(&self, messages: &[Message], tools: &[Value], stream: bool) -> Value {
         let mut system = String::new();
         let mut out: Vec<Value> = Vec::new();
@@ -225,12 +235,14 @@ impl Backend for Anthropic {
             "model": self.model,
             "messages": out,
         });
-        // Anthropic requires `max_tokens`; `0` only after a provider refused the
-        // explicit ceiling, and then the request goes without one.
-        let ceiling = self.max_tokens.load(Ordering::Relaxed);
-        if ceiling > 0 {
-            body["max_tokens"] = json!(ceiling);
-        }
+        // Anthropic requires `max_tokens`. `0` means the provider refused the
+        // configured ceiling; the request then asks for a modest one that
+        // every model accepts.
+        let ceiling = match self.max_tokens.load(Ordering::Relaxed) {
+            0 => REFUSED_CAP_FALLBACK,
+            ceiling => ceiling,
+        };
+        body["max_tokens"] = json!(ceiling);
         if !system.is_empty() {
             body["system"] = json!(system);
         }

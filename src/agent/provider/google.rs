@@ -20,6 +20,18 @@ use super::{
 
 const GOOGLE_BASE: &str = "https://generativelanguage.googleapis.com/v1beta/models";
 
+/// Gemini refuses a prompt with `promptFeedback.blockReason` and no
+/// candidates. Without this the refusal reads as an empty or broken response.
+fn prompt_blocked(v: &Value) -> Option<String> {
+    let reason = v.pointer("/promptFeedback/blockReason")?.as_str()?;
+    let detail = v
+        .pointer("/promptFeedback/blockReasonMessage")
+        .and_then(Value::as_str)
+        .map(|m| format!(": {m}"))
+        .unwrap_or_default();
+    Some(format!("google blocked the prompt ({reason}){detail}"))
+}
+
 pub(crate) struct Google {
     key: String,
     model: String,
@@ -215,6 +227,9 @@ impl Backend for Google {
     }
 
     fn parse(&self, v: Value) -> Result<(Message, Usage), String> {
+        if let Some(blocked) = prompt_blocked(&v) {
+            return Err(blocked);
+        }
         let cand = v
             .pointer("/candidates/0")
             .cloned()
@@ -284,7 +299,12 @@ impl Backend for Google {
             st.usage = usage_from(&v);
         }
         let Some(cand) = v.pointer("/candidates/0") else {
-            return Ok(());
+            // Usage-only events carry no candidate either; a blocked prompt is
+            // told apart by its `promptFeedback`.
+            return match prompt_blocked(&v) {
+                Some(blocked) => Err(blocked),
+                None => Ok(()),
+            };
         };
         if let Some(fr) = cand.get("finishReason").and_then(Value::as_str) {
             st.finish = Some(fr.into());

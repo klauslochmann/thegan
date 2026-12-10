@@ -44,6 +44,9 @@ pub mod telegram;
 pub mod tgmd;
 pub mod tools;
 
+#[cfg(test)]
+mod test_support;
+
 #[cfg(feature = "chat")]
 use std::sync::Arc;
 

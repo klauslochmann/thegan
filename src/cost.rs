@@ -144,7 +144,19 @@ fn rotate(dir: &Path, keep: usize) {
         .open(&archive)
         .and_then(|mut f| f.write_all(archived.as_bytes()))
     {
-        crate::error!("cost: could not append to the archive: {e}; rotation skipped");
+        // A short write may have left part of the block behind; the main file
+        // still has all of it, so cut the archive back or the next rotation
+        // duplicates those lines.
+        let rollback = fs::OpenOptions::new()
+            .write(true)
+            .open(&archive)
+            .and_then(|f| f.set_len(archive_len));
+        match rollback {
+            Ok(()) => crate::error!("cost: could not append to the archive: {e}; rotation skipped"),
+            Err(r) => crate::error!(
+                "cost: could not append to the archive: {e}; rotation skipped, and the partial append could not be rolled back: {r}"
+            ),
+        }
         return;
     }
     let mut body = String::new();
@@ -513,5 +525,36 @@ mod tests {
         assert_eq!(read(&dir).len(), 2);
         assert_eq!(recent(&dir, 7).len(), 1);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// When the archive append fails part-way (a full disk), the written part
+    /// is rolled back. Otherwise the main file, which still holds the lines,
+    /// would archive them again on the next rotation, leaving a torn and
+    /// duplicated block in `cost.1.jsonl`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_failed_archive_append_leaves_no_partial_lines() {
+        use crate::test_support::full_disk;
+        if full_disk::child(300, |dir| rotate(Path::new(dir), 1)) {
+            return;
+        }
+        let dir = tmpdir("archive-full");
+        let line = |i: usize| format!("{{\"n\":{i},\"pad\":\"{}\"}}\n", "x".repeat(40));
+        // Main log: 4 lines (~200 bytes); rotation keeps 1 and archives 3.
+        let main: String = (0..4).map(line).collect();
+        fs::write(path(&dir), &main).unwrap();
+        // The archive already holds 4 lines; 3 more cross the 300-byte limit.
+        let archive_before: String = (100..104).map(line).collect();
+        fs::write(archive_path(&dir), &archive_before).unwrap();
+
+        full_disk::run(
+            "cost::tests::a_failed_archive_append_leaves_no_partial_lines",
+            dir.to_str().unwrap(),
+        );
+        let archive_after = fs::read_to_string(archive_path(&dir)).unwrap();
+        let main_after = fs::read_to_string(path(&dir)).unwrap();
+        let _ = fs::remove_dir_all(&dir);
+        assert_eq!(main_after, main, "precondition: the rotation was skipped");
+        assert_eq!(archive_after, archive_before);
     }
 }

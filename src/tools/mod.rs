@@ -60,6 +60,43 @@ pub(crate) fn check_regular_file(path: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Replace a file's content without ever leaving it half written: the new
+/// content goes to a temporary file next to the target, which is then renamed
+/// over it. A write that fails (disk full, quota) leaves the original intact.
+///
+/// A symlink is followed, so the link stays a link and its target changes; an
+/// existing file keeps its permissions.
+pub(crate) fn write_file_atomically(path: &str, content: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    let given = std::path::Path::new(path);
+    let target = match std::fs::canonicalize(given) {
+        Ok(real) => real,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => given.to_path_buf(),
+        Err(e) => return Err(e),
+    };
+    let name = target
+        .file_name()
+        .ok_or_else(|| std::io::Error::other("not a file path"))?
+        .to_string_lossy()
+        .into_owned();
+    let tmp = target.with_file_name(format!(".{name}.thegan-{}.tmp", std::process::id()));
+    let permissions = std::fs::metadata(&target).ok().map(|m| m.permissions());
+    let result = (|| {
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(content.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        if let Some(permissions) = permissions {
+            std::fs::set_permissions(&tmp, permissions)?;
+        }
+        std::fs::rename(&tmp, &target)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    result
+}
+
 /// Built-in tool names, for validating a filter before a run starts. A typo in
 /// `--tools` would otherwise silently hide every tool. A host that adds tools
 /// through [`ToolRegistry::with_tool`] validates against its own set instead.
@@ -86,13 +123,19 @@ pub fn unknown_tool_names(allow: &[String], deny: &[String]) -> Vec<String> {
         .chain(deny)
         .filter(|name| {
             let n = name.as_str();
-            !(BUILTIN_NAMES.contains(&n)
-                || n.starts_with("mcp__")
-                || n.contains('*')
-                || n.contains('?'))
+            !(BUILTIN_NAMES.contains(&n) || n.starts_with("mcp__") || is_wildcard(n))
         })
         .cloned()
         .collect()
+}
+
+/// The only wildcard `filter_matches` implements: `*` alone, or one trailing
+/// `*`. Anything else that looks like a pattern (`bas?`, `b*sh`) would pass
+/// validation and then match nothing, so it is rejected as unknown instead.
+fn is_wildcard(entry: &str) -> bool {
+    entry
+        .strip_suffix('*')
+        .is_some_and(|prefix| !prefix.contains(['*', '?']))
 }
 
 /// A filter entry against a tool name. `*` matches everything, a trailing `*`
@@ -164,6 +207,7 @@ impl ToolRegistry {
             let pool = mcp::Pool::from_env().map(Arc::new);
             if let Some(pool) = &pool {
                 pool.report();
+                mcp::Pool::spawn_retries(pool);
             }
             pool
         };
@@ -1077,5 +1121,48 @@ mod tests {
             assert!(super::check_regular_file(fifo.to_str().unwrap()).is_err());
         }
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// validation accepts `?` as a wildcard, but matching never
+    /// implements it. `--deny-tools 'bash?'` passes validation and denies
+    /// nothing, so the operator believes bash is off when it is not.
+    #[test]
+    fn a_pattern_that_cannot_match_is_rejected() {
+        // Matching knows `*` and one trailing `*`; anything else would pass
+        // validation and then switch nothing on or off.
+        let unknown = |entry: &str| super::unknown_tool_names(&[], &[entry.to_string()]);
+        assert_eq!(unknown("bas?"), vec!["bas?".to_string()]);
+        assert_eq!(unknown("b*sh"), vec!["b*sh".to_string()]);
+        assert!(unknown("*").is_empty());
+        assert!(unknown("mcp__*").is_empty());
+        assert!(unknown("ba*").is_empty());
+    }
+
+    /// The atomic write used by `edit` and `write` keeps a symlink a link and
+    /// keeps the file's permissions.
+    #[cfg(unix)]
+    #[test]
+    fn atomic_write_keeps_symlinks_and_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("thegan-atomic-write-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let real = dir.join("real.sh");
+        let link = dir.join("link.sh");
+        std::fs::write(&real, "old").unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o750)).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        super::write_file_atomically(link.to_str().unwrap(), "new").unwrap();
+
+        let link_is_link = std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink();
+        let content = std::fs::read_to_string(&real).unwrap();
+        let mode = std::fs::metadata(&real).unwrap().permissions().mode() & 0o777;
+        let leftovers = std::fs::read_dir(&dir).unwrap().count();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(link_is_link, "the symlink was replaced by a file");
+        assert_eq!(content, "new");
+        assert_eq!(mode, 0o750, "permissions lost");
+        assert_eq!(leftovers, 2, "a temporary file was left behind");
     }
 }
