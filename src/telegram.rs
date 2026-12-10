@@ -1040,13 +1040,13 @@ pub async fn serve(cfg: &Config, agent: Agent) -> Result<(), String> {
             Ok(r) => match r.json().await {
                 Ok(u) => u,
                 Err(e) => {
-                    crate::error!("bad updates payload: {e}");
+                    crate::error!("bad updates payload: {}", tg_err(&e, &url));
                     tokio::time::sleep(Duration::from_secs(2)).await;
                     continue;
                 }
             },
             Err(e) => {
-                crate::error!("poll failed: {e}");
+                crate::error!("poll failed: {}", tg_err(&e, &url));
                 tokio::time::sleep(Duration::from_secs(2)).await;
                 continue;
             }
