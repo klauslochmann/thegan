@@ -48,7 +48,10 @@ fn inline_depth(s: &str, depth: usize) -> String {
             let pat = [ch, ch];
             if let Some(j) = find(&c, i + 2, &pat) {
                 if j > i + 2 {
-                    out.push_str(&format!("<b>{}</b>", inline_depth(&slice(&c, i + 2, j), depth + 1)));
+                    out.push_str(&format!(
+                        "<b>{}</b>",
+                        inline_depth(&slice(&c, i + 2, j), depth + 1)
+                    ));
                     i = j + 2;
                     continue;
                 }
@@ -56,7 +59,10 @@ fn inline_depth(s: &str, depth: usize) -> String {
         } else if ch == '~' && next == Some('~') {
             if let Some(j) = find(&c, i + 2, &['~', '~']) {
                 if j > i + 2 {
-                    out.push_str(&format!("<s>{}</s>", inline_depth(&slice(&c, i + 2, j), depth + 1)));
+                    out.push_str(&format!(
+                        "<s>{}</s>",
+                        inline_depth(&slice(&c, i + 2, j), depth + 1)
+                    ));
                     i = j + 2;
                     continue;
                 }
@@ -64,7 +70,10 @@ fn inline_depth(s: &str, depth: usize) -> String {
         } else if ch == '*' && next.is_some_and(|n| !n.is_whitespace()) {
             if let Some(j) = find(&c, i + 1, &['*']) {
                 if j > i + 1 && !c[j - 1].is_whitespace() {
-                    out.push_str(&format!("<i>{}</i>", inline_depth(&slice(&c, i + 1, j), depth + 1)));
+                    out.push_str(&format!(
+                        "<i>{}</i>",
+                        inline_depth(&slice(&c, i + 1, j), depth + 1)
+                    ));
                     i = j + 1;
                     continue;
                 }
@@ -76,7 +85,10 @@ fn inline_depth(s: &str, depth: usize) -> String {
             if let Some(j) = find(&c, i + 1, &['_']) {
                 let after_ok = c.get(j + 1).is_none_or(|a| !a.is_alphanumeric());
                 if j > i + 1 && !c[j - 1].is_whitespace() && after_ok {
-                    out.push_str(&format!("<i>{}</i>", inline_depth(&slice(&c, i + 1, j), depth + 1)));
+                    out.push_str(&format!(
+                        "<i>{}</i>",
+                        inline_depth(&slice(&c, i + 1, j), depth + 1)
+                    ));
                     i = j + 1;
                     continue;
                 }

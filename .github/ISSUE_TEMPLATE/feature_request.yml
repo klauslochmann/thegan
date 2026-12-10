@@ -32,7 +32,7 @@ body:
     attributes:
       label: Does this fit the project's scope?
       options:
-        - Yes — it preserves the single-binary, Telegram-only design
+        - Yes — it preserves the single-binary, CLI + Telegram design
         - I am not sure
         - No — it needs a broader platform, but I want to discuss it
     validations:

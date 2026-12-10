@@ -40,8 +40,14 @@ try {
     }
 
     tar xzf $tgz -C $tmp
+    if ($LASTEXITCODE -ne 0) {
+        throw "thegan: extraction failed (tar exit code $LASTEXITCODE)"
+    }
     New-Item -ItemType Directory -Force -Path $dir | Out-Null
     $exe = Get-ChildItem -Path $tmp -Recurse -Filter thegan.exe | Select-Object -First 1
+    if ($null -eq $exe) {
+        throw "thegan: thegan.exe was not found in the extracted archive"
+    }
     Copy-Item $exe.FullName (Join-Path $dir "thegan.exe") -Force
     Write-Host "thegan: installed to $dir\thegan.exe"
     $userPath = [Environment]::GetEnvironmentVariable("Path", "User")

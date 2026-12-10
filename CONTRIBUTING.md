@@ -7,7 +7,7 @@ Thanks for helping keep Thegan small, auditable and useful.
 - For a bug, include the version, platform, provider/model and a minimal
   reproduction. Use the issue templates.
 - For a larger feature, open an issue first. Thegan intentionally stays a
-  single static binary with a Telegram-only interface and a small dependency
+  single static binary with a local CLI and a Telegram interface, and a small dependency
   set; features that need a server, database, dashboard or agent framework
   are usually out of scope.
 - Report security issues privately as described in [SECURITY.md](SECURITY.md).
