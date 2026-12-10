@@ -30,7 +30,7 @@ jobs:
           fetch-depth: 0
 
       - id: errwise
-        uses: klauslochmann/errwise@v0.4.2
+        uses: klauslochmann/errwise@v0.4.3
         with:
           mode: diff
           base: ${{ github.event.pull_request.base.sha || 'origin/main' }}
@@ -40,6 +40,13 @@ jobs:
           api-key: ${{ secrets.OPENROUTER_API_KEY }}
           # Three independent runs; a finding blocks only for a strict majority.
           runs: "3"
+          # Only Rust sources; the review was reading the workflow files as well.
+          # `exclude` replaces errwise's default excludes, so the ones that matter are repeated.
+          include: "**/*.rs"
+          exclude: |
+            .github/**
+            .git/**
+            target/**
           output: .errwise
 
       - name: Upload SARIF to code scanning
