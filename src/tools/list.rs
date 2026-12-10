@@ -2,9 +2,11 @@
 //!
 //! Read-only like `read` and `grep`, and held to the same root: the `path`
 //! argument is resolved and refused if it leaves the root, so a review cannot
-//! enumerate `.git`, a sibling checkout or the user's home. Entries are sorted,
-//! a directory ends with `/`, and the output is capped so a directory with a
-//! hundred thousand files cannot flood the context.
+//! enumerate a sibling checkout or the user's home. Everything below the root
+//! is listed, though — the root's own `.git`, `target/` and other ignored or
+//! generated directories included; only a file list (`_files`) narrows that.
+//! Entries are sorted, a directory ends with `/`, and the output is capped so
+//! a directory with a hundred thousand files cannot flood the context.
 //!
 //! A strict run sets `_files` — the exact files under review — and the listing
 //! is computed from that list instead of read from the directory, so a review
