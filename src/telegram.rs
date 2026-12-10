@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 use serde_json::json;
 use std::sync::Mutex as StdMutex;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 #[cfg(windows)]
 use tokio::net::{TcpListener, TcpStream};
 #[cfg(unix)]
@@ -77,7 +77,8 @@ pub async fn send_to_running(text: &str) -> Result<(), String> {
         .write_all(text.as_bytes())
         .await
         .map_err(|e| e.to_string())?;
-    stream.write_all(b"\n").await.map_err(|e| e.to_string())?;
+    // Closing the write half marks the end: a message may span lines.
+    stream.shutdown().await.map_err(|e| e.to_string())?;
     let mut reply = String::new();
     BufReader::new(stream)
         .read_to_string(&mut reply)
@@ -108,7 +109,8 @@ pub async fn send_to_running(text: &str) -> Result<(), String> {
         .write_all(text.as_bytes())
         .await
         .map_err(|e| e.to_string())?;
-    stream.write_all(b"\n").await.map_err(|e| e.to_string())?;
+    // Closing the write half marks the end: a message may span lines.
+    stream.shutdown().await.map_err(|e| e.to_string())?;
     let mut reply = String::new();
     BufReader::new(stream)
         .read_to_string(&mut reply)
@@ -119,6 +121,27 @@ pub async fn send_to_running(text: &str) -> Result<(), String> {
     } else {
         Err(reply.trim().to_string())
     }
+}
+
+/// Largest message `--send` may hand over.
+const MAX_SEND_TEXT: u64 = 1024 * 1024;
+
+/// Read one `--send` message: everything up to EOF, without trailing newlines.
+/// An oversized one is refused rather than cut short.
+async fn read_sent_message(r: impl tokio::io::AsyncRead + Unpin) -> Result<String, String> {
+    let mut text = String::new();
+    r.take(MAX_SEND_TEXT + 1)
+        .read_to_string(&mut text)
+        .await
+        .map_err(|e| e.to_string())?;
+    if text.len() as u64 > MAX_SEND_TEXT {
+        return Err("message too large".to_string());
+    }
+    text.truncate(text.trim_end_matches(['\r', '\n']).len());
+    if text.is_empty() {
+        return Err("empty message".to_string());
+    }
+    Ok(text)
 }
 
 #[cfg(unix)]
@@ -132,16 +155,8 @@ async fn socket_listener(tx: mpsc::Sender<String>) -> Result<(), String> {
         let tx = tx.clone();
         tokio::spawn(async move {
             let (r, mut w) = stream.into_split();
-            let mut line = String::new();
             let result = async {
-                BufReader::new(r)
-                    .read_line(&mut line)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                let text = line.trim_end_matches(['\r', '\n']).to_string();
-                if text.is_empty() {
-                    return Err("empty message".to_string());
-                }
+                let text = read_sent_message(r).await?;
                 tx.send(text)
                     .await
                     .map_err(|_| "agent is stopping".to_string())
@@ -169,16 +184,8 @@ async fn socket_listener(tx: mpsc::Sender<String>) -> Result<(), String> {
         let tx = tx.clone();
         tokio::spawn(async move {
             let (r, mut w) = stream.into_split();
-            let mut line = String::new();
             let result = async {
-                BufReader::new(r)
-                    .read_line(&mut line)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                let text = line.trim_end_matches(['\r', '\n']).to_string();
-                if text.is_empty() {
-                    return Err("empty message".to_string());
-                }
+                let text = read_sent_message(r).await?;
                 tx.send(text)
                     .await
                     .map_err(|_| "agent is stopping".to_string())
