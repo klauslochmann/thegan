@@ -11,6 +11,12 @@
 //! every few seconds). `poll` only reports terminal jobs; the caller confirms
 //! delivery with `mark_notified`. A crash between delivery and the marker can
 //! therefore repeat a notice, but a finished job is never silently lost.
+//!
+//! A job directory is published by rename: `start` builds the job in a hidden
+//! staging directory (dot-prefixed, so every scan skips it) and renames it into
+//! place once the pid file, the command and the start time are written. A
+//! watcher tick can therefore never see a half-built job and take it for one
+//! that never started.
 
 // The chat surface consumes the job-notification half of this module
 // (`prime`, `poll`, `mark_notified`, `FinishedJob`). A library build without
@@ -75,7 +81,7 @@ pub(crate) fn poll(root: &Path) -> Vec<FinishedJob> {
     };
     let mut out = Vec::new();
     for dir in entries.filter_map(|e| e.ok().map(|e| e.path())) {
-        if !dir.is_dir() || dir.join(NOTIFIED).exists() {
+        if !dir.is_dir() || is_staging(&dir) || dir.join(NOTIFIED).exists() {
             continue;
         }
         let Some(outcome) = terminal_state(&dir) else {
@@ -111,7 +117,7 @@ pub(crate) fn prime(root: &Path) {
         return;
     };
     for dir in entries.filter_map(|e| e.ok().map(|e| e.path())) {
-        if !dir.is_dir() || dir.join(NOTIFIED).exists() {
+        if !dir.is_dir() || is_staging(&dir) || dir.join(NOTIFIED).exists() {
             continue;
         }
         if let Some(outcome) = terminal_state(&dir) {
@@ -173,6 +179,45 @@ fn valid_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
+/// Where a job is built before it is published. `start` creates the directory
+/// under this hidden name, fills it (pid, command, start time) and renames it
+/// to the job name, so a watcher tick can never see a job whose pid file is not
+/// written yet and report it as "never started". Job names cannot start with a
+/// dot (`valid_name`), so the prefix cannot collide with a real job.
+fn staging_dir(root: &Path, name: &str) -> PathBuf {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    root.join(format!(".staging-{name}-{}-{nanos}", std::process::id()))
+}
+
+/// How long a staging directory stays invisible after its last write. A real
+/// start publishes within microseconds, so a staging directory this old means
+/// the process died between creating it and publishing it. It is then treated
+/// like any other directory: a leftover job gets reported, never hidden.
+const STAGING_GRACE: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// True for a staging directory: a job that is still being set up and therefore
+/// not a job yet. Every scan of the job root skips these while they are fresh.
+fn is_staging(path: &Path) -> bool {
+    let Some(name) = path.file_name() else {
+        return false;
+    };
+    if !name.to_string_lossy().starts_with('.') {
+        return false;
+    }
+    // A fresh staging directory is invisible, an old one is a leftover and gets
+    // reported. A path that cannot be stat'ed at all counts as staging: that is
+    // the directory being renamed into place between the scan and this check,
+    // and the alternative would be reporting a job that is not there yet.
+    let age = fs::metadata(path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.elapsed().ok());
+    age.is_none_or(|age| age < STAGING_GRACE)
+}
+
 pub fn run(args: &serde_json::Value, root: &Path) -> String {
     #[cfg(not(unix))]
     {
@@ -214,31 +259,34 @@ fn start(args: &serde_json::Value, root: &Path) -> String {
             "error: {running} jobs already running (limit {MAX_RUNNING}); stop one first"
         );
     }
-    if let Err(e) = fs::create_dir_all(&dir) {
-        return format!("error: cannot create {}: {e}", dir.display());
+    // The job is built in a staging directory and published under its name only
+    // once it is complete (see the rename below).
+    let staging = staging_dir(root, name);
+    if let Err(e) = fs::create_dir_all(&staging) {
+        return format!("error: cannot create {}: {e}", staging.display());
     }
     let log_path = dir.join("log");
-    let log = match fs::File::create(&log_path) {
+    let log = match fs::File::create(staging.join("log")) {
         Ok(f) => f,
         Err(e) => {
-            cleanup_failed_start(&dir);
+            cleanup_failed_start(&staging);
             return format!("error: cannot create log: {e}");
         }
     };
     let log_err = match log.try_clone() {
         Ok(f) => f,
         Err(e) => {
-            cleanup_failed_start(&dir);
+            cleanup_failed_start(&staging);
             return format!("error: cannot clone log handle: {e}");
         }
     };
 
     // Wrap in a subshell so the exit-code recorder runs even when the command
     // itself calls `exit` (a plain `cmd; echo $?` line would be skipped then).
-    // The exit path is passed as a positional parameter, never interpolated
-    // into the script, so spaces/quotes in THEGAN_MEMORY_DIR are harmless.
+    // The exit file is named relative to the job directory, which is the
+    // wrapper's cwd: that path stays valid when the directory is renamed into
+    // place below, and spaces or quotes in it are harmless.
     // The temp file is renamed so a concurrent poll sees a complete code.
-    let exit_path = dir.join("exit");
     let wrapped = format!(
         "( {command}\n); code=$?; printf '%s\\n' \"$code\" > \"$1.tmp.$$\" && mv \"$1.tmp.$$\" \"$1\""
     );
@@ -246,11 +294,11 @@ fn start(args: &serde_json::Value, root: &Path) -> String {
     cmd.arg("-c")
         .arg(wrapped)
         .arg("thegan-job")
-        .arg(&exit_path)
+        .arg("exit")
         .stdin(Stdio::null())
         .stdout(Stdio::from(log))
         .stderr(Stdio::from(log_err))
-        .current_dir(&dir);
+        .current_dir(&staging);
     // New session: the job escapes the bash-style process-group kill and
     // survives turn timeouts and /stop. Surviving a service restart requires
     // the unit to use KillMode=process (see contrib/thegan.service); setsid
@@ -270,7 +318,7 @@ fn start(args: &serde_json::Value, root: &Path) -> String {
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
-            cleanup_failed_start(&dir);
+            cleanup_failed_start(&staging);
             return format!("error: spawn failed: {e}");
         }
     };
@@ -281,18 +329,29 @@ fn start(args: &serde_json::Value, root: &Path) -> String {
         pgid: Some(pid),
         sid: Some(pid),
     });
-    if let Err(e) = write_identity(&dir, &identity) {
+    if let Err(e) = write_identity(&staging, &identity) {
         // Do not leave an untracked running job behind.
         let _ = kill_job(pid, identity.pgid.unwrap_or(pid));
         let _ = child.wait();
-        cleanup_failed_start(&dir);
+        cleanup_failed_start(&staging);
         return format!("error: cannot write pid file: {e}");
     }
-    let _ = fs::write(dir.join("command"), format!("{command}\n"));
+    let _ = fs::write(staging.join("command"), format!("{command}\n"));
     // Explicit start time: the report is chronologically ordered, and the
     // directory mtime alone cannot separate two jobs started in the same tick.
     if let Ok(ns) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
-        let _ = fs::write(dir.join(STARTED), format!("{}\n", ns.as_nanos()));
+        let _ = fs::write(staging.join(STARTED), format!("{}\n", ns.as_nanos()));
+    }
+    // Publish: the directory appears under the job name only now, complete with
+    // pid, command and start time. Before this rename it is a staging directory
+    // that no scan looks at, so a watcher tick cannot catch it half built and
+    // report it as "never started" (which would also mark the real ending as
+    // already announced).
+    if let Err(e) = fs::rename(&staging, &dir) {
+        let _ = kill_job(pid, identity.pgid.unwrap_or(pid));
+        let _ = child.wait();
+        cleanup_failed_start(&staging);
+        return format!("error: cannot publish {}: {e}", dir.display());
     }
     // The wrapper is a direct child; reaping it is cheap and keeps `ps` clean
     // for the common short job. Long jobs are reparented to init on exit of
@@ -516,7 +575,7 @@ fn list(root: &Path) -> String {
     };
     let mut dirs: Vec<PathBuf> = entries
         .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.is_dir())
+        .filter(|p| p.is_dir() && !is_staging(p))
         .collect();
     dirs.sort();
     if dirs.is_empty() {
@@ -587,7 +646,7 @@ pub(crate) fn rows(root: &Path) -> Result<Vec<JobRow>, String> {
     };
     let mut dirs: Vec<PathBuf> = entries
         .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| p.is_dir())
+        .filter(|p| p.is_dir() && !is_staging(p))
         .collect();
     if dirs.is_empty() {
         return Err("No jobs.".into());
@@ -948,7 +1007,7 @@ fn count_running(root: &Path) -> usize {
         .map(|entries| {
             entries
                 .filter_map(|e| e.ok().map(|e| e.path()))
-                .filter(|p| p.is_dir() && status(p).starts_with("running"))
+                .filter(|p| p.is_dir() && !is_staging(p) && status(p).starts_with("running"))
                 .count()
         })
         .unwrap_or(0)
@@ -1397,5 +1456,91 @@ mod tests {
         // Corrupt file: ignored instead of failing the report.
         fs::write(cache_path(&root), "{not json").unwrap();
         assert!(read_cache(&root).is_empty());
+    }
+
+    /// A staging directory is a job being set up, not a job: no scan may list
+    /// it, count it as running, or take its missing pid file for a job that
+    /// never started.
+    #[cfg(unix)]
+    #[test]
+    fn a_staging_directory_is_not_a_job() {
+        let root = setup("staging");
+        let staging = staging_dir(&root, "t-half");
+        fs::create_dir_all(&staging).unwrap();
+        fs::write(staging.join("log"), "halfway\n").unwrap();
+
+        assert!(is_staging(&staging));
+        assert!(poll(&root).is_empty(), "{:?}", poll(&root));
+        assert_eq!(list(&root), "no jobs");
+        assert!(rows(&root).is_err(), "{:?}", rows(&root));
+        assert_eq!(count_running(&root), 0);
+
+        // A staging directory left behind by a crash is not hidden forever:
+        // past the grace period it is treated like any other directory and its
+        // missing pid file is reported. `touch -t` (POSIX form) ages it.
+        let aged = std::process::Command::new("touch")
+            .args(["-t", "200001010000"])
+            .arg(&staging)
+            .status()
+            .unwrap();
+        assert!(aged.success(), "cannot age {staging:?}");
+        assert!(!is_staging(&staging));
+        let reported = poll(&root);
+        assert_eq!(reported.len(), 1, "{reported:?}");
+        assert!(
+            reported[0].outcome.contains("never started"),
+            "{reported:?}"
+        );
+    }
+
+    /// The watcher must never see a half-built job. `poll` runs in a tight loop
+    /// while jobs are started: before the fix the job directory existed before
+    /// its pid file did, so a tick landing in that window reported "no pid
+    /// recorded (never started?)" and marked the job as announced — the real
+    /// ending then went unannounced.
+    #[cfg(unix)]
+    #[test]
+    fn a_starting_job_is_never_reported_as_never_started() {
+        let root = setup("startrace");
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let watcher = std::thread::spawn({
+            let root = root.to_path_buf();
+            let stop = std::sync::Arc::clone(&stop);
+            move || {
+                let mut false_reports = Vec::new();
+                while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                    for job in poll(&root) {
+                        if job.outcome.contains("never started") {
+                            false_reports.push(job.name);
+                        }
+                    }
+                }
+                false_reports
+            }
+        });
+        for i in 0..12 {
+            let name = format!("t-race-{i}");
+            let out = run(
+                &json!({"action":"start","name":name,"command":"exit 0"}),
+                &root,
+            );
+            assert!(out.contains("started"), "{out}");
+            // The exit file has to land in the published directory, not in the
+            // staging directory the job was started in.
+            wait_for_exit(&root.join(&name));
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        let false_reports = watcher.join().unwrap();
+        assert!(
+            false_reports.is_empty(),
+            "reported as never started while starting: {false_reports:?}"
+        );
+        let leftovers: Vec<String> = fs::read_dir(&*root)
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| is_staging(p))
+            .map(|p| p.display().to_string())
+            .collect();
+        assert!(leftovers.is_empty(), "staging left behind: {leftovers:?}");
     }
 }
