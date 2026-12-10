@@ -66,6 +66,16 @@ fn client(ua: &str) -> Result<reqwest::Client, String> {
         .map_err(|e| format!("build http client: {e}"))
 }
 
+/// Render a `reqwest` failure with the request URL scrubbed.
+///
+/// `reqwest::Error`'s `Display` appends the URL the request was made for, and
+/// Google's Custom Search URL carries `GOOGLE_SEARCH_API_KEY` and the engine id
+/// in its query string. That text reaches the journal and the tool result the
+/// model sees, so the URL is replaced — the same treatment Telegram errors get.
+fn key_err(e: &reqwest::Error, url: &str) -> String {
+    e.to_string().replace(url, "<google>")
+}
+
 /// Run a future to completion on its own thread with a fresh runtime.
 ///
 /// The agent's tool loop is synchronous (`block_in_place`), and a runtime can
@@ -328,9 +338,13 @@ async fn google(client: &reqwest::Client, query: &str, count: usize) -> Result<V
         enc(&cx),
         enc(query)
     );
-    let resp = client.get(&url).send().await.map_err(|e| e.to_string())?;
+    let resp = client
+        .get(&url)
+        .send()
+        .await
+        .map_err(|e| key_err(&e, &url))?;
     let status = resp.status();
-    let text = resp.text().await.map_err(|e| e.to_string())?;
+    let text = resp.text().await.map_err(|e| key_err(&e, &url))?;
     if !status.is_success() {
         return Err(format!(
             "google HTTP {status}: {}",
@@ -1060,5 +1074,33 @@ mod tests {
         server.join().unwrap();
         assert!(out.contains("https://mock.example/g"), "{out}");
         assert!(out.contains("Google"), "{out}");
+    }
+
+    /// A failed Google search must not echo the API key: the key sits in the
+    /// request URL, and `reqwest`'s error text repeats that URL. The text ends
+    /// up in the journal and in the result the model sees.
+    #[test]
+    fn a_failed_google_search_never_shows_the_key() {
+        let _guard = SEARCH_ENV.lock().unwrap_or_else(|e| e.into_inner());
+        // A port nobody listens on: the connect fails before any HTTP happens.
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        std::env::set_var(
+            "THEGAN_GOOGLE_SEARCH_URL",
+            format!("http://127.0.0.1:{port}/v1"),
+        );
+        std::env::set_var("GOOGLE_SEARCH_API_KEY", "SECRET-GOOGLE-KEY");
+        std::env::set_var("GOOGLE_SEARCH_CX", "test-cx");
+        std::env::set_var("THEGAN_SEARCH_BACKENDS", "google");
+        let out = search(&json!({"query": "mock", "count": 2}));
+        std::env::remove_var("THEGAN_GOOGLE_SEARCH_URL");
+        std::env::remove_var("GOOGLE_SEARCH_API_KEY");
+        std::env::remove_var("GOOGLE_SEARCH_CX");
+        std::env::remove_var("THEGAN_SEARCH_BACKENDS");
+        assert!(!out.contains("SECRET-GOOGLE-KEY"), "key leaked: {out}");
+        assert!(out.contains("<google>"), "URL not scrubbed: {out}");
     }
 }
