@@ -292,8 +292,12 @@ impl ToolRegistry {
     /// A registry that can only read: `read`, `grep` and `list`, all confined
     /// to `root`, and nothing else offered. No path can leave the root — not by
     /// being absolute, not with `..`, not through a symlink — so a run that has
-    /// a root cannot wander into `.git`, a sibling checkout or the user's home.
-    /// This is the mode a review runs in.
+    /// a root cannot wander into a sibling checkout or the user's home. Inside
+    /// the root nothing is held back: the root's own `.git`, `target/` and
+    /// other ignored or generated files can be read and listed, and `grep`
+    /// searches them when given their path (or, outside a git repository,
+    /// even without one). To keep a run to the files under review, add
+    /// [`with_files`](Self::with_files). This is the mode a review runs in.
     pub fn read_only(root: impl Into<std::path::PathBuf>) -> Self {
         Self::default()
             .with_filter(
@@ -553,7 +557,9 @@ impl ToolRegistry {
     /// when a file list is set, confine the call to exactly those files. This
     /// is the sandbox: a path that resolves outside the root — by being
     /// absolute, by climbing with `..`, or by a symlink — is refused, so a run
-    /// cannot wander into `.git`, a sibling worktree or the user's home. With a
+    /// cannot wander into a sibling worktree or the user's home. Anything that
+    /// resolves inside the root is allowed, the root's own `.git` and ignored
+    /// directories such as `target/` included. With a
     /// file list the scope is narrower still: a `read` of a file that is not on
     /// the list is refused, and `grep` and `list` are handed the listed files
     /// under the requested path, so they never see the rest of the tree.
