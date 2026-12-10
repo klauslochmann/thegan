@@ -37,12 +37,13 @@
 //! * A stdio child is killed when its transport drops (`kill_on_drop`), and
 //!   stdin is closed first, so a finished or killed turn leaves no orphan.
 
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -1717,10 +1718,15 @@ struct ToolInfo {
     remote_name: String,
 }
 
+/// A server's session behind its own lock. A call holds this lock across its
+/// network I/O, so a slow or hanging server delays only calls to itself; the
+/// pool's table lock is never held for more than a lookup.
+type Slot = Arc<Mutex<Client>>;
+
 /// All configured servers.
 pub(crate) struct Pool {
     specs: HashMap<String, ServerSpec>,
-    clients: Mutex<HashMap<String, Client>>,
+    clients: Mutex<HashMap<String, Slot>>,
     tools: Vec<ToolInfo>,
     /// Tools dropped by the `THEGAN_MCP_MAX_TOOLS` cap, for a startup warning.
     dropped: usize,
@@ -1779,10 +1785,10 @@ impl Pool {
                     // report the server as unusable instead of "connected, 0 tools".
                     by_name.insert(
                         spec.name.clone(),
-                        Client {
+                        Arc::new(Mutex::new(Client {
                             session,
                             broken: true,
-                        },
+                        })),
                     );
                     continue;
                 }
@@ -1839,7 +1845,7 @@ impl Pool {
                     remote_name: tool.name.clone(),
                 });
             }
-            by_name.insert(spec.name.clone(), client);
+            by_name.insert(spec.name.clone(), Arc::new(Mutex::new(client)));
         }
         // Stable order (by exposed name) so two runs advertise the same prompt.
         tools.sort_by_key(|t| {
@@ -1885,24 +1891,24 @@ impl Pool {
     pub(crate) fn health(&self) -> String {
         let mut names: Vec<&String> = self.specs.keys().collect();
         names.sort();
-        // A tool call holds this lock across its network I/O. `/mcp` must not
-        // block the Telegram poll loop behind it, so report a busy state
-        // instead of waiting for the lock.
+        // The table lock is only ever held for a lookup, so a busy state here
+        // means a *server* is in the middle of a call — `/mcp` must not block
+        // the Telegram poll loop behind that, so it reports the state instead
+        // of waiting for the lock.
         let clients = self.clients.try_lock();
-        let busy = clients.is_err();
         let clients = clients.ok();
         let mut out = format!("MCP servers: {}\n", names.len());
         for name in names {
             let spec = &self.specs[name];
             let tools = self.tools.iter().filter(|t| t.server == *name).count();
-            let state = if busy {
-                "busy (a call is in progress)"
-            } else {
-                match clients.as_ref().and_then(|c| c.get(name)) {
-                    Some(c) if !c.broken => "connected",
-                    Some(_) => "broken (reconnects on the next call)",
-                    None => "not connected yet",
-                }
+            let state = match clients.as_ref().and_then(|c| c.get(name)) {
+                None if clients.is_none() => "busy (a call is in progress)",
+                None => "not connected yet",
+                Some(slot) => match slot.try_lock() {
+                    Err(_) => "busy (a call is in progress)",
+                    Ok(client) if client.broken => "broken (reconnects on the next call)",
+                    Ok(_) => "connected",
+                },
             };
             out.push_str(&format!(
                 "  {name}: {} tool(s), {state}\n    {}\n",
@@ -1930,24 +1936,24 @@ impl Pool {
         let Some(spec) = self.specs.get(&server) else {
             return format!("error: MCP server {server:?} is not configured");
         };
-        let Ok(mut clients) = self.clients.lock() else {
-            return "error: MCP client table is poisoned".to_string();
+        // Only this server's session is locked for the call: another server's
+        // slow answer must not hold up this one.
+        let slot = match self.slot(&server, spec) {
+            Ok(slot) => slot,
+            Err(e) => return format!("error: MCP server {server:?} is unavailable: {e}"),
+        };
+        let Ok(mut client) = slot.lock() else {
+            return format!("error: MCP server {server:?} is unusable");
         };
         // Reconnect a session that was dropped after a cancellation, or one
         // that died. A failed reconnect is reported rather than retried on
         // every call.
-        let needs_connect = clients.get(&server).map(|c| c.broken).unwrap_or(true);
-        if needs_connect {
+        if client.broken {
             match reconnect(&server, spec) {
-                Ok(client) => {
-                    clients.insert(server.clone(), client);
-                }
+                Ok(fresh) => *client = fresh,
                 Err(e) => return format!("error: MCP server {server:?} is unavailable: {e}"),
             }
         }
-        let Some(client) = clients.get_mut(&server) else {
-            return format!("error: MCP server {server:?} is unavailable");
-        };
         match client
             .session
             .call_tool(&remote, args, spec.timeout(), Some(cancel))
@@ -1977,6 +1983,34 @@ impl Pool {
                 }
                 format!("error: mcp {server}: {e}")
             }
+        }
+    }
+
+    /// The session slot for one server, connecting it if the pool has none
+    /// (startup may have failed, or a session may never have been built). The
+    /// table lock is held for the lookup only — the connect runs without it, so
+    /// a slow handshake cannot stall every other server.
+    fn slot(&self, server: &str, spec: &ServerSpec) -> Result<Slot, String> {
+        let existing = self
+            .clients
+            .lock()
+            .map_err(|_| "the MCP client table is poisoned".to_string())?
+            .get(server)
+            .cloned();
+        if let Some(slot) = existing {
+            return Ok(slot);
+        }
+        let slot: Slot = Arc::new(Mutex::new(reconnect(server, spec)?));
+        let mut clients = self
+            .clients
+            .lock()
+            .map_err(|_| "the MCP client table is poisoned".to_string())?;
+        match clients.entry(server.to_string()) {
+            // Another call won the race: use its session and let ours go (the
+            // guard above is dropped before this slot, so its close-out is not
+            // run under the table lock).
+            Entry::Occupied(entry) => Ok(entry.get().clone()),
+            Entry::Vacant(entry) => Ok(entry.insert(slot).clone()),
         }
     }
 }
@@ -2664,6 +2698,101 @@ mod tests {
         let cancel = AtomicBool::new(false);
         let msg = pool.call("mcp__x__y", &json!({}), &cancel);
         assert!(msg.contains("no MCP server offers"), "{msg}");
+    }
+
+    #[test]
+    fn a_hanging_server_does_not_block_the_others() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        // "slow" accepts the request and never answers; "fast" answers it.
+        let slow = TcpListener::bind("127.0.0.1:0").unwrap();
+        let slow_addr = slow.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let (mut sock, _) = slow.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf);
+            std::thread::sleep(Duration::from_secs(60));
+        });
+        let fast = TcpListener::bind("127.0.0.1:0").unwrap();
+        let fast_addr = fast.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let (mut sock, _) = fast.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf);
+            let body = r#"{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"fast reply"}]}}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            sock.write_all(resp.as_bytes()).unwrap();
+        });
+        // Sessions without a handshake, so the transports talk to the mocks.
+        let session = |url: &str| Session {
+            era: Era::Legacy,
+            transport: TransportHandle::Http(HttpTransport::new(url, None).unwrap()),
+            next_id: 1,
+            server_info: None,
+        };
+        let client = |url: &str| {
+            Arc::new(Mutex::new(Client {
+                session: session(url),
+                broken: false,
+            }))
+        };
+        let slow_url = format!("http://{slow_addr}/mcp");
+        let fast_url = format!("http://{fast_addr}/mcp");
+        let tool_info = |server: &str, name: &str| ToolInfo {
+            spec: json!({
+                "type": "function",
+                "function": { "name": exposed_name(server, name) }
+            }),
+            server: server.to_string(),
+            remote_name: name.to_string(),
+        };
+        let pool = Arc::new(Pool {
+            specs: HashMap::from([
+                (
+                    "slow".to_string(),
+                    ServerSpec::parse(&format!("slow=http:{slow_url}")).unwrap(),
+                ),
+                (
+                    "fast".to_string(),
+                    ServerSpec::parse(&format!("fast=http:{fast_url}")).unwrap(),
+                ),
+            ]),
+            clients: Mutex::new(HashMap::from([
+                ("slow".to_string(), client(&slow_url)),
+                ("fast".to_string(), client(&fast_url)),
+            ])),
+            tools: vec![tool_info("slow", "x"), tool_info("fast", "y")],
+            dropped: 0,
+        });
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let hanging = {
+            let pool = Arc::clone(&pool);
+            let cancel = Arc::clone(&cancel);
+            std::thread::spawn(move || pool.call(&exposed_name("slow", "x"), &json!({}), &cancel))
+        };
+        // Let the hanging call reach the wire before the second one starts.
+        std::thread::sleep(Duration::from_millis(300));
+
+        let start = Instant::now();
+        let out = pool.call(
+            &exposed_name("fast", "y"),
+            &json!({}),
+            &AtomicBool::new(false),
+        );
+        let waited = start.elapsed();
+        assert!(out.contains("fast reply"), "{out}");
+        assert!(
+            waited < Duration::from_secs(5),
+            "the healthy server waited {waited:?} for the hanging one"
+        );
+
+        // The hanging call ends on the cancel flag, not on its timeout.
+        cancel.store(true, Ordering::SeqCst);
+        assert_eq!(hanging.join().unwrap(), CANCELLED);
     }
 
     #[test]
