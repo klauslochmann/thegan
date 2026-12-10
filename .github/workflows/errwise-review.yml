@@ -16,6 +16,9 @@ permissions:
 
 jobs:
   review:
+    # GitHub withholds repository secrets from Dependabot-triggered workflows, so
+    # a review of those pull requests could only fail with a 401. Skip them.
+    if: github.actor != 'dependabot[bot]' && github.event.pull_request.user.login != 'dependabot[bot]'
     runs-on: ubuntu-latest
     permissions:
       contents: read
