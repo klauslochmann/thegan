@@ -776,16 +776,15 @@ fn html_to_text(html: &str) -> String {
             continue;
         }
         let rest = &html[i..];
-        let head = rest.get(..9).unwrap_or(rest).to_ascii_lowercase();
-        if head.starts_with("<script") {
+        if starts_with_ignore_case(rest, "<script") {
             i = skip_block(html, i, "</script>");
             continue;
         }
-        if head.starts_with("<style") {
+        if starts_with_ignore_case(rest, "<style") {
             i = skip_block(html, i, "</style>");
             continue;
         }
-        if head.starts_with("<noscript") {
+        if starts_with_ignore_case(rest, "<noscript") {
             i = skip_block(html, i, "</noscript>");
             continue;
         }
@@ -811,6 +810,14 @@ fn html_to_text(html: &str) -> String {
         }
     }
     collapse_ws(&decode_entities(&out))
+}
+
+/// ASCII-case-insensitive prefix test on bytes: no allocation, and no char
+/// boundary to get wrong.
+fn starts_with_ignore_case(s: &str, prefix: &str) -> bool {
+    s.as_bytes()
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix.as_bytes()))
 }
 
 fn skip_block(html: &str, start: usize, end: &str) -> usize {
@@ -1010,6 +1017,27 @@ fn str_of(v: &Value, key: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// A multibyte character across byte 9 after a `<` used to lowercase the
+    /// whole rest of the page for that tag: quadratic, minutes for a few MB.
+    #[test]
+    fn non_ascii_pages_convert_in_linear_time() {
+        let page = "<br>日本語テキスト".repeat(40_000);
+        let started = std::time::Instant::now();
+        let text = super::html_to_text(&page);
+        assert!(text.starts_with("日本語テキスト"));
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "took {:?}",
+            started.elapsed()
+        );
+    }
+
+    #[test]
+    fn script_and_style_are_skipped_in_any_case() {
+        let page = "a<SCRIPT>x</script>b<Style>y</style>c<noScript>z</noscript>d";
+        assert_eq!(super::html_to_text(page), "abcd");
+    }
+
     use super::*;
     use serde_json::json;
 
