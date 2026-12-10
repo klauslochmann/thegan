@@ -22,6 +22,12 @@ pub fn run(args: &serde_json::Value) -> String {
         .unwrap_or(1)
         .max(1) as usize;
     let limit = args.get("limit").and_then(|v| v.as_u64());
+    if limit == Some(0) {
+        // Zero lines is not a page: it would return an empty slice and a
+        // footer pointing back at the offset just read, so a model following
+        // the hint would ask for the same thing forever.
+        return "error: limit must be at least 1 (got 0)".into();
+    }
     if offset == 1 && limit.is_none() {
         return content;
     }
@@ -39,4 +45,43 @@ pub fn run(args: &serde_json::Value) -> String {
         ));
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::run;
+    use serde_json::json;
+
+    /// A model that follows the "continue with offset=…" hint has to make
+    /// progress: `limit: 0` used to return an empty slice plus a footer that
+    /// pointed back at the offset just read, so the hint never came true.
+    #[test]
+    fn a_page_always_advances() {
+        let p = std::env::temp_dir().join(format!("thegan-read-{}", std::process::id()));
+        std::fs::write(&p, "one\ntwo\nthree\nfour\n").unwrap();
+        let path = p.to_str().unwrap();
+
+        let zero = run(&json!({"path": path, "offset": 1, "limit": 0}));
+        assert!(zero.starts_with("error:"), "{zero}");
+        assert!(zero.contains("limit"), "{zero}");
+        assert!(!zero.contains("continue with offset"), "{zero}");
+
+        // Paging with a real limit walks the file once and stops at the end.
+        let mut offset = 1u64;
+        let mut pages = 0;
+        loop {
+            let out = run(&json!({"path": path, "offset": offset, "limit": 1}));
+            pages += 1;
+            match out.rsplit_once("continue with offset=") {
+                None => break,
+                Some((_, rest)) => {
+                    let next: u64 = rest.trim_end_matches(']').parse().unwrap();
+                    assert!(next > offset, "page {offset} repeats itself: {out}");
+                    offset = next;
+                }
+            }
+        }
+        assert_eq!(pages, 4, "one page per line");
+        let _ = std::fs::remove_file(&p);
+    }
 }
