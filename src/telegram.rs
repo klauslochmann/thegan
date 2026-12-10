@@ -17,7 +17,7 @@ use std::time::{Duration, Instant};
 use serde::Deserialize;
 use serde_json::json;
 use std::sync::Mutex as StdMutex;
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader};
 #[cfg(windows)]
 use tokio::net::{TcpListener, TcpStream};
 #[cfg(unix)]
@@ -77,7 +77,8 @@ pub async fn send_to_running(text: &str) -> Result<(), String> {
         .write_all(text.as_bytes())
         .await
         .map_err(|e| e.to_string())?;
-    stream.write_all(b"\n").await.map_err(|e| e.to_string())?;
+    // Closing the write half marks the end: a message may span lines.
+    stream.shutdown().await.map_err(|e| e.to_string())?;
     let mut reply = String::new();
     BufReader::new(stream)
         .read_to_string(&mut reply)
@@ -108,7 +109,8 @@ pub async fn send_to_running(text: &str) -> Result<(), String> {
         .write_all(text.as_bytes())
         .await
         .map_err(|e| e.to_string())?;
-    stream.write_all(b"\n").await.map_err(|e| e.to_string())?;
+    // Closing the write half marks the end: a message may span lines.
+    stream.shutdown().await.map_err(|e| e.to_string())?;
     let mut reply = String::new();
     BufReader::new(stream)
         .read_to_string(&mut reply)
@@ -119,6 +121,27 @@ pub async fn send_to_running(text: &str) -> Result<(), String> {
     } else {
         Err(reply.trim().to_string())
     }
+}
+
+/// Largest message `--send` may hand over.
+const MAX_SEND_TEXT: u64 = 1024 * 1024;
+
+/// Read one `--send` message: everything up to EOF, without trailing newlines.
+/// An oversized one is refused rather than cut short.
+async fn read_sent_message(r: impl tokio::io::AsyncRead + Unpin) -> Result<String, String> {
+    let mut text = String::new();
+    r.take(MAX_SEND_TEXT + 1)
+        .read_to_string(&mut text)
+        .await
+        .map_err(|e| e.to_string())?;
+    if text.len() as u64 > MAX_SEND_TEXT {
+        return Err("message too large".to_string());
+    }
+    text.truncate(text.trim_end_matches(['\r', '\n']).len());
+    if text.is_empty() {
+        return Err("empty message".to_string());
+    }
+    Ok(text)
 }
 
 #[cfg(unix)]
@@ -132,16 +155,8 @@ async fn socket_listener(tx: mpsc::Sender<String>) -> Result<(), String> {
         let tx = tx.clone();
         tokio::spawn(async move {
             let (r, mut w) = stream.into_split();
-            let mut line = String::new();
             let result = async {
-                BufReader::new(r)
-                    .read_line(&mut line)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                let text = line.trim_end_matches(['\r', '\n']).to_string();
-                if text.is_empty() {
-                    return Err("empty message".to_string());
-                }
+                let text = read_sent_message(r).await?;
                 tx.send(text)
                     .await
                     .map_err(|_| "agent is stopping".to_string())
@@ -169,16 +184,8 @@ async fn socket_listener(tx: mpsc::Sender<String>) -> Result<(), String> {
         let tx = tx.clone();
         tokio::spawn(async move {
             let (r, mut w) = stream.into_split();
-            let mut line = String::new();
             let result = async {
-                BufReader::new(r)
-                    .read_line(&mut line)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                let text = line.trim_end_matches(['\r', '\n']).to_string();
-                if text.is_empty() {
-                    return Err("empty message".to_string());
-                }
+                let text = read_sent_message(r).await?;
                 tx.send(text)
                     .await
                     .map_err(|_| "agent is stopping".to_string())
@@ -814,6 +821,10 @@ pub async fn serve(cfg: &Config, agent: Agent) -> Result<(), String> {
     }
     let mut job_tick = tokio::time::interval(JOB_POLL);
     job_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // The long poll in flight. It outlives loop iterations: `select!` below
+    // wakes for timers and finished turns, and a request recreated each time
+    // would never complete on a link slower than those wake-ups.
+    let mut poll = None;
     let mut current: Option<Running> = None;
     let mut stopping: Option<(Running, Instant)> = None;
     let mut queue: VecDeque<(i64, TgMessage)> = VecDeque::new();
@@ -925,6 +936,17 @@ pub async fn serve(cfg: &Config, agent: Agent) -> Result<(), String> {
         }
 
         let url = format!("{}/getUpdates", base(cfg));
+        // `offset` only moves once an answer is processed, so a request kept
+        // from an earlier iteration still asks for the right updates.
+        let request = poll.get_or_insert_with(|| {
+            Box::pin(
+                client
+                    .post(&url)
+                    .json(&json!({ "timeout": POLL_TIMEOUT, "offset": offset }))
+                    .timeout(Duration::from_secs(POLL_TIMEOUT as u64 + 20))
+                    .send(),
+            )
+        });
         let response = tokio::select! {
             _ = &mut shutdown_sig => return shutdown(&client, cfg, &agent, &mut current, &mut stopping).await,
             // A `spawn` job reached a terminal state: hand the news to the
@@ -1017,24 +1039,21 @@ pub async fn serve(cfg: &Config, agent: Agent) -> Result<(), String> {
                 }
                 continue;
             },
-            r = client
-                .post(&url)
-                .json(&json!({ "timeout": POLL_TIMEOUT, "offset": offset }))
-                .timeout(Duration::from_secs(POLL_TIMEOUT as u64 + 20))
-                .send() => r,
+            r = request => r,
         };
+        poll = None;
 
         let updates: Updates = match response {
             Ok(r) => match r.json().await {
                 Ok(u) => u,
                 Err(e) => {
-                    crate::error!("bad updates payload: {e}");
+                    crate::error!("bad updates payload: {}", tg_err(&e, &url));
                     tokio::time::sleep(Duration::from_secs(2)).await;
                     continue;
                 }
             },
             Err(e) => {
-                crate::error!("poll failed: {e}");
+                crate::error!("poll failed: {}", tg_err(&e, &url));
                 tokio::time::sleep(Duration::from_secs(2)).await;
                 continue;
             }
