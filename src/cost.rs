@@ -144,7 +144,19 @@ fn rotate(dir: &Path, keep: usize) {
         .open(&archive)
         .and_then(|mut f| f.write_all(archived.as_bytes()))
     {
-        crate::error!("cost: could not append to the archive: {e}; rotation skipped");
+        // A short write may have left part of the block behind; the main file
+        // still has all of it, so cut the archive back or the next rotation
+        // duplicates those lines.
+        let rollback = fs::OpenOptions::new()
+            .write(true)
+            .open(&archive)
+            .and_then(|f| f.set_len(archive_len));
+        match rollback {
+            Ok(()) => crate::error!("cost: could not append to the archive: {e}; rotation skipped"),
+            Err(r) => crate::error!(
+                "cost: could not append to the archive: {e}; rotation skipped, and the partial append could not be rolled back: {r}"
+            ),
+        }
         return;
     }
     let mut body = String::new();
@@ -513,5 +525,67 @@ mod tests {
         assert_eq!(read(&dir).len(), 2);
         assert_eq!(recent(&dir, 7).len(), 1);
         let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+/// Reproduces finding F22 of the errwise review of 2026-12-10
+/// (see `thegan-errwise-review/verification.md`). Fails while the defect exists.
+#[cfg(all(test, target_os = "linux"))]
+mod errwise_findings {
+    const CHILD_ENV: &str = "THEGAN_ERRWISE_F22_CHILD";
+
+    #[repr(C)]
+    struct Rlimit {
+        cur: u64,
+        max: u64,
+    }
+    extern "C" {
+        fn setrlimit(resource: i32, rlim: *const Rlimit) -> i32;
+        fn signal(sig: i32, handler: usize) -> usize;
+    }
+    const RLIMIT_FSIZE: i32 = 1;
+    const SIGXFSZ: i32 = 25;
+    const SIG_IGN: usize = 1;
+
+    /// F22: when the archive append fails part-way (simulated with a file
+    /// size limit, standing in for a full disk), the written prefix stays in
+    /// `cost.1.jsonl`. The main file still holds the lines, so the next
+    /// rotation archives them again: the archive gets a torn, duplicated
+    /// prefix.
+    #[test]
+    fn errwise_f22_failed_archive_append_leaves_no_partial_lines() {
+        if let Ok(dir) = std::env::var(CHILD_ENV) {
+            unsafe {
+                signal(SIGXFSZ, SIG_IGN);
+                assert_eq!(setrlimit(RLIMIT_FSIZE, &Rlimit { cur: 300, max: 300 }), 0);
+            }
+            super::rotate(std::path::Path::new(&dir), 1);
+            return;
+        }
+        let dir = std::env::temp_dir().join(format!("thegan-errwise-f22-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let line = |i: usize| format!("{{\"n\":{i},\"pad\":\"{}\"}}\n", "x".repeat(40));
+        // Main log: 4 lines (~200 bytes); rotation keeps 1 and archives 3.
+        let main: String = (0..4).map(line).collect();
+        std::fs::write(super::path(&dir), &main).unwrap();
+        // The archive already holds 4 lines; 3 more cross the 300-byte limit.
+        let archive_before: String = (100..104).map(line).collect();
+        std::fs::write(super::archive_path(&dir), &archive_before).unwrap();
+
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "cost::errwise_findings::errwise_f22_failed_archive_append_leaves_no_partial_lines", "--nocapture"])
+            .env(CHILD_ENV, &dir)
+            .status()
+            .unwrap();
+        assert!(status.success(), "child test process failed");
+        let archive_after = std::fs::read_to_string(super::archive_path(&dir)).unwrap();
+        let main_after = std::fs::read_to_string(super::path(&dir)).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(main_after, main, "precondition: the rotation was skipped");
+        assert_eq!(
+            archive_after, archive_before,
+            "the failed append left a partial block in the archive"
+        );
     }
 }

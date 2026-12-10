@@ -1114,7 +1114,10 @@ async fn read_sse_reply(
         if cancelled(cancel) {
             return Err(CANCELLED.into());
         }
-        if let Some(frame) = take_frame(&mut buf) {
+        // Every complete frame already buffered, not just the first: a
+        // notification and the reply often arrive in one chunk, and the next
+        // read may never come on a stream the server keeps open.
+        while let Some(frame) = take_frame(&mut buf) {
             if let Some(reply) = reply_from_frame(&frame, id)? {
                 return Ok(reply);
             }
@@ -1140,6 +1143,13 @@ async fn read_sse_reply(
             return Err("server sent an oversized message".into());
         }
         buf.extend_from_slice(&chunk);
+    }
+    // The last chunk can complete several frames at once: take them one by
+    // one, then whatever is left unterminated.
+    while let Some(frame) = take_frame(&mut buf) {
+        if let Some(reply) = reply_from_frame(&frame, id)? {
+            return Ok(reply);
+        }
     }
     let tail = std::mem::take(&mut buf);
     if let Some(reply) = reply_from_frame(&tail, id)? {
@@ -1487,8 +1497,12 @@ impl Session {
 
     /// `tools/list`, following pagination. `nextCursor` is opaque, so the only
     /// correct thing to do with it is send it back unchanged.
+    ///
+    /// It runs only at startup, so it is bounded by the connect deadline, not
+    /// the call timeout: a server that negotiates and then never answers must
+    /// not hold up the start for minutes.
     fn list_tools(&mut self, spec: &ServerSpec) -> Result<Vec<RemoteTool>, String> {
-        let timeout = spec.timeout();
+        let timeout = spec.connect_timeout();
         let mut tools = Vec::new();
         let mut cursor: Option<String> = None;
         for _ in 0..MAX_TOOL_PAGES {
@@ -2811,5 +2825,78 @@ mod tests {
         t2.description = "  Do a thing.  ".into();
         let d = tool_description(&t2, &spec, None);
         assert!(d.ends_with("Do a thing."), "{d}");
+    }
+}
+
+/// Reproduces finding F48 of the errwise review of 2026-12-10
+/// (see `thegan-errwise-review/verification.md`). Fails while the defect exists.
+#[cfg(test)]
+mod errwise_findings {
+    use std::io::{Read as _, Write as _};
+    use std::time::Duration;
+
+    /// Serve one SSE response whose whole body arrives in a single chunk;
+    /// `close` decides whether the server ends the stream afterwards.
+    fn sse_server(body: &'static str, close: bool) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        std::thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 65536];
+            let _ = s.read(&mut buf);
+            let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n";
+            let _ = write!(s, "{head}{:x}\r\n{body}\r\n", body.len());
+            if close {
+                let _ = s.write_all(b"0\r\n\r\n");
+            } else {
+                std::thread::sleep(Duration::from_secs(30));
+            }
+        });
+        url
+    }
+
+    fn read(url: String) -> Result<Result<serde_json::Value, String>, tokio::time::error::Elapsed> {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let resp = reqwest::Client::new().post(&url).send().await.unwrap();
+            tokio::time::timeout(Duration::from_secs(3), super::read_sse_reply(resp, Some(7), None))
+                .await
+        })
+    }
+
+    const NOTE: &str = "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{}}\n\n";
+    const REPLY: &str = "data: {\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"ok\":true}}\n\n";
+
+    /// F48a: a notification and the reply arrive in one chunk and the server
+    /// keeps the stream open. Only one frame is taken per network read, so
+    /// the buffered reply waits for a chunk that never comes.
+    #[test]
+    fn errwise_f48a_buffered_reply_is_not_left_waiting() {
+        let body: &'static str = Box::leak(format!("{NOTE}{REPLY}").into_boxed_str());
+        let result = read(sse_server(body, false));
+        assert!(
+            matches!(result, Ok(Ok(_))),
+            "reply already in the buffer was not returned: {result:?}"
+        );
+    }
+
+    /// F48b: two notifications and the reply arrive in one chunk, then the
+    /// stream ends. After the first frame, the rest is parsed as *one* frame:
+    /// the `data:` lines are glued together and the reply is lost.
+    #[test]
+    fn errwise_f48b_several_frames_at_end_of_stream_are_all_parsed() {
+        let body: &'static str = Box::leak(format!("{NOTE}{NOTE}{REPLY}").into_boxed_str());
+        let result = read(sse_server(body, true));
+        assert!(
+            matches!(result, Ok(Ok(_))),
+            "reply lost at the end of the stream: {result:?}"
+        );
+    }
+
+    /// Control: the same reply on its own is read fine.
+    #[test]
+    fn errwise_f48_control_single_reply_is_read() {
+        let result = read(sse_server(REPLY, true));
+        assert!(matches!(result, Ok(Ok(_))), "{result:?}");
     }
 }

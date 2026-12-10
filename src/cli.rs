@@ -3,7 +3,7 @@
 //! nothing is sent to a chat. Answers go to stdout; logs, tool activity and
 //! the cost footer go to stderr, so a pipe stays clean.
 
-use std::io::{self, IsTerminal, Write};
+use std::io::{self, IsTerminal};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -87,8 +87,7 @@ pub async fn run(mut agent: Agent, cfg: Config) -> Result<(), String> {
     let mut input = String::new();
     loop {
         if interactive {
-            print!("you> ");
-            let _ = io::stdout().flush();
+            crate::out!("you> ");
             // stdout is mid-line until the user presses Enter; keep any stderr
             // line (tool activity) off the prompt line.
             crate::log::stdout_open(true);
@@ -133,12 +132,12 @@ pub async fn run(mut agent: Agent, cfg: Config) -> Result<(), String> {
             match command {
                 Command::Exit => break,
                 Command::Stop => continue,
-                Command::Help => print!("{}", crate::commands::help(crate::commands::Surface::Cli)),
+                Command::Help => crate::out!("{}", crate::commands::help(crate::commands::Surface::Cli)),
                 Command::New { forget } => {
                     let (dropped, done) = agent.reset(!forget);
                     // The message says what actually happened: a distillation
                     // only starts when memory is on and there was a history.
-                    println!("{dropped} message(s) dropped.");
+                    crate::outln!("{dropped} message(s) dropped.");
                     match done {
                         Some(done) => {
                             eprint!("distilling memory… ");
@@ -166,9 +165,9 @@ pub async fn run(mut agent: Agent, cfg: Config) -> Result<(), String> {
                             &agent.active_model(),
                             &usage,
                         );
-                        println!("Compacted: {before} → {after} messages.\n{footer}");
+                        crate::outln!("Compacted: {before} → {after} messages.\n{footer}");
                     }
-                    Ok(_) => println!("Nothing to compact yet (history is already short)."),
+                    Ok(_) => crate::outln!("Nothing to compact yet (history is already short)."),
                     Err(e) => {
                         if interactive {
                             eprintln!("compaction failed: {e}");
@@ -177,9 +176,9 @@ pub async fn run(mut agent: Agent, cfg: Config) -> Result<(), String> {
                         return Err(e);
                     }
                 },
-                Command::Model(None) => println!("{}", agent.model_list()),
+                Command::Model(None) => crate::outln!("{}", agent.model_list()),
                 Command::Model(Some(arg)) => match agent.set_model(&arg) {
-                    Ok(note) => println!("{note}"),
+                    Ok(note) => crate::outln!("{note}"),
                     // The CLI keeps its choice for this session only: the
                     // persisted file belongs to the Telegram service.
                     Err(e) => {
@@ -190,13 +189,13 @@ pub async fn run(mut agent: Agent, cfg: Config) -> Result<(), String> {
                         return Err(e);
                     }
                 },
-                Command::Memory => println!("{}", agent.memory_status()),
-                Command::Cost(days) => println!("{}", agent.cost_report(days.unwrap_or(7))),
-                Command::Status => println!("{}", agent.status_report(started)),
-                Command::Jobs { all } => println!("{}", agent.jobs_report(all).await),
-                Command::Mcp => println!("{}", agent.mcp_report()),
+                Command::Memory => crate::outln!("{}", agent.memory_status()),
+                Command::Cost(days) => crate::outln!("{}", agent.cost_report(days.unwrap_or(7))),
+                Command::Status => crate::outln!("{}", agent.status_report(started)),
+                Command::Jobs { all } => crate::outln!("{}", agent.jobs_report(all).await),
+                Command::Mcp => crate::outln!("{}", agent.mcp_report()),
                 Command::Remember(text) => match agent.remember(&text) {
-                    Ok(note) => println!("{note}"),
+                    Ok(note) => crate::outln!("{note}"),
                     Err(e) => {
                         if interactive {
                             eprintln!("{e}");
@@ -206,7 +205,7 @@ pub async fn run(mut agent: Agent, cfg: Config) -> Result<(), String> {
                     }
                 },
                 Command::Forget(key) => match agent.forget(&key) {
-                    Ok(note) => println!("{note}"),
+                    Ok(note) => crate::outln!("{note}"),
                     Err(e) => {
                         if interactive {
                             eprintln!("{e}");
@@ -216,7 +215,7 @@ pub async fn run(mut agent: Agent, cfg: Config) -> Result<(), String> {
                     }
                 },
                 Command::Promote(id) => match agent.promote(&id) {
-                    Ok(note) => println!("{note}"),
+                    Ok(note) => crate::outln!("{note}"),
                     Err(e) => {
                         if interactive {
                             eprintln!("{e}");
@@ -226,7 +225,7 @@ pub async fn run(mut agent: Agent, cfg: Config) -> Result<(), String> {
                     }
                 },
                 Command::Approve => match agent.approve() {
-                    Ok(note) => println!("{note}"),
+                    Ok(note) => crate::outln!("{note}"),
                     Err(e) => {
                         if interactive {
                             eprintln!("{e}");
@@ -236,7 +235,7 @@ pub async fn run(mut agent: Agent, cfg: Config) -> Result<(), String> {
                     }
                 },
                 Command::Reject => match agent.reject() {
-                    Ok(note) => println!("{note}"),
+                    Ok(note) => crate::outln!("{note}"),
                     Err(e) => {
                         if interactive {
                             eprintln!("{e}");
@@ -260,8 +259,7 @@ pub async fn run(mut agent: Agent, cfg: Config) -> Result<(), String> {
                 |delta| {
                     let mut s = streamed.lock().unwrap();
                     s.push_str(delta);
-                    print!("{delta}");
-                    let _ = io::stdout().flush();
+                    crate::out!("{delta}");
                     crate::log::stdout_open(!delta.ends_with('\n'));
                 },
                 |_| {},
@@ -271,7 +269,7 @@ pub async fn run(mut agent: Agent, cfg: Config) -> Result<(), String> {
         busy.store(false, Ordering::Relaxed);
         let streamed = streamed.into_inner().unwrap_or_else(|e| e.into_inner());
         if !streamed.is_empty() && !streamed.ends_with('\n') {
-            println!();
+            crate::outln!();
         }
         crate::log::stdout_open(false);
 
@@ -282,7 +280,7 @@ pub async fn run(mut agent: Agent, cfg: Config) -> Result<(), String> {
                 // suffix, not a substring: an earlier tool-call preamble may
                 // legitimately contain the same words.
                 if !reply.is_empty() && !streamed.trim_end().ends_with(reply.trim_end()) {
-                    println!("{reply}");
+                    crate::outln!("{reply}");
                 }
                 if let Some(stats) = agent.last_stats() {
                     agent.record_turn_cost(stats);

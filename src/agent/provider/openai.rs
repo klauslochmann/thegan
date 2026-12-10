@@ -214,17 +214,15 @@ impl Backend for OpenAi {
                 // instead of silently producing an empty turn.
                 if let Ok(v) = serde_json::from_str::<Value>(data) {
                     if let Some(err) = v.get("error") {
-                        let msg = err
-                            .get("message")
-                            .and_then(Value::as_str)
-                            .map(String::from)
-                            .unwrap_or_else(|| err.to_string());
-                        return Err(format!("{} stream error: {msg}", self.label));
+                        return Err(stream_error(self.label, err));
                     }
                 }
                 return Ok(());
             }
         };
+        if let Some(err) = parsed.error {
+            return Err(stream_error(self.label, &err));
+        }
         if let Some(u) = parsed.usage {
             st.usage = Usage::from(u);
         }
@@ -320,11 +318,25 @@ impl From<RawUsage> for Usage {
     }
 }
 
+/// The message of a mid-stream `error` object.
+fn stream_error(label: &str, err: &Value) -> String {
+    let msg = err
+        .get("message")
+        .and_then(Value::as_str)
+        .map(String::from)
+        .unwrap_or_else(|| err.to_string());
+    format!("{label} stream error: {msg}")
+}
+
 #[derive(Deserialize)]
 struct StreamChunk {
     #[serde(default)]
     choices: Vec<StreamChoice>,
     usage: Option<RawUsage>,
+    /// A mid-stream failure (`{"error": {...}}`). Without the field the
+    /// payload would parse as an empty chunk and the error would vanish.
+    #[serde(default)]
+    error: Option<Value>,
 }
 
 #[derive(Deserialize)]

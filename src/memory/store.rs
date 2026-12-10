@@ -232,14 +232,21 @@ pub fn normalize(s: &str) -> String {
 
 /// Read the curated core profile; empty string if it does not exist yet.
 pub fn read_core(dir: &Path) -> String {
+    load_core(dir).unwrap_or_else(|e| {
+        crate::error!("memory: {e}");
+        String::new()
+    })
+}
+
+/// The core profile, or why it could not be read. A missing file is an empty
+/// profile; any other failure (permissions, a hand edit that is not UTF-8) is
+/// an error, so a caller about to *replace* the profile can refuse instead of
+/// building on an empty one.
+pub fn load_core(dir: &Path) -> Result<String, String> {
     match fs::read_to_string(core_path(dir)) {
-        Ok(text) => text,
-        Err(e) => {
-            if e.kind() != std::io::ErrorKind::NotFound {
-                crate::error!("memory: could not read the core profile: {e}");
-            }
-            String::new()
-        }
+        Ok(text) => Ok(text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => Err(format!("could not read the core profile: {e}")),
     }
 }
 
@@ -254,6 +261,20 @@ pub fn write_core(dir: &Path, text: &str) -> Result<(), String> {
 /// Read staged core proposals (never applied automatically).
 pub fn read_proposed(dir: &Path) -> String {
     fs::read_to_string(proposed_path(dir)).unwrap_or_default()
+}
+
+/// Current size of the proposal file, for rolling back an append.
+pub fn proposed_len(dir: &Path) -> u64 {
+    fs::metadata(proposed_path(dir)).map(|m| m.len()).unwrap_or(0)
+}
+
+/// Cut the proposal file back to `len` bytes (see [`proposed_len`]).
+pub fn truncate_proposed(dir: &Path, len: u64) -> Result<(), String> {
+    OpenOptions::new()
+        .write(true)
+        .open(proposed_path(dir))
+        .and_then(|f| f.set_len(len))
+        .map_err(|e| e.to_string())
 }
 
 /// Stage one line as a core proposal for later review/curation.
@@ -277,8 +298,16 @@ pub fn clear_proposed(dir: &Path) -> Result<(), String> {
 
 /// Read every entry; malformed lines are skipped rather than fatal.
 pub fn read_log(dir: &Path) -> Vec<Entry> {
-    let Ok(raw) = fs::read_to_string(log_path(dir)) else {
-        return Vec::new();
+    // Bytes, not `read_to_string`: one line that is not UTF-8 (a hand edit)
+    // must cost that line only, not the whole log.
+    let raw = match fs::read(log_path(dir)) {
+        Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+        Err(e) => {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                crate::error!("memory: could not read the log: {e}");
+            }
+            return Vec::new();
+        }
     };
     raw.lines()
         .filter_map(|l| {

@@ -70,6 +70,40 @@ pub fn error(args: std::fmt::Arguments<'_>) {
     eprintln!("thegan: ! {args}");
 }
 
+/// Write to stdout and flush, for the REPL and headless mode.
+///
+/// A reader that went away (`thegan -p … | head`) ends the process quietly
+/// with 141, the status a shell reports for SIGPIPE, which is what `cat` and
+/// friends do. `print!` would panic instead (Rust ignores SIGPIPE), and the
+/// release build aborts on a panic. Any other write error is logged once and
+/// the output is dropped.
+pub fn stdout_write(args: std::fmt::Arguments<'_>) {
+    use std::io::Write;
+    static FAILED: AtomicBool = AtomicBool::new(false);
+    let mut out = std::io::stdout().lock();
+    if let Err(e) = out.write_fmt(args).and_then(|()| out.flush()) {
+        if e.kind() == std::io::ErrorKind::BrokenPipe {
+            std::process::exit(141);
+        }
+        if !FAILED.swap(true, Ordering::Relaxed) {
+            error(format_args!("could not write to stdout: {e}"));
+        }
+    }
+}
+
+/// `print!` that survives a closed stdout: see [`stdout_write`].
+#[macro_export]
+macro_rules! out {
+    ($($arg:tt)*) => { $crate::log::stdout_write(format_args!($($arg)*)) };
+}
+
+/// `println!` that survives a closed stdout: see [`stdout_write`].
+#[macro_export]
+macro_rules! outln {
+    () => { $crate::log::stdout_write(format_args!("\n")) };
+    ($($arg:tt)*) => { $crate::log::stdout_write(format_args!("{}\n", format_args!($($arg)*))) };
+}
+
 #[macro_export]
 macro_rules! info {
     ($($arg:tt)*) => { $crate::log::info(format_args!($($arg)*)) };

@@ -199,11 +199,20 @@ impl Memory {
                 .position(|e| e.id == id)
                 .ok_or_else(|| format!("no entry with id {id}"))?;
             let entry = entries.remove(idx);
+            // Stage first, so a failure can never lose the entry; if the log
+            // rewrite then fails, take the staged line back out, or a retry
+            // would stage it twice.
+            let staged_len = store::proposed_len(&self.cfg.dir);
             store::append_proposed(
                 &self.cfg.dir,
                 &format!("- {} (from log {})", entry.text, entry.ts),
             )?;
-            store::write_log(&self.cfg.dir, &entries)?;
+            if let Err(e) = store::write_log(&self.cfg.dir, &entries) {
+                if let Err(r) = store::truncate_proposed(&self.cfg.dir, staged_len) {
+                    crate::error!("memory: could not withdraw the staged proposal: {r}");
+                }
+                return Err(e);
+            }
             Ok(entry.text)
         })
     }
@@ -360,7 +369,13 @@ impl Memory {
     ) -> Result<(String, crate::agent::Usage), String> {
         let dir = &self.cfg.dir;
         // Build on a still-pending candidate so a second run does not discard it.
-        let base = store::read_candidate(dir).unwrap_or_else(|| store::read_core(dir));
+        // Build on a profile that could not be read and the rewrite would drop
+        // everything in it, so an unreadable profile stops the curation.
+        let base = match store::read_candidate(dir) {
+            Some(candidate) => candidate,
+            None => store::load_core(dir)
+                .map_err(|e| format!("{e}; curation stopped so the profile is not replaced"))?,
+        };
         let mut material = String::new();
         if !proposals.trim().is_empty() {
             material.push_str("Staged proposals:\n");
@@ -850,5 +865,123 @@ mod tests {
         c.enabled = false;
         c.log_enabled = false;
         assert!(Memory::new(c).status().contains("disabled"));
+    }
+}
+
+/// Reproduces findings of the errwise review of 2026-12-10
+/// (see `thegan-errwise-review/verification.md`). Fails while the defect exists.
+#[cfg(test)]
+mod errwise_findings {
+    use super::*;
+    use crate::agent::{Transport, TurnFuture, Usage};
+    use std::path::PathBuf;
+    use std::sync::Arc;
+
+    fn cfg(dir: PathBuf, curate_auto: bool) -> MemoryConfig {
+        MemoryConfig {
+            enabled: true,
+            log_enabled: true,
+            dir,
+            core_max_bytes: 8_192,
+            inject_bytes: 6_000,
+            log_max_lines: 100,
+            distill_on_new: true,
+            distill_on_shutdown: true,
+            curate_auto,
+        }
+    }
+
+    fn tmp(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("thegan-errwise-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        dir
+    }
+
+    /// A model that answers every request with a fixed profile.
+    struct Scripted(&'static str);
+    impl Transport for Scripted {
+        fn label(&self) -> &'static str {
+            "scripted"
+        }
+        fn model(&self) -> &str {
+            "scripted"
+        }
+        fn complete<'a>(&'a self, _: &'a [Message], _: &'a [serde_json::Value]) -> TurnFuture<'a> {
+            let text = self.0;
+            Box::pin(async move {
+                Ok((
+                    Message {
+                        role: "assistant".into(),
+                        content: Some(crate::agent::Content::Text(text.into())),
+                        tool_calls: None,
+                        tool_call_id: None,
+                        reasoning_content: None,
+                    },
+                    Usage::default(),
+                ))
+            })
+        }
+        fn stream<'a>(
+            &'a self,
+            m: &'a [Message],
+            t: &'a [serde_json::Value],
+            _: &'a mut (dyn FnMut(&str) + Send),
+        ) -> TurnFuture<'a> {
+            self.complete(m, t)
+        }
+    }
+
+    /// F28: `promote` appends the proposal before rewriting the log. When the
+    /// rewrite fails, the call returns `Err`, but the proposal stays while the
+    /// entry is still in the log, so a retry stages it twice.
+    #[test]
+    fn errwise_f28_failed_promote_leaves_no_proposal_behind() {
+        let dir = tmp("f28");
+        let m = Memory::new(cfg(dir.clone(), false));
+        let e = m.add("t580 runs Debian 13", vec![], "user").unwrap();
+        // Make the log rewrite fail: its temp path is taken by a directory.
+        std::fs::create_dir_all(dir.join("log.jsonl.tmp")).unwrap();
+        assert!(m.promote(&e.id).is_err(), "precondition: the rewrite fails");
+        let _ = m.promote(&e.id);
+        let staged = store::read_proposed(&dir).matches("t580 runs Debian 13").count();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(staged, 0, "failed promotions staged the entry {staged} time(s)");
+    }
+
+    /// F30: `read_core` turns an unreadable profile (here: a hand-edited file
+    /// in Latin-1, i.e. invalid UTF-8) into "", and curation with
+    /// `curate_auto` then replaces the profile with one built without it.
+    #[test]
+    fn errwise_f30_unreadable_profile_is_not_overwritten_by_curation() {
+        let dir = tmp("f30");
+        let m = Memory::new(cfg(dir.clone(), true));
+        m.add("likes tea", vec![], "user").unwrap();
+        let original: &[u8] = b"## Profile\n- lives in K\xf6ln\n- owns a t580\n";
+        std::fs::write(store::core_path(&dir), original).unwrap();
+        let provider = Provider::with_transport(Arc::new(Scripted("## Profile\n- likes tea\n")));
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let result = rt.block_on(m.curate(&provider));
+        let after = std::fs::read(store::core_path(&dir)).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            after, original,
+            "curation replaced an unreadable profile (result: {result:?})"
+        );
+    }
+
+    /// F32: `read_log` maps every read error to an empty log. One byte that
+    /// is not UTF-8 (a hand edit) makes the whole log read as empty, although
+    /// the function promises that malformed lines are merely skipped.
+    #[test]
+    fn errwise_f32_one_bad_byte_does_not_hide_the_whole_log() {
+        let dir = tmp("f32");
+        let m = Memory::new(cfg(dir.clone(), false));
+        m.add("t580 runs Debian 13", vec![], "user").unwrap();
+        let mut raw = std::fs::read(dir.join("log.jsonl")).unwrap();
+        raw.extend_from_slice(b"note: K\xf6ln\n");
+        std::fs::write(dir.join("log.jsonl"), raw).unwrap();
+        let found = m.search("Debian", 10).len();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(found, 1, "the valid entry vanished with the bad line");
     }
 }

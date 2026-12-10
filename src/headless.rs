@@ -13,7 +13,6 @@
 //! log and both distillation triggers off before the agent is built. The
 //! profile is still *read*: a headless run answers with the same context.
 
-use std::io::{self, Write};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
@@ -39,10 +38,18 @@ pub async fn run(
     {
         let cancel = cancel.clone();
         tokio::spawn(async move {
+            // Counted here, not read from `cancel`: the turn timeout sets that
+            // flag too, and must not turn the first Ctrl-C into an exit.
+            let mut pressed = false;
             loop {
                 if tokio::signal::ctrl_c().await.is_err() {
                     break;
                 }
+                if pressed {
+                    crate::log::fresh_stderr_line();
+                    std::process::exit(130);
+                }
+                pressed = true;
                 cancel.store(true, Ordering::Relaxed);
                 eprintln!("\n[stopping after the current step…]");
             }
@@ -77,18 +84,15 @@ pub async fn run(
                 if json_output {
                     // One line per delta keeps a consumer simple: read a line,
                     // parse it, no stream reassembly needed.
-                    println!("{}", event("text", json!({ "delta": delta })));
-                    let _ = io::stdout().flush();
+                    crate::outln!("{}", event("text", json!({ "delta": delta })));
                 } else {
-                    print!("{delta}");
-                    let _ = io::stdout().flush();
+                    crate::out!("{delta}");
                     crate::log::stdout_open(!delta.ends_with('\n'));
                 }
             },
             |label| {
                 if json_output {
-                    println!("{}", event("tool", json!({ "label": label })));
-                    let _ = io::stdout().flush();
+                    crate::outln!("{}", event("tool", json!({ "label": label })));
                 }
                 // Text mode needs nothing here: the agent already logs the
                 // readable tool line to stderr.
@@ -132,7 +136,7 @@ pub async fn run(
                     }),
                     None => json!({ "message": reason }),
                 };
-                println!("{}", event("error", fields));
+                crate::outln!("{}", event("error", fields));
             } else {
                 crate::log::fresh_stderr_line();
                 eprintln!("thegan: {reason}");
@@ -145,9 +149,9 @@ pub async fn run(
         // Providers normally stream the final text; a backend that only put it
         // in the completed message would otherwise print nothing.
         if !reply.is_empty() && !streamed.trim_end().ends_with(reply.trim_end()) {
-            println!("{reply}");
+            crate::outln!("{reply}");
         } else if !streamed.is_empty() && !streamed.ends_with('\n') {
-            println!();
+            crate::outln!();
         }
     }
 
@@ -155,7 +159,7 @@ pub async fn run(
         // Billed calls are recorded even here: spend is not a memory feature.
         agent.record_turn_cost(stats);
         if json_output {
-            println!(
+            crate::outln!(
                 "{}",
                 event(
                     "result",
