@@ -814,6 +814,10 @@ pub async fn serve(cfg: &Config, agent: Agent) -> Result<(), String> {
     }
     let mut job_tick = tokio::time::interval(JOB_POLL);
     job_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // The long poll in flight. It outlives loop iterations: `select!` below
+    // wakes for timers and finished turns, and a request recreated each time
+    // would never complete on a link slower than those wake-ups.
+    let mut poll = None;
     let mut current: Option<Running> = None;
     let mut stopping: Option<(Running, Instant)> = None;
     let mut queue: VecDeque<(i64, TgMessage)> = VecDeque::new();
@@ -925,6 +929,17 @@ pub async fn serve(cfg: &Config, agent: Agent) -> Result<(), String> {
         }
 
         let url = format!("{}/getUpdates", base(cfg));
+        // `offset` only moves once an answer is processed, so a request kept
+        // from an earlier iteration still asks for the right updates.
+        let request = poll.get_or_insert_with(|| {
+            Box::pin(
+                client
+                    .post(&url)
+                    .json(&json!({ "timeout": POLL_TIMEOUT, "offset": offset }))
+                    .timeout(Duration::from_secs(POLL_TIMEOUT as u64 + 20))
+                    .send(),
+            )
+        });
         let response = tokio::select! {
             _ = &mut shutdown_sig => return shutdown(&client, cfg, &agent, &mut current, &mut stopping).await,
             // A `spawn` job reached a terminal state: hand the news to the
@@ -1017,12 +1032,9 @@ pub async fn serve(cfg: &Config, agent: Agent) -> Result<(), String> {
                 }
                 continue;
             },
-            r = client
-                .post(&url)
-                .json(&json!({ "timeout": POLL_TIMEOUT, "offset": offset }))
-                .timeout(Duration::from_secs(POLL_TIMEOUT as u64 + 20))
-                .send() => r,
+            r = request => r,
         };
+        poll = None;
 
         let updates: Updates = match response {
             Ok(r) => match r.json().await {
