@@ -207,6 +207,7 @@ impl ToolRegistry {
             let pool = mcp::Pool::from_env().map(Arc::new);
             if let Some(pool) = &pool {
                 pool.report();
+                mcp::Pool::spawn_retries(pool);
             }
             pool
         };

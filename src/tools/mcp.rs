@@ -41,7 +41,7 @@ use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -1741,10 +1741,25 @@ type Slot = Arc<Mutex<Client>>;
 pub(crate) struct Pool {
     specs: HashMap<String, ServerSpec>,
     clients: Mutex<HashMap<String, Slot>>,
-    tools: Vec<ToolInfo>,
+    /// Grows when a server that failed at startup comes up later.
+    tools: Mutex<Vec<ToolInfo>>,
+    /// Servers that did not come up at startup and are retried in the
+    /// background (see [`Pool::spawn_retries`]).
+    pending: Mutex<HashMap<String, Pending>>,
     /// Tools dropped by the `THEGAN_MCP_MAX_TOOLS` cap, for a startup warning.
-    dropped: usize,
+    dropped: AtomicUsize,
 }
+
+/// A server that did not come up, waiting for its next attempt.
+struct Pending {
+    error: String,
+    next: Instant,
+    delay: Duration,
+}
+
+/// First retry of a server that failed at startup, doubling up to the cap.
+const RETRY_FIRST: Duration = Duration::from_secs(30);
+const RETRY_MAX: Duration = Duration::from_secs(600);
 
 impl Pool {
     /// Connect every configured server. `None` when nothing is configured, so
@@ -1773,93 +1788,120 @@ impl Pool {
     }
 
     fn connect_all(specs: Vec<ServerSpec>) -> Pool {
-        let mut by_name = HashMap::new();
-        let mut tools = Vec::new();
-        let mut dropped = 0usize;
-        let mut used: HashSet<String> = HashSet::new();
-        let max = env_secs("THEGAN_MCP_MAX_TOOLS", DEFAULT_MAX_TOOLS as u64) as usize;
         // Connect in declaration order so log lines and the tool cap are
         // deterministic.
-        for spec in &specs {
-            let session = match Session::connect(spec) {
-                Ok(s) => s,
-                Err(e) => {
-                    // One broken third-party server must not keep the agent
-                    // from starting; the failure is visible in the journal.
-                    crate::error!("mcp: {} not connected: {e}", spec.name);
-                    continue;
-                }
-            };
-            let mut session = session;
-            let listed = match session.list_tools(spec) {
-                Ok(t) => t,
-                Err(e) => {
-                    crate::error!("mcp: {} lists no tools: {e}", spec.name);
-                    // Register the client as broken so `/mcp` and the next call
-                    // report the server as unusable instead of "connected, 0 tools".
-                    by_name.insert(
-                        spec.name.clone(),
-                        Arc::new(Mutex::new(Client {
-                            session,
-                            broken: true,
-                        })),
-                    );
-                    continue;
-                }
-            };
-            let count = listed.len();
-            crate::info!(
-                "mcp: {} connected over {}{} with {} tool(s)",
-                spec.name,
-                describe_transport(&spec.transport),
-                session
-                    .server_info
-                    .as_deref()
-                    .map(|s| format!(" [{s}]"))
-                    .unwrap_or_default(),
-                count
-            );
-            let client = Client {
-                session,
-                broken: false,
-            };
-            // The cap is per server: one chatty server must not starve the
-            // ones configured after it.
-            let mut accepted = 0usize;
-            for tool in &listed {
-                if accepted >= max {
-                    dropped += 1;
-                    continue;
-                }
-                if !used.insert(tool.exposed.clone()) {
-                    // Two servers (or two tool names that sanitise to the
-                    // same thing) must never produce one ambiguous name.
-                    crate::error!(
-                        "mcp: {} tool {:?} collides with an already registered name {:?}; skipped",
-                        spec.name,
-                        tool.name,
-                        tool.exposed
-                    );
-                    dropped += 1;
-                    continue;
-                }
-                accepted += 1;
-                let description =
-                    tool_description(tool, spec, client.session.server_info.as_deref());
-                tools.push(ToolInfo {
-                    spec: json!({
-                        "type": "function",
-                        "function": {
-                            "name": tool.exposed,
-                            "description": description,
-                            "parameters": tool.input_schema,
-                        }
-                    }),
-                    server: spec.name.clone(),
-                    remote_name: tool.name.clone(),
-                });
+        let order: Vec<String> = specs.iter().map(|s| s.name.clone()).collect();
+        let pool = Pool::assemble(
+            specs.into_iter().map(|s| (s.name.clone(), s)).collect(),
+            HashMap::new(),
+            Vec::new(),
+        );
+        for name in &order {
+            let spec = &pool.specs[name];
+            if let Err(e) = pool.bring_up(spec) {
+                // One broken third-party server must not keep the agent from
+                // starting. It is retried in the background, so a server that
+                // was merely late (still starting, network not up yet) joins
+                // the run instead of being lost until a restart.
+                crate::error!(
+                    "mcp: {} not connected: {e}; retrying in {}s",
+                    spec.name,
+                    RETRY_FIRST.as_secs()
+                );
+                pool.defer(name, e, RETRY_FIRST);
             }
-            by_name.insert(spec.name.clone(), Arc::new(Mutex::new(client)));
+        }
+        pool
+    }
+
+    fn assemble(
+        specs: HashMap<String, ServerSpec>,
+        clients: HashMap<String, Slot>,
+        tools: Vec<ToolInfo>,
+    ) -> Pool {
+        Pool {
+            specs,
+            clients: Mutex::new(clients),
+            tools: Mutex::new(tools),
+            pending: Mutex::new(HashMap::new()),
+            dropped: AtomicUsize::new(0),
+        }
+    }
+
+    /// Connect one server, list its tools and register both. Returns how many
+    /// tools it contributes.
+    fn bring_up(&self, spec: &ServerSpec) -> Result<usize, String> {
+        let mut session = Session::connect(spec)?;
+        let listed = session
+            .list_tools(spec)
+            .map_err(|e| format!("lists no tools: {e}"))?;
+        crate::info!(
+            "mcp: {} connected over {}{} with {} tool(s)",
+            spec.name,
+            describe_transport(&spec.transport),
+            session
+                .server_info
+                .as_deref()
+                .map(|s| format!(" [{s}]"))
+                .unwrap_or_default(),
+            listed.len()
+        );
+        let accepted = self.admit(spec, session.server_info.as_deref(), &listed)?;
+        let client = Client {
+            session,
+            broken: false,
+        };
+        lock(&self.clients, "the MCP client table")?
+            .insert(spec.name.clone(), Arc::new(Mutex::new(client)));
+        Ok(accepted)
+    }
+
+    /// Add one server's tools to the advertised set: capped per server, so one
+    /// chatty server cannot starve the others, and never under a name that is
+    /// already taken.
+    fn admit(
+        &self,
+        spec: &ServerSpec,
+        server_info: Option<&str>,
+        listed: &[RemoteTool],
+    ) -> Result<usize, String> {
+        let max = env_secs("THEGAN_MCP_MAX_TOOLS", DEFAULT_MAX_TOOLS as u64) as usize;
+        let mut tools = lock(&self.tools, "the MCP tool table")?;
+        let mut used: HashSet<String> = tools
+            .iter()
+            .filter_map(|t| t.spec["function"]["name"].as_str().map(str::to_string))
+            .collect();
+        let mut accepted = 0usize;
+        for tool in listed {
+            if accepted >= max {
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            if !used.insert(tool.exposed.clone()) {
+                // Two servers (or two tool names that sanitise to the same
+                // thing) must never produce one ambiguous name.
+                crate::error!(
+                    "mcp: {} tool {:?} collides with an already registered name {:?}; skipped",
+                    spec.name,
+                    tool.name,
+                    tool.exposed
+                );
+                self.dropped.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            accepted += 1;
+            tools.push(ToolInfo {
+                spec: json!({
+                    "type": "function",
+                    "function": {
+                        "name": tool.exposed,
+                        "description": tool_description(tool, spec, server_info),
+                        "parameters": tool.input_schema,
+                    }
+                }),
+                server: spec.name.clone(),
+                remote_name: tool.name.clone(),
+            });
         }
         // Stable order (by exposed name) so two runs advertise the same prompt.
         tools.sort_by_key(|t| {
@@ -1868,21 +1910,107 @@ impl Pool {
                 .unwrap_or("")
                 .to_string()
         });
-        Pool {
-            specs: specs.into_iter().map(|s| (s.name.clone(), s)).collect(),
-            clients: Mutex::new(by_name),
-            tools,
-            dropped,
+        Ok(accepted)
+    }
+
+    fn defer(&self, name: &str, error: String, delay: Duration) {
+        if let Ok(mut pending) = lock(&self.pending, "the MCP retry table") {
+            pending.insert(
+                name.to_string(),
+                Pending {
+                    error,
+                    next: Instant::now() + delay,
+                    delay,
+                },
+            );
+        }
+    }
+
+    /// Try every pending server whose retry is due (every one with `force`).
+    /// Returns when the next attempt is due, `None` once nothing is pending.
+    pub(crate) fn retry_pending(&self, force: bool) -> Option<Instant> {
+        let now = Instant::now();
+        let mut due: Vec<String> = {
+            let pending = lock(&self.pending, "the MCP retry table").ok()?;
+            pending
+                .iter()
+                .filter(|(_, p)| force || p.next <= now)
+                .map(|(name, _)| name.clone())
+                .collect()
+        };
+        due.sort();
+        for name in due {
+            let Some(spec) = self.specs.get(&name) else {
+                continue;
+            };
+            let outcome = self.bring_up(spec);
+            let Ok(mut pending) = lock(&self.pending, "the MCP retry table") else {
+                return None;
+            };
+            match outcome {
+                Ok(_) => {
+                    pending.remove(&name);
+                }
+                Err(e) => {
+                    let delay = pending
+                        .get(&name)
+                        .map(|p| (p.delay * 2).min(RETRY_MAX))
+                        .unwrap_or(RETRY_FIRST);
+                    crate::debug!("mcp: {name} still not connected: {e}; next try in {}s", delay.as_secs());
+                    pending.insert(
+                        name,
+                        Pending {
+                            error: e,
+                            next: Instant::now() + delay,
+                            delay,
+                        },
+                    );
+                }
+            }
+        }
+        lock(&self.pending, "the MCP retry table")
+            .ok()?
+            .values()
+            .map(|p| p.next)
+            .min()
+    }
+
+    /// Retry the servers that failed at startup on a background thread, off
+    /// the path of any turn: a connect can take the full connect timeout. The
+    /// thread holds only a weak reference, so it ends with the pool, and it
+    /// ends as soon as every server is up.
+    pub(crate) fn spawn_retries(pool: &Arc<Pool>) {
+        let idle = lock(&pool.pending, "the MCP retry table")
+            .map(|p| p.is_empty())
+            .unwrap_or(true);
+        if idle {
+            return;
+        }
+        let weak = Arc::downgrade(pool);
+        let spawned = std::thread::Builder::new()
+            .name("mcp-retry".into())
+            .spawn(move || loop {
+                let next = match weak.upgrade() {
+                    Some(pool) => pool.retry_pending(false),
+                    None => return,
+                };
+                let Some(next) = next else { return };
+                let wait = next.saturating_duration_since(Instant::now());
+                std::thread::sleep(wait.max(Duration::from_secs(1)));
+            });
+        if let Err(e) = spawned {
+            crate::error!("mcp: cannot start the retry thread: {e}");
         }
     }
 
     /// Log the outcome of the startup connect. Called once by the CLI so the
     /// line lands in the journal whether or not tools are used.
     pub(crate) fn report(&self) {
-        if self.dropped > 0 {
+        let dropped = self.dropped.load(Ordering::Relaxed);
+        if dropped > 0 {
             crate::info!(
                 "mcp: {} tool(s) dropped (THEGAN_MCP_MAX_TOOLS={}, collisions)",
-                self.dropped,
+                dropped,
                 env_secs("THEGAN_MCP_MAX_TOOLS", DEFAULT_MAX_TOOLS as u64)
             );
         }
@@ -1895,7 +2023,10 @@ impl Pool {
 
     /// Tool specs for the model, in a stable order.
     pub(crate) fn specs(&self) -> Vec<Value> {
-        self.tools.iter().map(|t| t.spec.clone()).collect()
+        match lock(&self.tools, "the MCP tool table") {
+            Ok(tools) => tools.iter().map(|t| t.spec.clone()).collect(),
+            Err(_) => Vec::new(),
+        }
     }
 
     /// One line per configured server for `/mcp`: transport, how many tools it
@@ -1911,38 +2042,51 @@ impl Pool {
         // of waiting for the lock.
         let clients = self.clients.try_lock();
         let clients = clients.ok();
+        let tools = self.tools.lock().map(|t| t.clone()).unwrap_or_default();
+        let pending = self.pending.lock().ok();
+        let now = Instant::now();
         let mut out = format!("MCP servers: {}\n", names.len());
         for name in names {
             let spec = &self.specs[name];
-            let tools = self.tools.iter().filter(|t| t.server == *name).count();
-            let state = match clients.as_ref().and_then(|c| c.get(name)) {
-                None if clients.is_none() => "busy (a call is in progress)",
-                None => "not connected yet",
-                Some(slot) => match slot.try_lock() {
-                    Err(_) => "busy (a call is in progress)",
-                    Ok(client) if client.broken => "broken (reconnects on the next call)",
-                    Ok(_) => "connected",
+            let n_tools = tools.iter().filter(|t| t.server == *name).count();
+            let waiting = pending.as_ref().and_then(|p| p.get(name));
+            let state = match (waiting, clients.as_ref().and_then(|c| c.get(name))) {
+                (Some(p), _) => format!(
+                    "not connected, next try in {}s: {}",
+                    p.next.saturating_duration_since(now).as_secs(),
+                    p.error
+                ),
+                (None, None) if clients.is_none() => "busy (a call is in progress)".into(),
+                (None, None) => "not connected yet".into(),
+                (None, Some(slot)) => match slot.try_lock() {
+                    Err(_) => "busy (a call is in progress)".into(),
+                    Ok(client) if client.broken => "broken (reconnects on the next call)".into(),
+                    Ok(_) => "connected".into(),
                 },
             };
             out.push_str(&format!(
                 "  {name}: {} tool(s), {state}\n    {}\n",
-                tools,
+                n_tools,
                 describe_transport(&spec.transport)
             ));
         }
-        if self.dropped > 0 {
-            out.push_str(&format!("{} tool(s) dropped by the cap.\n", self.dropped));
+        let dropped = self.dropped.load(Ordering::Relaxed);
+        if dropped > 0 {
+            out.push_str(&format!("{dropped} tool(s) dropped by the cap.\n"));
         }
         out.trim_end().to_string()
     }
 
     /// Route a call to the owning server and render the outcome for the model.
     pub(crate) fn call(&self, exposed: &str, args: &Value, cancel: &AtomicBool) -> String {
-        let Some(info) = self
-            .tools
-            .iter()
-            .find(|t| t.spec["function"]["name"] == exposed)
-        else {
+        let info = match lock(&self.tools, "the MCP tool table") {
+            Ok(tools) => tools
+                .iter()
+                .find(|t| t.spec["function"]["name"] == exposed)
+                .cloned(),
+            Err(e) => return format!("error: {e}"),
+        };
+        let Some(info) = info else {
             return format!("error: no MCP server offers {exposed:?}");
         };
         let server = info.server.clone();
@@ -2702,12 +2846,7 @@ mod tests {
 
     #[test]
     fn pool_without_clients_reports_cleanly() {
-        let pool = Pool {
-            specs: HashMap::new(),
-            clients: Mutex::new(HashMap::new()),
-            tools: Vec::new(),
-            dropped: 0,
-        };
+        let pool = Pool::assemble(HashMap::new(), HashMap::new(), Vec::new());
         assert!(pool.specs().is_empty());
         let cancel = AtomicBool::new(false);
         let msg = pool.call("mcp__x__y", &json!({}), &cancel);
@@ -2763,8 +2902,8 @@ mod tests {
             server: server.to_string(),
             remote_name: name.to_string(),
         };
-        let pool = Arc::new(Pool {
-            specs: HashMap::from([
+        let pool = Arc::new(Pool::assemble(
+            HashMap::from([
                 (
                     "slow".to_string(),
                     ServerSpec::parse(&format!("slow=http:{slow_url}")).unwrap(),
@@ -2774,13 +2913,12 @@ mod tests {
                     ServerSpec::parse(&format!("fast=http:{fast_url}")).unwrap(),
                 ),
             ]),
-            clients: Mutex::new(HashMap::from([
+            HashMap::from([
                 ("slow".to_string(), client(&slow_url)),
                 ("fast".to_string(), client(&fast_url)),
-            ])),
-            tools: vec![tool_info("slow", "x"), tool_info("fast", "y")],
-            dropped: 0,
-        });
+            ]),
+            vec![tool_info("slow", "x"), tool_info("fast", "y")],
+        ));
 
         let cancel = Arc::new(AtomicBool::new(false));
         let hanging = {
@@ -2898,5 +3036,76 @@ mod errwise_findings {
     fn errwise_f48_control_single_reply_is_read() {
         let result = read(sse_server(REPLY, true));
         assert!(matches!(result, Ok(Ok(_))), "{result:?}");
+    }
+
+    /// A minimal stdio MCP server (legacy handshake) with one tool, `echo`.
+    /// It refuses to start until `ready` exists, like a server that is still
+    /// coming up when thegan starts.
+    const LATE_SERVER: &str = r#"
+import json, os, sys
+if not os.path.exists(sys.argv[1]):
+    sys.exit(1)
+for line in sys.stdin:
+    msg = json.loads(line)
+    method, mid = msg.get("method"), msg.get("id")
+    if mid is None:
+        continue
+    if method == "initialize":
+        result = {"protocolVersion": "2025-06-18", "capabilities": {"tools": {}},
+                  "serverInfo": {"name": "late", "version": "1"}}
+    elif method == "tools/list":
+        result = {"tools": [{"name": "echo", "description": "Echo the text.",
+                             "inputSchema": {"type": "object", "properties": {"text": {"type": "string"}}}}]}
+    elif method == "tools/call":
+        result = {"content": [{"type": "text", "text": "echo: " + msg["params"]["arguments"]["text"]}]}
+    else:
+        print(json.dumps({"jsonrpc": "2.0", "id": mid, "error": {"code": -32601, "message": "no"}}), flush=True)
+        continue
+    print(json.dumps({"jsonrpc": "2.0", "id": mid, "result": result}), flush=True)
+"#;
+
+    /// F50: a server that failed at startup was never tried again: its tools
+    /// were never registered, so no call could reach the lazy reconnect. Now
+    /// it is retried, and its tools appear once it is up.
+    #[cfg(unix)]
+    #[test]
+    fn errwise_f50_a_server_that_was_late_at_startup_joins_later() {
+        use std::sync::atomic::AtomicBool;
+        let dir = std::env::temp_dir().join(format!("thegan-errwise-f50-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let script = dir.join("server.py");
+        let ready = dir.join("ready");
+        std::fs::write(&script, LATE_SERVER).unwrap();
+        let spec = super::ServerSpec::parse(&format!(
+            "late=stdio:python3 {} {}",
+            script.display(),
+            ready.display()
+        ))
+        .unwrap();
+
+        let pool = super::Pool::connect_all(vec![spec]);
+        assert!(pool.specs().is_empty(), "precondition: the server is down at startup");
+        assert!(pool.health().contains("next try in"), "{}", pool.health());
+
+        std::fs::write(&ready, "").unwrap();
+        let next = pool.retry_pending(true);
+        let names: Vec<String> = pool
+            .specs()
+            .iter()
+            .filter_map(|s| s["function"]["name"].as_str().map(str::to_string))
+            .collect();
+        let reply = pool.call(
+            &super::exposed_name("late", "echo"),
+            &serde_json::json!({"text": "hi"}),
+            &AtomicBool::new(false),
+        );
+        let health = pool.health();
+        drop(pool);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(names, vec![super::exposed_name("late", "echo")]);
+        assert!(reply.contains("echo: hi"), "{reply}");
+        assert!(next.is_none(), "nothing should be pending any more");
+        assert!(health.contains("connected"), "{health}");
     }
 }
