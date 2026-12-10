@@ -516,12 +516,16 @@ impl TransportHandle {
 
     /// Send a notification (a message without an id, which never gets a
     /// reply). Both transports write it and return immediately: the stdio
-    /// reader must not wait for an answer, and the HTTP response body is
-    /// drained and discarded.
-    fn notify(&self, body: Value) -> Result<(), String> {
+    /// reader must not wait for an answer, and the HTTP answer is discarded
+    /// without being parsed.
+    ///
+    /// `timeout` bounds the HTTP write; a server that accepts the connection
+    /// and then says nothing must not hold the worker thread (and with it the
+    /// tool call) forever. The stdio write needs no deadline of its own.
+    fn notify(&self, body: Value, timeout: Duration) -> Result<(), String> {
         match self {
             TransportHandle::Stdio(t) => t.notify(body),
-            TransportHandle::Http(t) => t.notify(body),
+            TransportHandle::Http(t) => t.notify(body, timeout),
         }
     }
 }
@@ -984,8 +988,10 @@ impl HttpTransport {
 
     /// POST a notification and discard the answer. A server may reply with an
     /// empty 202, a JSON-RPC ack, or nothing at all; none of it is a reply to
-    /// a request we made, so it is never parsed as one.
-    fn notify(&self, body: Value) -> Result<(), String> {
+    /// a request we made, so it is never parsed as one — but it does get a
+    /// deadline, since waiting for an answer nobody promised would hang the
+    /// worker thread.
+    fn notify(&self, body: Value, timeout: Duration) -> Result<(), String> {
         let session = lock(&self.session_id, "session")?.clone();
         run_http(|| async {
             let mut req = self
@@ -993,6 +999,7 @@ impl HttpTransport {
                 .post(&self.url)
                 .header("content-type", "application/json")
                 .header("accept", "application/json, text/event-stream")
+                .timeout(timeout)
                 .json(&body);
             if let Some(t) = &self.token {
                 req = req.bearer_auth(t);
@@ -1000,9 +1007,16 @@ impl HttpTransport {
             if let Some(sid) = &session {
                 req = req.header("mcp-session-id", sid.as_str());
             }
-            req.send()
-                .await
-                .map_err(|e| format!("http request failed: {e}"))?;
+            req.send().await.map_err(|e| {
+                if e.is_timeout() {
+                    format!(
+                        "timed out after {}s sending a notification",
+                        timeout.as_secs()
+                    )
+                } else {
+                    format!("http request failed: {e}")
+                }
+            })?;
             Ok(())
         })
     }
@@ -1418,7 +1432,7 @@ impl Session {
         // request. It has no id and no reply; a failure is not fatal, since
         // plenty of servers ignore it.
         let note = json!({"jsonrpc": "2.0", "method": "notifications/initialized"});
-        if let Err(e) = self.transport.notify(note) {
+        if let Err(e) = self.transport.notify(note, timeout) {
             crate::debug!("mcp {}: notifications/initialized failed: {e}", spec.name);
         }
         Ok(())
@@ -2203,6 +2217,37 @@ mod tests {
             .unwrap();
         assert!(
             start.elapsed() < Duration::from_secs(2),
+            "notify blocked for {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn notify_times_out_instead_of_blocking() {
+        use std::io::Read;
+        use std::net::TcpListener;
+        // A server that accepts the notification and then says nothing: without
+        // a deadline the worker thread — and the tool call waiting for it —
+        // would hang until the server goes away.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 4096];
+            let _ = sock.read(&mut buf);
+            std::thread::sleep(Duration::from_secs(30));
+        });
+        let transport = HttpTransport::new(&format!("http://{addr}/mcp"), None).unwrap();
+        let start = Instant::now();
+        let err = transport
+            .notify(
+                json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+                Duration::from_millis(300),
+            )
+            .expect_err("the notification must not wait forever");
+        assert!(err.contains("timed out"), "{err}");
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
             "notify blocked for {:?}",
             start.elapsed()
         );
