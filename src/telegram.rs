@@ -1837,19 +1837,27 @@ pub async fn send_message(cfg: &Config, text: &str) -> Result<(), String> {
 /// the only place a user sees the command surface without asking for it.
 async fn set_commands(client: &reqwest::Client, cfg: &Config) {
     let url = format!("{}/setMyCommands", base(cfg));
+    if let Err(e) = post_commands(client, &url).await {
+        crate::error!("{e}");
+    }
+}
+
+/// The request behind [`set_commands`]. `url` carries the bot token, so the
+/// error never repeats it.
+async fn post_commands(client: &reqwest::Client, url: &str) -> Result<(), String> {
     let commands: Vec<serde_json::Value> = crate::commands::telegram_menu()
         .into_iter()
         .map(|(command, description)| json!({ "command": command, "description": description }))
         .collect();
     let sent = client
-        .post(&url)
+        .post(url)
         .json(&json!({ "commands": commands }))
         .send()
         .await;
     match sent {
-        Ok(r) if r.status().is_success() => {}
-        Ok(r) => crate::error!("setMyCommands: Telegram answered {}", r.status()),
-        Err(e) => crate::error!("setMyCommands failed: {e}"),
+        Ok(r) if r.status().is_success() => Ok(()),
+        Ok(r) => Err(format!("setMyCommands: Telegram answered {}", r.status())),
+        Err(e) => Err(format!("setMyCommands failed: {}", tg_err(&e, url))),
     }
 }
 
@@ -1857,23 +1865,28 @@ async fn set_commands(client: &reqwest::Client, cfg: &Config) {
 /// different bot in a group chat is left alone.
 async fn learn_username(client: &reqwest::Client, cfg: &Config) {
     let url = format!("{}/getMe", base(cfg));
-    match client.get(&url).send().await {
-        Ok(r) => {
-            if let Ok(v) = r.json::<serde_json::Value>().await {
-                if let Some(name) = v
-                    .get("result")
-                    .and_then(|r| r.get("username"))
-                    .and_then(|u| u.as_str())
-                {
-                    crate::commands::set_bot_username(name);
-                    crate::info!("telegram: @{name}");
-                    return;
-                }
-            }
-            crate::error!("getMe: unexpected answer; @-suffixed commands stay accepted");
+    match fetch_username(client, &url).await {
+        Ok(name) => {
+            crate::commands::set_bot_username(&name);
+            crate::info!("telegram: @{name}");
         }
-        Err(e) => crate::error!("getMe failed: {e}"),
+        Err(e) => crate::error!("{e}"),
     }
+}
+
+/// The request behind [`learn_username`]. `url` carries the bot token, so the
+/// error never repeats it.
+async fn fetch_username(client: &reqwest::Client, url: &str) -> Result<String, String> {
+    let r = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| format!("getMe failed: {}", tg_err(&e, url)))?;
+    r.json::<serde_json::Value>()
+        .await
+        .ok()
+        .and_then(|v| v["result"]["username"].as_str().map(str::to_string))
+        .ok_or_else(|| "getMe: unexpected answer; @-suffixed commands stay accepted".to_string())
 }
 
 /// Where the Telegram update cursor is remembered between restarts. This is a
@@ -3333,6 +3346,31 @@ mod tests {
         assert_eq!(saved.len(), 1);
         assert_eq!(std::fs::read(&saved[0]).unwrap(), bytes);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The startup calls (`setMyCommands`, `getMe`) logged reqwest's raw
+    /// error, whose text repeats the URL and with it the bot token.
+    #[tokio::test]
+    async fn failed_startup_calls_never_show_the_bot_token() {
+        // A port nobody listens on: the connect fails before any HTTP happens.
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let bot = format!("http://127.0.0.1:{port}/botSECRET-BOT-TOKEN");
+        let errors = [
+            post_commands(&api_client(), &format!("{bot}/setMyCommands"))
+                .await
+                .unwrap_err(),
+            fetch_username(&api_client(), &format!("{bot}/getMe"))
+                .await
+                .unwrap_err(),
+        ];
+        for err in errors {
+            assert!(!err.contains("SECRET-BOT-TOKEN"), "token leaked: {err}");
+            assert!(err.contains("<telegram>"), "URL not scrubbed: {err}");
+        }
     }
 
     /// The bot token sits in the URL, and `reqwest`'s error text repeats that
