@@ -58,25 +58,45 @@ fn convert_tools(tools: &[Value]) -> Vec<Value> {
         .collect()
 }
 
-/// A user turn as Anthropic content blocks: text plus base64 images.
+/// A user turn as Anthropic content blocks: text plus base64 images. Text that
+/// is empty or only whitespace is dropped: the Messages API rejects the whole
+/// request with a 400 ("text content blocks must contain non-whitespace text")
+/// rather than ignoring such a block. A turn that has nothing left gets a
+/// placeholder block instead of an empty content array — also a 400 — and the
+/// message is kept, because dropping it would break the user/assistant
+/// alternation the API requires.
 fn user_blocks(content: Option<&Content>) -> Vec<Value> {
+    let mut blocks: Vec<Value> = Vec::new();
     match content {
-        Some(Content::Parts(parts)) => parts
-            .iter()
-            .map(|p| match p {
-                Part::Text(t) => json!({"type": "text", "text": t}),
-                Part::Image { mime, data } => json!({
-                    "type": "image",
-                    "source": { "type": "base64", "media_type": mime, "data": data }
-                }),
-            })
-            .collect(),
-        other => vec![json!({
-            "type": "text",
-            "text": other.map(Content::text).unwrap_or_default()
-        })],
+        Some(Content::Parts(parts)) => {
+            for p in parts {
+                match p {
+                    Part::Text(t) if t.trim().is_empty() => {}
+                    Part::Text(t) => blocks.push(json!({"type": "text", "text": t})),
+                    Part::Image { mime, data } => blocks.push(json!({
+                        "type": "image",
+                        "source": { "type": "base64", "media_type": mime, "data": data }
+                    })),
+                }
+            }
+        }
+        other => {
+            let text = other.map(Content::text).unwrap_or_default();
+            if !text.trim().is_empty() {
+                blocks.push(json!({"type": "text", "text": text}));
+            }
+        }
     }
+    if blocks.is_empty() {
+        blocks.push(json!({"type": "text", "text": EMPTY_TURN}));
+    }
+    blocks
 }
+
+/// Stands in for a turn that carries no usable text or image, so that no
+/// request ever leaves with a blank block. Visible to the model, which is the
+/// point: it can say what it makes of an empty turn.
+const EMPTY_TURN: &str = "(no text content)";
 
 impl Backend for Anthropic {
     fn label(&self) -> &'static str {
@@ -124,7 +144,10 @@ impl Backend for Anthropic {
                 "system" => {
                     if let Some(c) = &m.content {
                         let text = c.text();
-                        if !text.is_empty() {
+                        // The top-level `system` field is validated the same
+                        // way as a text block, so a blank part is dropped here
+                        // too rather than sent.
+                        if !text.trim().is_empty() {
                             if !system.is_empty() {
                                 system.push_str("\n\n");
                             }
@@ -154,7 +177,10 @@ impl Backend for Anthropic {
                     let mut blocks: Vec<Value> = Vec::new();
                     if let Some(c) = &m.content {
                         let text = c.text();
-                        if !text.is_empty() {
+                        // Whitespace-only text is rejected just like an empty
+                        // string: a tool-only turn that came back as "\n\n"
+                        // must not carry a text block at all.
+                        if !text.trim().is_empty() {
                             blocks.push(json!({"type": "text", "text": text}));
                         }
                     }
@@ -177,6 +203,11 @@ impl Backend for Anthropic {
                                 "input": input,
                             }));
                         }
+                    }
+                    if blocks.is_empty() {
+                        // A blank turn is a 400 on the wire, and dropping it
+                        // would leave two user messages in a row — also a 400.
+                        blocks.push(json!({"type": "text", "text": EMPTY_TURN}));
                     }
                     out.push(json!({"role": "assistant", "content": blocks}));
                 }
@@ -356,5 +387,86 @@ fn usage_from(v: &Value) -> Usage {
         // Anthropic reports no charge; leave it unknown unless THEGAN_PRICE_*
         // configures one.
         cost: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The Messages API answers a request with an empty content array, or with
+    /// a text block that is blank, with a 400 for the whole turn: "text content
+    /// blocks must contain non-whitespace text".
+    fn assert_no_blank_blocks(body: &Value) {
+        if let Some(system) = body.get("system").and_then(Value::as_str) {
+            assert!(!system.trim().is_empty(), "blank system prompt");
+        }
+        let messages = body["messages"].as_array().expect("messages array");
+        assert!(!messages.is_empty(), "no messages at all");
+        for m in messages {
+            let blocks = m["content"].as_array().expect("content array");
+            assert!(!blocks.is_empty(), "empty content array: {m}");
+            for b in blocks {
+                if b["type"] == "text" {
+                    let text = b["text"].as_str().unwrap_or_default();
+                    assert!(!text.trim().is_empty(), "blank text block: {m}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn blank_user_text_becomes_a_placeholder_not_an_empty_block() {
+        let blocks = user_blocks(Some(&Content::Text("  \n".into())));
+        assert_eq!(blocks.len(), 1, "{blocks:?}");
+        assert!(!blocks[0]["text"]
+            .as_str()
+            .unwrap_or_default()
+            .trim()
+            .is_empty());
+        // A turn without content at all is the same case.
+        assert_eq!(user_blocks(None).len(), 1);
+        assert_eq!(user_blocks(Some(&Content::Parts(Vec::new()))).len(), 1);
+        // Real text passes through untouched.
+        let blocks = user_blocks(Some(&Content::Text("hello".into())));
+        assert_eq!(blocks[0]["text"], json!("hello"));
+    }
+
+    #[test]
+    fn an_image_only_turn_keeps_its_image_and_no_placeholder() {
+        let blocks = user_blocks(Some(&Content::Parts(vec![
+            Part::Text("   ".into()),
+            Part::Image {
+                mime: "image/jpeg".into(),
+                data: "AAAA".into(),
+            },
+        ])));
+        assert_eq!(blocks.len(), 1, "{blocks:?}");
+        assert_eq!(blocks[0]["type"], json!("image"));
+        assert_eq!(blocks[0]["source"]["media_type"], json!("image/jpeg"));
+    }
+
+    #[test]
+    fn no_request_carries_an_empty_content_block() {
+        let backend = Anthropic::new("test-key", "test-model");
+        let messages = vec![
+            Message::system("  \n"),
+            Message::system("real system prompt"),
+            Message::user("   "),
+            Message {
+                role: "assistant".into(),
+                content: Some(Content::Text("\n\n".into())),
+                tool_calls: None,
+                tool_call_id: None,
+                reasoning_content: None,
+            },
+            Message::user_parts(vec![Part::Text(String::new())]),
+            Message::user("real question"),
+        ];
+        for stream in [false, true] {
+            let body = backend.body(&messages, &[], stream);
+            assert_eq!(body["system"], json!("real system prompt"));
+            assert_no_blank_blocks(&body);
+        }
     }
 }

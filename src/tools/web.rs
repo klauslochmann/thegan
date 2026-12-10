@@ -19,8 +19,10 @@
 //! SearxNG for real search, and the two keyless APIs as a fallback. `web_fetch`
 //! works on any public URL and needs no backend.
 
+use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
+use reqwest::Url;
 use serde_json::Value;
 
 use super::arg;
@@ -54,16 +56,31 @@ fn timeout_secs() -> u64 {
 }
 
 fn client(ua: &str) -> Result<reqwest::Client, String> {
-    // A fresh client per call is deliberate: each web call runs on its own
-    // short-lived runtime (see block_on), and a cached client would keep
-    // pooled connections and timers registered with the *first* call's
-    // runtime — reusing it from a later runtime hangs forever.
+    builder(ua)
+        .build()
+        .map_err(|e| format!("build http client: {e}"))
+}
+
+/// The client settings every web call shares. A fresh client per call is
+/// deliberate: each web call runs on its own short-lived runtime (see
+/// `run_http`), and a cached client would keep pooled connections and timers
+/// registered with the *first* call's runtime — reusing it from a later runtime
+/// hangs forever.
+fn builder(ua: &str) -> reqwest::ClientBuilder {
     reqwest::Client::builder()
         .user_agent(ua)
         .timeout(Duration::from_secs(timeout_secs()))
         .connect_timeout(Duration::from_secs(10))
-        .build()
-        .map_err(|e| format!("build http client: {e}"))
+}
+
+/// Render a `reqwest` failure with the request URL scrubbed.
+///
+/// `reqwest::Error`'s `Display` appends the URL the request was made for, and
+/// Google's Custom Search URL carries `GOOGLE_SEARCH_API_KEY` and the engine id
+/// in its query string. That text reaches the journal and the tool result the
+/// model sees, so the URL is replaced — the same treatment Telegram errors get.
+fn key_err(e: &reqwest::Error, url: &str) -> String {
+    e.to_string().replace(url, "<google>")
 }
 
 /// Run a future to completion on its own thread with a fresh runtime.
@@ -328,9 +345,13 @@ async fn google(client: &reqwest::Client, query: &str, count: usize) -> Result<V
         enc(&cx),
         enc(query)
     );
-    let resp = client.get(&url).send().await.map_err(|e| e.to_string())?;
+    let resp = client
+        .get(&url)
+        .send()
+        .await
+        .map_err(|e| key_err(&e, &url))?;
     let status = resp.status();
-    let text = resp.text().await.map_err(|e| e.to_string())?;
+    let text = resp.text().await.map_err(|e| key_err(&e, &url))?;
     if !status.is_success() {
         return Err(format!(
             "google HTTP {status}: {}",
@@ -552,21 +573,170 @@ fn truncate(text: &str, max_chars: usize) -> String {
     format!("{cut}\n…\n[truncated at {max_chars} characters]")
 }
 
+/// Redirects `web_fetch` follows by hand. Every hop is checked before anything
+/// is connected to, so a page cannot bounce the agent into the LAN or onto the
+/// machine itself. The count matches what reqwest used to follow.
+const FETCH_MAX_HOPS: usize = 10;
+
+/// The `Accept` header sent with every hop.
+const FETCH_ACCEPT: &str =
+    "text/html,text/plain,application/xhtml+xml,application/json;q=0.9,*/*;q=0.5";
+
 async fn fetch_url(url: &str) -> Result<(String, String), String> {
-    let client = client(UA)?;
-    let resp = client
-        .get(url)
-        .header(
-            reqwest::header::ACCEPT,
-            "text/html,text/plain,application/xhtml+xml,application/json;q=0.9,*/*;q=0.5",
-        )
-        .send()
-        .await
-        .map_err(|e| e.to_string())?;
-    let status = resp.status();
-    if !status.is_success() {
-        return Err(format!("HTTP {status} for {url}"));
+    fetch_with(url, |u| Box::pin(check_hop(u))).await
+}
+
+/// The future a hop check returns, boxed so that `fetch_with` can take the
+/// check as a closure: the tests substitute their own, because a mock server
+/// has to live on loopback, which the real check refuses.
+type HopFuture = std::pin::Pin<
+    Box<dyn std::future::Future<Output = Result<(String, SocketAddr), String>> + Send>,
+>;
+
+/// Fetch `url`, following redirects one hop at a time. Each hop goes through
+/// `check`, which names the host and the address to connect to.
+async fn fetch_with<F>(url: &str, check: F) -> Result<(String, String), String>
+where
+    F: Fn(Url) -> HopFuture,
+{
+    let mut target = url.to_string();
+    let mut hops = 0usize;
+    loop {
+        let parsed = Url::parse(&target).map_err(|e| format!("bad url {target}: {e}"))?;
+        let (host, addr) = check(parsed.clone()).await?;
+        let resp = hop_client(&host, addr)?
+            .get(parsed.clone())
+            .header(reqwest::header::ACCEPT, FETCH_ACCEPT)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        let status = resp.status();
+        if let Some(next) = redirect_target(&resp, &parsed)? {
+            hops += 1;
+            if hops > FETCH_MAX_HOPS {
+                return Err(format!("more than {FETCH_MAX_HOPS} redirects"));
+            }
+            target = next;
+            continue;
+        }
+        if !status.is_success() {
+            return Err(format!("HTTP {status} for {target}"));
+        }
+        return read_body(resp).await;
     }
+}
+
+/// The client for one hop: it follows no redirects on its own (the loop above
+/// does that, checking each target) and the hostname is pinned to the address
+/// that was checked, so a second lookup cannot answer differently.
+fn hop_client(host: &str, addr: SocketAddr) -> Result<reqwest::Client, String> {
+    builder(UA)
+        .redirect(reqwest::redirect::Policy::none())
+        .resolve_to_addrs(host, &[addr])
+        .build()
+        .map_err(|e| format!("build http client: {e}"))
+}
+
+/// Where a `301/302/303/307/308` points, if this response is one.
+fn redirect_target(resp: &reqwest::Response, base: &Url) -> Result<Option<String>, String> {
+    let status = resp.status();
+    if !matches!(status.as_u16(), 301 | 302 | 303 | 307 | 308) {
+        return Ok(None);
+    }
+    let location = resp
+        .headers()
+        .get(reqwest::header::LOCATION)
+        .ok_or_else(|| format!("HTTP {status} without a Location header"))?
+        .to_str()
+        .map_err(|_| format!("HTTP {status}: Location is not text"))?;
+    let next = base
+        .join(location)
+        .map_err(|e| format!("HTTP {status}: bad Location {location}: {e}"))?;
+    Ok(Some(next.to_string()))
+}
+
+/// Check one hop of a fetch and resolve it.
+///
+/// A name that resolves to anything but public addresses is refused as a whole,
+/// and the caller pins it to the returned address.
+async fn check_hop(url: Url) -> Result<(String, SocketAddr), String> {
+    let scheme = url.scheme();
+    if scheme != "http" && scheme != "https" {
+        return Err(format!("{url}: scheme {scheme} is not allowed"));
+    }
+    let host = url
+        .host_str()
+        .ok_or_else(|| format!("{url}: no host"))?
+        .to_string();
+    let port = url
+        .port_or_known_default()
+        .ok_or_else(|| format!("{url}: no port"))?;
+    // `host_str` keeps the brackets of an IPv6 literal.
+    let name = host
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_string();
+    let addrs: Vec<SocketAddr> = match name.parse::<IpAddr>() {
+        // An IP literal needs no lookup.
+        Ok(ip) => vec![SocketAddr::new(ip, port)],
+        Err(_) => tokio::net::lookup_host((name.as_str(), port))
+            .await
+            .map_err(|e| format!("cannot resolve {name}: {e}"))?
+            .collect(),
+    };
+    if let Some(bad) = addrs.iter().find(|a| !is_public_ip(a.ip())) {
+        return Err(format!(
+            "refusing {url}: {} is not a public address",
+            bad.ip()
+        ));
+    }
+    let addr = *addrs
+        .first()
+        .ok_or_else(|| format!("cannot resolve {name}: no addresses"))?;
+    Ok((name, addr))
+}
+
+/// Whether `web_fetch` may connect to this address. Only globally routable
+/// addresses are allowed: the machine itself (loopback), the LAN (private
+/// ranges), link-local — 169.254.169.254, the cloud metadata service — and the
+/// other reserved blocks are all refused. A fetched page can carry an
+/// instruction to fetch a second URL, so `web_fetch` must not become a way into
+/// the network the agent runs in.
+fn is_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            !(v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || a == 0
+                || (a == 100 && (64..=127).contains(&b)) // carrier-grade NAT
+                || (a == 192 && b == 0) // 192.0.0.0/24, 192.0.2.0/24
+                || (a == 198 && (b == 18 || b == 19 || b == 51)) // 198.18/15, 198.51.100/24
+                || (a == 203 && b == 0) // 203.0.113.0/24
+                || a >= 240) // 240.0.0.0/4, including the broadcast address
+        }
+        IpAddr::V6(v6) => {
+            // An IPv4-mapped address is an IPv4 address in disguise.
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_public_ip(IpAddr::V4(v4));
+            }
+            let [s0, s1, ..] = v6.segments();
+            !(v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || (s0 & 0xfe00) == 0xfc00 // fc00::/7 unique local
+                || (s0 & 0xffc0) == 0xfe80 // fe80::/10 link local
+                || (s0 == 0x2001 && s1 == 0x0db8)) // 2001:db8::/32 documentation
+        }
+    }
+}
+
+/// Read the body of a response, capped at [`MAX_BODY_BYTES`].
+async fn read_body(mut resp: reqwest::Response) -> Result<(String, String), String> {
     let ctype = resp
         .headers()
         .get(reqwest::header::CONTENT_TYPE)
@@ -574,7 +744,6 @@ async fn fetch_url(url: &str) -> Result<(String, String), String> {
         .unwrap_or("")
         .to_ascii_lowercase();
 
-    let mut resp = resp;
     let mut buf: Vec<u8> = Vec::new();
     while let Some(chunk) = resp.chunk().await.map_err(|e| e.to_string())? {
         if buf.len() + chunk.len() > MAX_BODY_BYTES {
@@ -1060,5 +1229,179 @@ mod tests {
         server.join().unwrap();
         assert!(out.contains("https://mock.example/g"), "{out}");
         assert!(out.contains("Google"), "{out}");
+    }
+
+    /// A failed Google search must not echo the API key: the key sits in the
+    /// request URL, and `reqwest`'s error text repeats that URL. The text ends
+    /// up in the journal and in the result the model sees.
+    #[test]
+    fn a_failed_google_search_never_shows_the_key() {
+        let _guard = SEARCH_ENV.lock().unwrap_or_else(|e| e.into_inner());
+        // A port nobody listens on: the connect fails before any HTTP happens.
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        std::env::set_var(
+            "THEGAN_GOOGLE_SEARCH_URL",
+            format!("http://127.0.0.1:{port}/v1"),
+        );
+        std::env::set_var("GOOGLE_SEARCH_API_KEY", "SECRET-GOOGLE-KEY");
+        std::env::set_var("GOOGLE_SEARCH_CX", "test-cx");
+        std::env::set_var("THEGAN_SEARCH_BACKENDS", "google");
+        let out = search(&json!({"query": "mock", "count": 2}));
+        std::env::remove_var("THEGAN_GOOGLE_SEARCH_URL");
+        std::env::remove_var("GOOGLE_SEARCH_API_KEY");
+        std::env::remove_var("GOOGLE_SEARCH_CX");
+        std::env::remove_var("THEGAN_SEARCH_BACKENDS");
+        assert!(!out.contains("SECRET-GOOGLE-KEY"), "key leaked: {out}");
+        assert!(out.contains("<google>"), "URL not scrubbed: {out}");
+    }
+
+    fn runtime() -> tokio::runtime::Runtime {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+    }
+
+    /// Serve the given full HTTP responses in order on one loopback listener and
+    /// return its address.
+    fn mock_server(responses: Vec<String>) -> SocketAddr {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            for response in responses {
+                let (mut sock, _) = listener.accept().unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = sock.read(&mut buf);
+                sock.write_all(response.as_bytes()).unwrap();
+            }
+        });
+        addr
+    }
+
+    fn http_response(status: &str, headers: &str, body: &str) -> String {
+        format!(
+            "HTTP/1.1 {status}\r\n{headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+    }
+
+    /// The check that lets a test reach its own mock server, which has to live
+    /// on loopback — the very thing the real check refuses.
+    fn loopback_check(url: Url) -> HopFuture {
+        let host = url.host_str().unwrap_or_default().to_string();
+        let port = url.port_or_known_default().unwrap();
+        Box::pin(async move {
+            let addr = SocketAddr::new(host.parse().unwrap(), port);
+            Ok((host, addr))
+        })
+    }
+
+    #[test]
+    fn refuses_non_public_addresses() {
+        for ip in [
+            "127.0.0.1",
+            "10.1.2.3",
+            "172.16.0.1",
+            "192.168.0.20",
+            "169.254.169.254", // cloud metadata
+            "100.64.0.1",
+            "0.0.0.0",
+            "224.0.0.1",
+            "255.255.255.255",
+            "192.0.2.1",
+            "198.18.0.1",
+            "198.51.100.7",
+            "203.0.113.9",
+            "240.0.0.1",
+            "::1",
+            "::",
+            "fc00::1",
+            "fe80::1",
+            "2001:db8::1",
+            "::ffff:127.0.0.1",
+            "::ffff:169.254.169.254",
+        ] {
+            let ip: IpAddr = ip.parse().unwrap();
+            assert!(!is_public_ip(ip), "{ip} must not be reachable");
+        }
+        for ip in [
+            "1.1.1.1",
+            "8.8.8.8",
+            "93.184.216.34",
+            "2606:4700:4700::1111",
+        ] {
+            let ip: IpAddr = ip.parse().unwrap();
+            assert!(is_public_ip(ip), "{ip} is a public address");
+        }
+    }
+
+    #[test]
+    fn refuses_internal_targets() {
+        let rt = runtime();
+        for url in [
+            "http://127.0.0.1:8080/admin",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://[::1]:9000/",
+            "http://[::ffff:169.254.169.254]/",
+            "http://192.168.0.1/",
+            "http://localhost/", // the name resolves to loopback
+            "file:///etc/passwd",
+        ] {
+            let parsed = Url::parse(url).unwrap();
+            let err = rt.block_on(check_hop(parsed)).expect_err(url);
+            assert!(
+                err.contains("refusing") || err.contains("not allowed"),
+                "{url}: {err}"
+            );
+        }
+        let parsed = Url::parse("http://1.1.1.1/").unwrap();
+        let (host, addr) = rt.block_on(check_hop(parsed)).expect("a public literal");
+        assert_eq!(host, "1.1.1.1");
+        assert_eq!(addr.port(), 80);
+    }
+
+    #[test]
+    fn follows_a_relative_redirect() {
+        let addr = mock_server(vec![
+            http_response("302 Found", "Location: /next\r\n", ""),
+            http_response("200 OK", "Content-Type: text/plain\r\n", "second hop"),
+        ]);
+        let start = format!("http://{addr}/start");
+        let rt = runtime();
+        let (ctype, body) = rt
+            .block_on(fetch_with(&start, loopback_check))
+            .expect("the redirect is followed");
+        assert_eq!(body, "second hop");
+        assert!(ctype.contains("text/plain"), "{ctype}");
+    }
+
+    #[test]
+    fn checks_a_redirect_target_before_connecting() {
+        let addr = mock_server(vec![http_response(
+            "302 Found",
+            "Location: http://169.254.169.254/latest/meta-data/\r\n",
+            "",
+        )]);
+        let start = format!("http://{addr}/start");
+        let mock = start.clone();
+        let rt = runtime();
+        let err = rt
+            .block_on(fetch_with(&start, move |url: Url| {
+                // Only the mock itself is let through; the redirect target goes
+                // through the real check, as it does in production.
+                if url.as_str() == mock {
+                    loopback_check(url)
+                } else {
+                    Box::pin(check_hop(url))
+                }
+            }))
+            .expect_err("the metadata address must be refused");
+        assert!(err.contains("169.254.169.254"), "{err}");
+        assert!(err.contains("not a public address"), "{err}");
     }
 }

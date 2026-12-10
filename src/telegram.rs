@@ -411,6 +411,16 @@ fn api_client() -> reqwest::Client {
         .unwrap_or_else(|_| reqwest::Client::new())
 }
 
+/// Render a `reqwest` failure with the request URL scrubbed.
+///
+/// `reqwest::Error`'s `Display` appends the URL it was made for, and every
+/// Telegram URL carries the bot token in its path (`/bot<token>/…`). That text
+/// reaches the journal and chat replies, so it must never be formatted raw —
+/// the same `replace` [`tg_post`] and `send_file_with` already apply.
+fn tg_err(e: &reqwest::Error, url: &str) -> String {
+    e.to_string().replace(url, "<telegram>")
+}
+
 /// Base URL for downloading a file by its `file_path` (Bot API `getFile`).
 /// Fetch one attachment and build the user turn for it. Images become
 /// multimodal content (when `THEGAN_VISION` is on); everything else — and any
@@ -481,11 +491,11 @@ async fn download_attachment(
         .json(&json!({ "file_id": media.file_id }))
         .send()
         .await
-        .map_err(|e| format!("getFile: {e}"))?;
+        .map_err(|e| format!("getFile: {}", tg_err(&e, &url)))?;
     let v: serde_json::Value = resp
         .json()
         .await
-        .map_err(|e| format!("getFile: bad reply: {e}"))?;
+        .map_err(|e| format!("getFile: bad reply: {}", tg_err(&e, &url)))?;
     if v["ok"].as_bool() != Some(true) {
         return Err(format!(
             "getFile: {}",
@@ -502,13 +512,17 @@ async fn download_attachment(
         .get(&file_url)
         .send()
         .await
-        .map_err(|e| format!("download: {e}"))?
+        .map_err(|e| format!("download: {}", tg_err(&e, &file_url)))?
         .error_for_status()
-        .map_err(|e| format!("download: {e}"))?;
+        .map_err(|e| format!("download: {}", tg_err(&e, &file_url)))?;
     // Hard cap on the actual body: the declared file_size can be 0 (unknown)
     // or wrong, and an unbounded .bytes() would buffer whatever arrives.
     let mut bytes: Vec<u8> = Vec::new();
-    while let Some(chunk) = resp.chunk().await.map_err(|e| format!("download: {e}"))? {
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("download: {}", tg_err(&e, &file_url)))?
+    {
         if bytes.len() + chunk.len() > cfg.max_upload_bytes as usize {
             return Err(format!(
                 "Datei überschreitet das Limit von {} MB",
@@ -2013,8 +2027,8 @@ async fn last_update_id(client: &reqwest::Client, cfg: &Config) -> Result<Option
         .timeout(Duration::from_secs(15))
         .send()
         .await
-        .map_err(|e| e.to_string())?;
-    let updates: Updates = resp.json().await.map_err(|e| e.to_string())?;
+        .map_err(|e| tg_err(&e, &url))?;
+    let updates: Updates = resp.json().await.map_err(|e| tg_err(&e, &url))?;
     Ok(updates.result.last().map(|u| u.update_id))
 }
 
@@ -2039,7 +2053,7 @@ async fn send_chat_action(
         .json(&json!({ "chat_id": chat_id, "action": "typing" }))
         .send()
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| tg_err(&e, &url))?;
     Ok(())
 }
 
@@ -2351,7 +2365,7 @@ async fn tg_post(
             Err(e) => {
                 // reqwest includes the request URL in its error text, and the
                 // Telegram URL carries the bot token. Keep it out of the journal.
-                last_err = e.to_string().replace(url, "<telegram>");
+                last_err = tg_err(&e, url);
                 if attempt < ATTEMPTS {
                     let wait = attempt as u64;
                     crate::info!(
@@ -2558,7 +2572,7 @@ async fn send_file_with(
             }
             Err(e) => {
                 // The URL carries the bot token; keep it out of the journal.
-                last_err = e.to_string().replace(url, "<telegram>");
+                last_err = tg_err(&e, url);
                 (true, attempt as u64)
             }
         };
@@ -3299,6 +3313,48 @@ mod tests {
             .collect();
         assert_eq!(saved.len(), 1);
         assert_eq!(std::fs::read(&saved[0]).unwrap(), bytes);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The bot token sits in the URL, and `reqwest`'s error text repeats that
+    /// URL. An attachment that cannot be fetched must not put the token into
+    /// the journal or into the chat reply that reports the failure.
+    #[tokio::test]
+    async fn a_failed_download_never_shows_the_bot_token() {
+        // A port nobody listens on: the connect fails before any HTTP happens.
+        let port = std::net::TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let dir = std::env::temp_dir().join(format!("thegan-redact-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut cfg = test_config(dir.clone());
+        cfg.telegram_token = "123456:SECRET-BOT-TOKEN".into();
+        let base = format!("http://127.0.0.1:{port}");
+        let media = MediaRef {
+            file_id: "f1".into(),
+            name: None,
+            mime: None,
+            size: 1,
+            kind: MediaKind::File,
+        };
+
+        // Premise: the raw reqwest error really does carry the URL.
+        let url = format!("{base}/bot{}/getFile", cfg.telegram_token);
+        let raw = api_client()
+            .post(&url)
+            .send()
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(raw.contains(&cfg.telegram_token), "no URL in {raw}");
+
+        let err = download_attachment(&api_client(), &cfg, &base, &media)
+            .await
+            .unwrap_err();
+        assert!(!err.contains("SECRET-BOT-TOKEN"), "token leaked: {err}");
+        assert!(err.contains("<telegram>"), "URL not scrubbed: {err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
