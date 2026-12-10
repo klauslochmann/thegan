@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="960" height="540" viewBox="0 0 960 540" role="img" aria-labelledby="title desc">
-<title id="title">Thegan on an OpenWrt router</title>
-<desc id="desc">A Telegram request runs one shell tool call on the router and returns ROUTER-OK with the turn cost. Reconstructed from a real run.</desc>
+<title id="title">Thegan on a Raspberry Pi</title>
+<desc id="desc">A Telegram question about the system state runs three shell tool calls on the Pi and returns a health summary with the turn cost. Reconstructed from a real run.</desc>
 <style>
   .body { font: 22px 'DejaVu Sans Mono', monospace; fill: #e2e8f6; }
   .small { font: 17px 'DejaVu Sans Mono', monospace; fill: #8b9bbb; }
@@ -19,7 +19,7 @@
 <rect x="24" y="22" width="912" height="496" rx="18" fill="#0c111e" stroke="#263352" stroke-width="2"/>
 <path d="M24 72 H936 V40 Q936 22 918 22 H42 Q24 22 24 40 Z" fill="#12192c"/>
 <circle cx="54" cy="47" r="6" fill="#ff5f56"/><circle cx="79" cy="47" r="6" fill="#ffbd2e"/><circle cx="104" cy="47" r="6" fill="#27c93f"/>
-<text x="142" y="54" class="title">Telegram · your private Thegan chat</text><text x="48" y="112" class="tiny">OpenWrt router · aarch64 · 2.2 MB static binary</text><rect x="350" y="132" width="560" height="62" rx="14" fill="#203f69"/>
-<text x="368" y="172" class="body" fill="#eff5ff">Run uname -n on the router.</text><g class="step s1"><text x="56" y="244" class="small" fill="#7c9cff">thegan</text><text x="128" y="244" class="small">is working …</text></g><g class="step s2"><rect x="52" y="258" width="858" height="52" rx="14" fill="#12192b" stroke="#2d3d62" stroke-width="2"/>
-<text x="70" y="292" class="small" fill="#ffbe6e">⚙  bash  ·  uname -n</text></g><g class="step s3"><rect x="52" y="332" width="858" height="58" rx="14" fill="#0f232b" stroke="#255c58" stroke-width="2"/>
-<text x="70" y="370" class="body" fill="#4ee0c0">ROUTER-OK — hostname: OpenWrt</text></g><g class="step s4"><text x="58" y="436" class="small">openrouter · deepseek/deepseek-v4.1-flash</text><text x="58" y="461" class="small">host OpenWrt · 1.8 s · 1 tool call</text><text x="58" y="486" class="small" fill="#4ee0c0">turn cost  $0.002646</text></g><text x="48" y="515" class="tiny">reconstructed from a real end-to-end run</text></svg>
+<text x="142" y="54" class="title">Telegram · your private Thegan chat</text><text x="48" y="112" class="tiny">Raspberry Pi · armv7 · 2.2 MB static binary</text><rect x="350" y="124" width="560" height="60" rx="14" fill="#203f69"/>
+<text x="368" y="164" class="body" fill="#eff5ff">How is the state of the system?</text><g class="step s1"><text x="56" y="226" class="small" fill="#7c9cff">thegan</text><text x="128" y="226" class="small">is working …</text></g><g class="step s2"><rect x="52" y="236" width="858" height="50" rx="14" fill="#12192b" stroke="#2d3d62" stroke-width="2"/>
+<text x="70" y="270" class="small" fill="#ffbe6e">⚙  bash  ·  uptime; free -h; df -h</text></g><g class="step s3"><rect x="52" y="306" width="858" height="110" rx="14" fill="#0f232b" stroke="#255c58" stroke-width="2"/>
+<text x="70" y="340" class="body" fill="#4ee0c0">System looks healthy — Raspberry Pi, armv7</text><text x="70" y="370" class="body" fill="#4ee0c0">load 0.12 · 94% idle · 43.5 °C · 740 MiB free</text><text x="70" y="400" class="body" fill="#4ee0c0">0 failed units — nothing needs attention</text></g><g class="step s4"><text x="58" y="449" class="small">openrouter · deepseek/deepseek-v4.1-flash</text><text x="58" y="473" class="small">host raspberrypi · 4.0 s · 3 tool calls</text><text x="58" y="497" class="small" fill="#4ee0c0">turn cost  $0.001257</text></g><text x="48" y="515" class="tiny">reconstructed from a real end-to-end run</text></svg>

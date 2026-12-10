@@ -126,8 +126,12 @@ pub fn take_proposed(dir: &Path) -> Result<String, String> {
 }
 
 /// A curation finished: the taken proposals are folded in, discard them.
-pub fn finish_taken(dir: &Path) {
-    let _ = fs::remove_file(taken_path(dir));
+pub fn finish_taken(dir: &Path) -> Result<(), String> {
+    match fs::remove_file(taken_path(dir)) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 /// A curation failed: put the taken proposals back for the next run.
@@ -143,18 +147,46 @@ pub fn restore_taken(dir: &Path) -> Result<(), String> {
             .open(proposed_path(dir))
             .map_err(|e| e.to_string())?;
         f.write_all(taken.as_bytes()).map_err(|e| e.to_string())?;
-        let _ = fs::remove_file(taken_path(dir));
+        if let Err(e) = fs::remove_file(taken_path(dir)) {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                crate::error!("memory: could not clear the taken proposals: {e}");
+            }
+        }
         Ok(())
     })
 }
 
 /// Current time as RFC 3339 UTC, computed without any date dependency.
 pub fn now_ts() -> String {
-    let secs = std::time::SystemTime::now()
+    format_ts(now_epoch_secs())
+}
+
+/// Seconds since the Unix epoch.
+pub fn now_epoch_secs() -> i64 {
+    std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
-        .unwrap_or(0) as i64;
+        .unwrap_or(0) as i64
+}
+
+/// Format an epoch timestamp as RFC 3339 UTC.
+pub fn ts_for_epoch(secs: i64) -> String {
     format_ts(secs)
+}
+
+/// The date the curated profile was last written, as `YYYY-MM-DD`, for the
+/// `[memory/core] as of …` header. A profile written three weeks ago is a
+/// different claim than one written this morning, and the model cannot see the
+/// difference on its own. Falls back to today when the file is missing or its
+/// time cannot be read.
+pub fn core_as_of(dir: &Path) -> String {
+    let secs = fs::metadata(core_path(dir))
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or_else(now_epoch_secs);
+    ts_for_epoch(secs).chars().take(10).collect()
 }
 
 /// Format seconds since the Unix epoch as `YYYY-MM-DDThh:mm:ssZ`.
@@ -200,7 +232,15 @@ pub fn normalize(s: &str) -> String {
 
 /// Read the curated core profile; empty string if it does not exist yet.
 pub fn read_core(dir: &Path) -> String {
-    fs::read_to_string(core_path(dir)).unwrap_or_default()
+    match fs::read_to_string(core_path(dir)) {
+        Ok(text) => text,
+        Err(e) => {
+            if e.kind() != std::io::ErrorKind::NotFound {
+                crate::error!("memory: could not read the core profile: {e}");
+            }
+            String::new()
+        }
+    }
 }
 
 /// Replace the core profile atomically (write a temp file, then rename).

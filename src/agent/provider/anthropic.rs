@@ -8,19 +8,24 @@
 //! - streaming uses typed events (`content_block_delta`, `message_delta`, …).
 
 use serde_json::{json, Value};
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use super::{env_str, env_u64, Backend, Content, Message, Part, StreamState, Usage};
+use super::{
+    endpoint, grown_max_tokens, max_tokens, Backend, Content, Message, Part, StreamState, Usage,
+    ANTHROPIC_URL_ENV,
+};
 
 const ANTHROPIC_URL: &str = "https://api.anthropic.com/v1/messages";
 const ANTHROPIC_VERSION: &str = "2023-06-01";
-/// Anthropic requires `max_tokens`. Override with `THEGAN_MAX_TOKENS`.
-const DEFAULT_MAX_TOKENS: u64 = 4096;
 
 pub(crate) struct Anthropic {
     key: String,
     model: String,
     url: String,
-    max_tokens: u64,
+    /// Anthropic requires `max_tokens`, and reasoning tokens count against it,
+    /// so the ceiling is generous (`THEGAN_MAX_TOKENS`). `0` means a provider
+    /// refused it and the request goes without one.
+    max_tokens: AtomicU64,
 }
 
 impl Anthropic {
@@ -28,8 +33,8 @@ impl Anthropic {
         Self {
             key: key.into(),
             model: model.into(),
-            url: env_str("THEGAN_ANTHROPIC_URL", ANTHROPIC_URL),
-            max_tokens: env_u64("THEGAN_MAX_TOKENS", DEFAULT_MAX_TOKENS),
+            url: endpoint(ANTHROPIC_URL_ENV, ANTHROPIC_URL),
+            max_tokens: AtomicU64::new(max_tokens()),
         }
     }
 }
@@ -78,6 +83,10 @@ impl Backend for Anthropic {
         "anthropic"
     }
 
+    fn header_names(&self) -> Vec<&'static str> {
+        vec!["x-api-key", "anthropic-version"]
+    }
+
     fn url(&self, _stream: bool) -> String {
         self.url.clone()
     }
@@ -85,6 +94,23 @@ impl Backend for Anthropic {
     fn auth(&self, rb: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
         rb.header("x-api-key", &self.key)
             .header("anthropic-version", ANTHROPIC_VERSION)
+    }
+
+    fn grow_output_limit(&self) -> bool {
+        let current = self.max_tokens.load(Ordering::Relaxed);
+        if current == 0 {
+            return false;
+        }
+        let next = grown_max_tokens(current);
+        if next <= current {
+            return false;
+        }
+        self.max_tokens.store(next, Ordering::Relaxed);
+        true
+    }
+
+    fn refuse_output_cap(&self) {
+        self.max_tokens.store(0, Ordering::Relaxed);
     }
 
     fn body(&self, messages: &[Message], tools: &[Value], stream: bool) -> Value {
@@ -134,8 +160,16 @@ impl Backend for Anthropic {
                     }
                     if let Some(calls) = &m.tool_calls {
                         for tc in calls {
-                            let input: Value = serde_json::from_str(&tc.function.arguments)
-                                .unwrap_or_else(|_| json!({}));
+                            let input: Value = match serde_json::from_str(&tc.function.arguments) {
+                                Ok(v) => v,
+                                Err(e) => {
+                                    crate::error!(
+                                        "anthropic: tool call {} has invalid JSON arguments: {e}",
+                                        tc.function.name
+                                    );
+                                    json!({})
+                                }
+                            };
                             blocks.push(json!({
                                 "type": "tool_use",
                                 "id": tc.id,
@@ -158,9 +192,14 @@ impl Backend for Anthropic {
 
         let mut body = json!({
             "model": self.model,
-            "max_tokens": self.max_tokens,
             "messages": out,
         });
+        // Anthropic requires `max_tokens`; `0` only after a provider refused the
+        // explicit ceiling, and then the request goes without one.
+        let ceiling = self.max_tokens.load(Ordering::Relaxed);
+        if ceiling > 0 {
+            body["max_tokens"] = json!(ceiling);
+        }
         if !system.is_empty() {
             body["system"] = json!(system);
         }
@@ -218,6 +257,7 @@ impl Backend for Anthropic {
                 Some(tool_calls)
             },
             tool_call_id: None,
+            reasoning_content: None,
         };
         Ok((message, usage_from(&v)))
     }

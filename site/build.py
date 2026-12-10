@@ -95,10 +95,10 @@ article pre{background:#05070d;border:1px solid var(--line);border-radius:12px;p
 NAV = f"""<header class="nav"><div class="wrap"><a class="brand" href="/" aria-label="Thegan home"><svg width="30" height="30" viewBox="0 0 64 64" aria-hidden="true"><defs><linearGradient id="bmg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#7c9cff"/><stop offset="1" stop-color="#4ee0c0"/></linearGradient></defs><rect width="64" height="64" rx="15" fill="#0d1220"/><rect x="1.5" y="1.5" width="61" height="61" rx="13.5" fill="none" stroke="url(#bmg)" stroke-width="3"/><path d="M18 20h28M32 20v26" stroke="url(#bmg)" stroke-width="7" stroke-linecap="round" fill="none"/></svg>thegan</a>
 <nav aria-label="Main"><a href="/#features">Features</a><a href="/#providers">Providers</a><a class="keep" href="/#install">Install</a><a class="keep" href="/docs.html">Docs</a><a href="/memory.html">Memory</a><a href="/case.html">Case</a><a class="gh" href="{REPO}" rel="noopener">GitHub ↗</a></nav></div></header>"""
 
-FOOT = f"""<footer><div class="wrap"><div><b style="color:var(--fg)">thegan</b> — a minimal, Telegram-only AI agent in Rust.<br>Dual-licensed MIT OR Apache-2.0 · © Klaus Lochmann</div>
+FOOT = f"""<footer><div class="wrap"><div><b style="color:var(--fg)">thegan</b> — a minimal AI agent in Rust with a local CLI and Telegram interface.<br>Dual-licensed MIT OR Apache-2.0 · © Klaus Lochmann</div>
 <div><a href="/">Home</a><a href="/docs.html">Docs</a><a href="/memory.html">Memory design</a><a href="/case.html">Router case</a><a href="{REPO}" rel="noopener">Source</a><a href="{REPO}/issues" rel="noopener">Issues</a></div></div></footer>"""
 
-JS = r'''<script>document.querySelectorAll("pre.cp,article pre").forEach(function(p){var w=document.createElement("div");w.className="cpw";p.parentNode.insertBefore(w,p);w.appendChild(p);var b=document.createElement("button");b.type="button";b.className="cpb";b.textContent="Copy";b.setAttribute("aria-label","Copy to clipboard");b.onclick=function(){var t=p.innerText.replace(/\s+$/,"");var d=function(){b.textContent="Copied ✓";b.classList.add("ok");setTimeout(function(){b.textContent="Copy";b.classList.remove("ok")},1800)};if(navigator.clipboard&&window.isSecureContext){navigator.clipboard.writeText(t).then(d)}else{var a=document.createElement("textarea");a.value=t;document.body.appendChild(a);a.select();document.execCommand("copy");a.remove();d()}};w.appendChild(b)});</script>'''
+JS = r'''<script>document.querySelectorAll("pre.cp,article pre").forEach(function(p){var w=document.createElement("div");w.className="cpw";p.parentNode.insertBefore(w,p);w.appendChild(p);var b=document.createElement("button");b.type="button";b.className="cpb";b.textContent="Copy";b.setAttribute("aria-label","Copy to clipboard");b.onclick=function(){var t=p.innerText.replace(/\s+$/,"");var done=function(){b.textContent="Copied ✓";b.classList.add("ok");setTimeout(function(){b.textContent="Copy";b.classList.remove("ok")},1800)};var failed=function(){b.textContent="Copy failed";setTimeout(function(){b.textContent="Copy"},1800)};var fallback=function(){var a=document.createElement("textarea");a.value=t;document.body.appendChild(a);a.select();var ok=false;try{ok=document.execCommand("copy")}catch(e){ok=false}a.remove();if(ok){done()}else{failed()}};if(navigator.clipboard&&window.isSecureContext){navigator.clipboard.writeText(t).then(done,fallback)}else{fallback()}};w.appendChild(b)});</script>'''
 
 def head(title, desc, path, extra="", og_type="website"):
     url = BASE + path
@@ -118,7 +118,7 @@ def head(title, desc, path, extra="", og_type="website"):
 <meta property="og:url" content="{url}"><meta property="og:locale" content="en_US">
 <meta property="og:image" content="{BASE}/og.png"><meta property="og:image:type" content="image/png">
 <meta property="og:image:width" content="1200"><meta property="og:image:height" content="630">
-<meta property="og:image:alt" content="Thegan — a minimal Telegram-only agent in Rust">
+<meta property="og:image:alt" content="Thegan — a minimal CLI and Telegram agent in Rust">
 <meta name="twitter:card" content="summary_large_image"><meta name="twitter:title" content="{html.escape(title)}">
 <meta name="twitter:description" content="{html.escape(desc)}"><meta name="twitter:image" content="{BASE}/og.png">
 <style>{CSS}</style>{extra}</head><body><a class="skip" href="#main">Skip to content</a>{NAV}"""
@@ -127,18 +127,19 @@ import json
 def ld(obj): return '<script type="application/ld+json">'+json.dumps(obj,ensure_ascii=False)+'</script>'
 
 FAQ = [
- ("What is Thegan?","Thegan is a minimal AI agent written in Rust that you talk to exclusively through Telegram. It has its own agent loop, nine built-in tools (bash, read, write, edit, grep, memory, web_search, web_fetch, spawn), small file-based memory and talks to OpenAI, Anthropic, Google or any model OpenRouter offers. The release binary is under 2 MB on ARM."),
- ("Does Thegan run on a Raspberry Pi?","Yes — that is what it is built for. Thegan ships a static 1.9 MB ARMv7 binary for 32-bit Raspberry Pi OS and an arm64 build for 64-bit systems. On a Raspberry Pi 3 Model B it uses about 2 MB of RAM at idle. Install it with: curl -fsSL https://thegan.klauslochmann.com/install.sh | sh"),
+ ("What is Thegan?","Thegan is a minimal AI agent written in Rust that you talk to through a local CLI or Telegram. It is, in effect, a Rust reimplementation of the Pi agent: the same turn loop, the same system-prompt structure and the same eleven built-in tools (bash, read, write, edit, grep, list, memory, web_search, web_fetch, send_file, spawn) — but small enough for a Raspberry Pi. It has small file-based memory and talks to OpenAI, Anthropic, Google or any model OpenRouter offers. The release binary is about 2.2 MB on ARM."),
+ ("Does Thegan run on a Raspberry Pi?","Yes — that is what it is built for. Thegan ships a static 2.2 MB ARMv7 binary for 32-bit Raspberry Pi OS and an arm64 build for 64-bit systems. On a Raspberry Pi 3 Model B it uses about 2 MB of RAM at idle. Install it with: curl -fsSL https://thegan.klauslochmann.com/install.sh | sh"),
  ("Which Raspberry Pi models are supported?","Any Pi that runs Raspberry Pi OS or another Linux with systemd: Pi 2, 3, 4, 5, Zero 2 W and Pi 400. 32-bit systems use the ARMv7 build, 64-bit systems the arm64 build. The installer picks the right one automatically. The Pi Zero (ARMv6) and Pi 1 are not covered by the prebuilt binaries."),
  ("Does Thegan run on Windows?","Yes \u2014 there is a prebuilt x86_64 Windows binary. Install it in PowerShell with: irm https://thegan.klauslochmann.com/install.ps1 | iex. There is no systemd on Windows, so background jobs run through Task Scheduler, and the shell tool uses cmd.exe."),
  ("Why the name Thegan?","Thegan is the Old High German word for a retainer or sworn servant — a small, loyal helper. That is exactly the role the agent is designed for."),
- ("Which language models can Thegan use?","Thegan speaks to four vendors — OpenRouter (the default), OpenAI, Anthropic and Google. Pick one with THEGAN_PROVIDER and set that vendor's API key; the model is chosen with THEGAN_MODEL. Tool calling, streaming and the status footer work the same for all four. The default is deepseek/deepseek-v4.1-flash via OpenRouter, and a cheaper utility model produces the live status summaries."),
+ ("Which language models can Thegan use?","Thegan speaks to four vendors — OpenRouter (the default), OpenAI, Anthropic and Google. Pick one with THEGAN_PROVIDER and set that vendor's API key; the model is chosen with THEGAN_MODEL. Tool calling and the status footer work the same for all four; provider responses are streamed internally. The default is deepseek/deepseek-v4.1-flash via OpenRouter, and a cheaper utility model produces the live status summaries."),
+ ("Can it send me files?","Yes. Ask for a file and the agent calls its send_file tool: document (default) sends the file as-is, photo renders a jpg/png inline. The upload is real multipart/form-data to sendDocument or sendPhoto, retried on 429/5xx, capped at THEGAN_MAX_SEND_MB (default 20 MB) with its own 240-second timeout. It posts to THEGAN_CHAT (or THEGAN_SEND_CHAT if you want files somewhere else). In the local CLI there is no chat, so the tool is not offered and the answer stays a path."),
  ("Can I send it photos and files?","Yes. Send a photo, document, voice note, audio, video or sticker and Thegan downloads it with getFile, saves it under THEGAN_UPLOAD_DIR, and adds the saved path to the prompt so the agent can open it with its tools. Images are additionally inlined as vision content, so a vision-capable model sees them directly; set THEGAN_VISION=off to send only the path. If a model rejects image input, the turn is retried once without the image."),
  ("Can Thegan search the web?","Yes \u2014 web_search finds pages and web_fetch reads one. Search runs the backends in the order you set with THEGAN_SEARCH_BACKENDS (default tavily,google,searxng,duckduckgo,wikipedia) and returns the first that has results: Tavily with TAVILY_API_KEY, Google Programmable Search with GOOGLE_SEARCH_API_KEY + GOOGLE_SEARCH_CX, a self-hosted SearxNG via THEGAN_SEARCH_URL, or the keyless DuckDuckGo Instant Answer and Wikipedia APIs. It works with no key at all, and gets a real search index once you add Tavily, Google or a SearxNG."),
  ("Is Thegan safe to run on my server?","Only the single Telegram chat configured in THEGAN_CHAT may talk to the bot, and stale messages are dropped. Tools run without a permission layer, so you should run it on a machine you trust and never expose it. The system prompt makes the agent ask for confirmation before it changes any state."),
  ("How does Thegan remember things?","Memory is two plain files: a small curated profile (core.md) that is injected into every turn, and an append-only searchable log (log.jsonl). Facts are distilled on compaction, on /new and on shutdown. There is no database and no vector store."),
- ("Does Thegan have a scheduler or sub-agents?","No sub-agents, by design — but long-running processes are supported. Recurring work is delegated to systemd: timers call the binary in one-shot mode with thegan --once \"<prompt>\". Work that is meant to outlive a single turn inside the chat — a build, a benchmark, a big download — uses the spawn tool (start/list/stop), which starts a detached long-running process, returns at once and logs the job under <memory dir>/jobs/. The service notices when it finishes, so no polling is needed."),
- ("What does it cost to run?","The binary itself is free and open source. You pay only for the model usage of the provider you pick — and Thegan gives full cost transparency: every LLM call is reported in your Telegram chat. Each reply ends with a status footer showing the turn's cost (including the live status summaries), and background work — one-shot jobs, memory distillation and curation — posts its own usage line with tokens and cost. Exact for OpenRouter, which reports it, and derived from your configured prices for the others; a call the provider did not price shows n/a (nothing ran) or unknown rather than looking free."),
+ ("Does Thegan have a scheduler or sub-agents?","No sub-agents, by design — but long-running processes are supported. Recurring work can be a systemd timer or cron job that pipes a prompt into the local CLI (printf ... | thegan); the CLI never posts into Telegram. Work that is meant to outlive a single turn inside the chat — a build, a benchmark, a big download — uses the spawn tool (start/list/stop), which starts a detached long-running process, returns at once and logs the job under <memory dir>/jobs/. The service notices when it finishes, so no polling is needed."),
+ ("What does it cost to run?","The binary itself is free and open source. You pay only for the model usage of the provider you pick — and Thegan gives full cost transparency: every LLM call is reported in your Telegram chat. Each reply ends with a status footer showing the turn's cost (including the live status summaries), and background work — memory distillation and curation — posts its own usage line with tokens and cost. Exact for OpenRouter, which reports it, and derived from your configured prices for the others; a call the provider did not price shows n/a (nothing ran) or unknown rather than looking free."),
  ("How do I find my Telegram chat id?","Message @userinfobot in Telegram — it replies with your numeric user id, which is what THEGAN_CHAT expects for a private chat. Put it in ~/.config/thegan/env next to the bot token and the provider key. The installer writes an env template with this hint included."),
  ("What license is Thegan under?","Thegan is dual-licensed under MIT or Apache-2.0, at your option."),
 ]
@@ -146,7 +147,7 @@ FAQ = [
 def home():
     sw = {"@context":"https://schema.org","@type":"SoftwareApplication","name":"Thegan",
       "alternateName":"thegan","applicationCategory":"DeveloperApplication","operatingSystem":"Linux (Raspberry Pi OS, ARMv7, arm64, x86_64), macOS, Windows (x86_64)",
-      "description":"An AI agent built for the Raspberry Pi: one static binary, about 2 MB RAM at idle, Telegram as the interface, file-based memory, OpenAI, Anthropic, Google or OpenRouter models.",
+      "description":"An AI agent built for the Raspberry Pi: one static binary, about 2 MB RAM at idle, a local CLI and Telegram interface, file-based memory, OpenAI, Anthropic, Google or OpenRouter models.",
       "url":BASE+"/","downloadUrl":REPO,"codeRepository":REPO,"programmingLanguage":"Rust",
       "license":"https://opensource.org/licenses/MIT","isAccessibleForFree":True,
       "offers":{"@type":"Offer","price":"0","priceCurrency":"USD"},
@@ -155,37 +156,37 @@ def home():
     site = {"@context":"https://schema.org","@type":"WebSite","name":"Thegan","url":BASE+"/","inLanguage":"en"}
     faq = {"@context":"https://schema.org","@type":"FAQPage","mainEntity":[{"@type":"Question","name":q,"acceptedAnswer":{"@type":"Answer","text":a}} for q,a in FAQ]}
     faq_html = "".join(f"<details><summary>{html.escape(q)}</summary><p>{html.escape(a)}</p></details>" for q,a in FAQ)
-    h = head("Thegan — the AI agent built for Raspberry Pi (Telegram, Rust, 2 MB RAM)",
-      "Thegan is an open-source AI agent built for the Raspberry Pi: one static 1.9 MB binary, about 2 MB RAM at idle, Telegram as the interface. Install with one command, even on a Pi 3.",
+    h = head("Thegan — the AI agent built for Raspberry Pi (CLI, Telegram, Rust, 2 MB RAM)",
+      "Thegan is an open-source AI agent built for the Raspberry Pi: one static 2.2 MB binary, about 2 MB RAM at idle, a local CLI and Telegram interface. Install with one command, even on a Pi 3.",
       "/", ld(sw)+ld(site)+ld(faq))
     return h + f"""
 <main id="main">
 <div class="hero"><div class="wrap">
 <span class="pill"><b>Built for Raspberry Pi</b> · Rust · v{VERSION} · MIT OR Apache-2.0</span>
 <h1>Your AI agent.<br><em>On your Raspberry Pi.</em></h1>
-<p class="lead">Thegan is a self-hosted AI agent you control through Telegram: one static Rust binary, about 2&nbsp;MB of RAM at idle, no Docker, no database and no inbound ports.</p>
+<p class="lead">Thegan is a self-hosted AI agent you control through a local CLI or Telegram: one static Rust binary, about 2&nbsp;MB of RAM at idle, no Docker, no database and no inbound ports — in effect, a Rust reimplementation of the <a href="https://github.com/earendil-works/pi" rel="noopener">Pi agent</a>.</p>
 <div class="term" style="max-width:640px;margin:0 auto 26px"><pre class="cp">curl -fsSL https://thegan.klauslochmann.com/<wbr><span style="white-space:nowrap">install.sh | sh</span></pre></div>
 <div class="cta"><a class="btn p" href="#install">Install Thegan</a><a class="btn" href="#raspberry-pi">Why Raspberry Pi</a><a class="btn" href="{REPO}" rel="noopener">View on GitHub ↗</a></div>
 <div class="stats">
-<div class="stat"><b>1.9 MB</b><span>static ARMv7 binary</span></div>
+<div class="stat"><b>2.2 MB</b><span>static ARMv7 binary</span></div>
 <div class="stat"><b>~2 MB</b><span>RAM at idle (Pi 3)</span></div>
 <div class="stat"><b>0</b><span>runtimes or databases</span></div>
 <div class="stat"><b>6</b><span>platforms prebuilt</span></div></div>
 </div></div>
 
 <section class="alt" aria-labelledby="use-cases"><div class="wrap"><h2 id="use-cases">A private assistant for real tasks</h2>
-<p class="sub">Ask from Telegram. Thegan can inspect your machine, read files and search the web, while asking before it changes anything.</p>
+<p class="sub">Ask from the local CLI or Telegram. Thegan can inspect your machine, read files and search the web, while asking before it changes anything.</p>
 <div class="grid">
 <article class="card"><div class="ico">🖥️</div><h3>Diagnose your server</h3><p>“Why did the backup fail?” Thegan reads logs, checks disk space and explains what happened before suggesting a repair.</p></article>
 <article class="card"><div class="ico">📎</div><h3>Send it a file</h3><p>Send a PDF, photo, voice note or log file in Telegram and ask for a summary or the important problems.</p></article>
-<article class="card"><div class="ico">⏱️</div><h3>Run checks on schedule</h3><p>Use ordinary systemd timers for recurring checks and receive the result in your private Telegram chat.</p></article>
+<article class="card"><div class="ico">⏱️</div><h3>Run checks on schedule</h3><p>Use ordinary systemd timers or cron for recurring checks. Pipe a prompt into the local CLI; the Telegram service reports only what belongs in the chat.</p></article>
 </div></div></section>
 
 <section aria-labelledby="demo"><div class="wrap two">
 <div><h2 id="demo">Chat in. Work done.</h2>
-<p class="sub" style="margin-bottom:0">Message your own server like a colleague. Thegan streams its answer into the Telegram message as it is written, shows a live plain-language status while tools run, and ends every turn with the exact cost.</p>
-<ul class="chk"><li><b>Streaming replies</b> edited into one message, Markdown converted to Telegram HTML.</li><li><b>Live status</b> from a cheap utility model while tools are running.</li><li><b>Never blocked</b> — <code>/stop</code> works even mid-turn; extra messages are queued.</li><li><b>Full cost transparency</b> — background model calls (status summaries, memory distillation, one-shot jobs) are reported in the chat too.</li></ul></div>
-<figure style="margin:0"><img src="/assets/demo.svg" width="960" height="540" alt="Thegan answering a Telegram request on an OpenWrt router, with a shell tool call and its cost" style="display:block;width:100%;height:auto;border:1px solid var(--line);border-radius:16px;background:#05070d"><figcaption style="margin-top:10px;color:var(--mut);font-size:14px">Reconstructed from a real OpenWrt run: one shell call, 1.8 s, $0.002646. The terminal presentation is rendered, not a phone recording.</figcaption></figure></div></section>
+<p class="sub" style="margin-bottom:0">Message your own server like a colleague. Thegan shows a live plain-language status while tools run, then posts the finished answer and the exact cost.</p>
+<ul class="chk"><li><b>One evolving message</b> — a live status while working, then the complete answer with Markdown converted to Telegram HTML.</li><li><b>Live status</b> from a cheap utility model while tools are running.</li><li><b>Never blocked</b> — <code>/stop</code> works even mid-turn; extra messages are queued.</li><li><b>Full cost transparency</b> — background model calls (status summaries, memory distillation) are reported in the chat too.</li></ul></div>
+<figure style="margin:0"><img src="/assets/demo.svg" width="960" height="540" alt="Thegan answering a Telegram question about the system state on a Raspberry Pi, with a shell tool call and its cost" style="display:block;width:100%;height:auto;border:1px solid var(--line);border-radius:16px;background:#05070d"><figcaption style="margin-top:10px;color:var(--mut);font-size:14px">Reconstructed from a real Raspberry Pi run: three shell calls, 4.0 s, $0.001257. The terminal presentation is rendered, not a phone recording.</figcaption></figure></div></section>
 
 <section id="raspberry-pi" aria-labelledby="pi"><div class="wrap two">
 <div><h2 id="pi">Made for the Pi in your drawer</h2>
@@ -207,36 +208,36 @@ thegan: env template written to ~/.config/thegan/env.example
 <p class="sub">Every feature earns its place. Everything else is left to the tools you already trust — Linux, systemd and plain files.</p>
 <div class="grid">
 <article class="card"><div class="ico">🦀</div><h3>100% Rust</h3><p>Only tokio, reqwest, serde and serde_json. No framework, no SDK — the Telegram Bot API and every model provider are hand-rolled.</p></article>
-<article class="card"><div class="ico">🔁</div><h3>Own agent loop</h3><p>One turn loop with sequential tool calls and a hard <code>max_turns</code> cap, ported from the Pi agent. Easy to read, easy to audit.</p></article>
+<article class="card"><div class="ico">🔁</div><h3>A Rust port of the Pi agent</h3><p>The turn loop, the tool set and the system-prompt structure are the <a href="https://github.com/earendil-works/pi" rel="noopener">Pi agent</a>'s, reimplemented in Rust: one turn loop with a hard <code>max_turns</code> cap, and a batch of independent tool calls runs at the same time with results in call order. Easy to read, easy to audit.</p></article>
 <article class="card"><div class="ico">🌐</div><h3>Web search, built in</h3><p><code>web_search</code> and <code>web_fetch</code>: Tavily, Google Programmable Search, your own SearxNG, DuckDuckGo or Wikipedia — tried in the order you set. No extra service, and no scraping of the big engines.</p></article>
 <article class="card"><div class="ico">🧠</div><h3>File-based memory</h3><p>A curated <code>core.md</code> injected every turn plus a searchable <code>log.jsonl</code>. No database, no embeddings — just files you can <code>grep</code>.</p></article>
 <article class="card"><div class="ico">📎</div><h3>Files in, files out</h3><p>Send a photo, PDF or voice note and Thegan fetches it, saves it and drops its path into the prompt. Images go straight to a vision model — no extra service.</p></article>
 <article class="card"><div class="ico">🛡️</div><h3>Locked to one chat</h3><p>Only the chat in <code>THEGAN_CHAT</code> may talk to the bot. Stale messages are dropped. State changes need confirmation first.</p></article>
-<article class="card"><div class="ico">⏱️</div><h3>No sub-agents, long-running processes</h3><p>No sub-agents, by design. But long-running processes are supported: <code>spawn</code> starts a detached job that outlives the turn, logs it under <code>&lt;memory dir&gt;/jobs/</code> and reports back when it finishes. Recurring work stays a systemd timer calling <code>thegan --once "…"</code>.</p></article>
+<article class="card"><div class="ico">⏱️</div><h3>No sub-agents, long-running processes</h3><p>No sub-agents, by design. But long-running processes are supported: <code>spawn</code> starts a detached job that outlives the turn, logs it under <code>&lt;memory dir&gt;/jobs/</code> and reports back when it finishes. Recurring work can be a systemd timer or cron job that pipes a prompt into the local CLI; it never posts into Telegram.</p></article>
 <article class="card"><div class="ico">🔌</div><h3>Bring your own model</h3><p>OpenAI, Anthropic, Google or any model OpenRouter offers. One <code>THEGAN_PROVIDER</code> switch, no code changes.</p></article>
-<article class="card"><div class="ico">🧾</div><h3>Full cost transparency</h3><p>Every LLM call lands in your Telegram chat: each reply ends with provider, model, context fill and the turn's real cost, and background jobs, memory distillation and curation post their own usage lines. Nothing is billed silently.</p></article>
+<article class="card"><div class="ico">🧾</div><h3>Full cost transparency</h3><p>Every LLM call is accounted for: Telegram replies and the CLI stderr end with provider, model, context fill and the turn's real cost, and background jobs, memory distillation and curation produce their own usage lines. Nothing is billed silently.</p></article>
 </div></div></section>
 
 <section id="providers" aria-labelledby="pv"><div class="wrap"><h2 id="pv">Bring your own model</h2>
-<p class="sub">One internal shape, four vendor APIs. Set <code>THEGAN_PROVIDER</code> and that vendor's key — tool calling, streaming and the status footer behave the same for all of them. The default is OpenRouter, so nothing changes if you do nothing.</p>
+<p class="sub">One internal shape, four vendor APIs. Set <code>THEGAN_PROVIDER</code> and that vendor's key — tool calling, streamed provider handling and the status footer behave the same for all of them. The default is OpenRouter, so nothing changes if you do nothing.</p>
 <div class="tblwrap"><table><thead><tr><th><code>THEGAN_PROVIDER</code></th><th>Key environment variable</th><th>Example model</th></tr></thead><tbody>
 <tr><td><code>openrouter</code> (default)</td><td><code>OPENROUTER_API_KEY</code></td><td><code>deepseek/deepseek-v4.1-flash</code></td></tr>
-<tr><td><code>openai</code></td><td><code>OPENAI_API_KEY</code></td><td><code>gpt-4o-mini</code></td></tr>
-<tr><td><code>anthropic</code></td><td><code>ANTHROPIC_API_KEY</code></td><td><code>claude-sonnet-4-6</code></td></tr>
-<tr><td><code>google</code></td><td><code>GOOGLE_API_KEY</code> or <code>GEMINI_API_KEY</code></td><td><code>gemini-2.5-flash</code></td></tr>
+<tr><td><code>openai</code></td><td><code>OPENAI_API_KEY</code></td><td><code>gpt-6-luna</code></td></tr>
+<tr><td><code>anthropic</code></td><td><code>ANTHROPIC_API_KEY</code></td><td><code>claude-haiku-5-5</code></td></tr>
+<tr><td><code>google</code></td><td><code>GOOGLE_API_KEY</code> or <code>GEMINI_API_KEY</code></td><td><code>gemini-3.8-flash</code></td></tr>
 </tbody></table></div>
 <p style="margin-top:18px;color:var(--mut)">Set the model with <code>THEGAN_MODEL</code> using the vendor's own model id. Only OpenRouter reports a per-request cost; for the others the footer's <code>$</code> figure needs <code>THEGAN_PRICE_IN</code>/<code>THEGAN_PRICE_OUT</code>. Endpoints can be redirected with <code>THEGAN_OPENROUTER_URL</code>, <code>THEGAN_OPENAI_URL</code>, <code>THEGAN_ANTHROPIC_URL</code> or <code>THEGAN_GOOGLE_URL</code>.</p></div></section>
 
 <section class="alt" id="install" aria-labelledby="i"><div class="wrap"><h2 id="i">Running in five minutes</h2>
-<p class="sub">On a Raspberry Pi or any Linux box. You need a Telegram bot token and a model API key — OpenAI, Anthropic, Google or OpenRouter. No Rust toolchain required.</p>
+<p class="sub">On a Raspberry Pi or any Linux box. You need a model API key — OpenAI, Anthropic, Google or OpenRouter. The Telegram service additionally needs a bot token; the local CLI does not. No Rust toolchain required.</p>
 <div class="steps">
 <div class="card"><h3>Install</h3><p>One line, prebuilt static binary for Linux, macOS and Windows (checksum-verified):</p><div class="term" style="margin-top:14px"><pre class="cp">curl -fsSL https://thegan.klauslochmann.com/install.sh | sh</pre></div><p style="margin-top:10px;color:var(--mut)">Windows (PowerShell):</p><div class="term"><pre class="cp">irm https://thegan.klauslochmann.com/install.ps1 | iex</pre></div><p style="margin-top:14px">Prefer to build it yourself? <code>cargo install --git {REPO}</code> works too. Binaries are also on the <a href="{REPO}/releases/latest" rel="noopener">releases page</a>.</p></div>
 <div class="card"><h3>Configure</h3><p>Create a bot with <a href="https://t.me/BotFather" rel="noopener nofollow">@BotFather</a>, then put the two secrets and your chat ID into <code>~/.config/thegan/env</code> (the installer leaves a template at <code>env.example</code>).</p><p style="margin-top:10px;color:var(--mut)">Your chat ID: message <a href="https://t.me/userinfobot" rel="noopener nofollow">@userinfobot</a> in Telegram — it replies with your numeric id.</p><div class="term" style="margin-top:14px"><pre class="cp">TELEGRAM_TOKEN=123456:ABC…
 OPENROUTER_API_KEY=sk-or-…   # or OPENAI_API_KEY / ANTHROPIC_API_KEY / GOOGLE_API_KEY
 THEGAN_CHAT=&lt;your chat id&gt;</pre></div></div>
-<div class="card"><h3>Run</h3><p>Start the listener — or let the systemd user unit keep it running across reboots. On Linux, <code>install.sh</code> already placed the unit and an env template.</p><div class="term" style="margin-top:14px"><pre class="cp">thegan --serve
-<span class="c"># background job, result pushed to your chat</span>
-thegan --once "summarize the last backup log"
+<div class="card"><h3>Run</h3><p>Start the Telegram listener with <code>thegan --serve</code>, or run <code>thegan</code> for the local CLI. On Linux, <code>install.sh</code> already placed the systemd user unit and an env template.</p><div class="term" style="margin-top:14px"><pre class="cp">thegan --serve
+<span class="c"># local one-off prompt, no Telegram involved</span>
+printf '%s\n' "summarize the last backup log" | thegan
 <span class="c"># message into the running agent</span>
 thegan --send "continue with the previous task"</pre></div><p style="margin-top:14px;color:var(--mut)">Keep it running:</p><div class="term"><pre class="cp">systemctl --user daemon-reload
 loginctl enable-linger $USER
@@ -246,7 +247,7 @@ systemctl --user enable --now thegan</pre></div></div>
 <section aria-labelledby="w"><div class="wrap"><h2 id="w">How it compares</h2>
 <p class="sub">Thegan trades breadth for clarity. If you want a multi-channel platform, look elsewhere; if you want a small agent you fully understand, read on.</p>
 <div class="tblwrap"><table><thead><tr><th>Aspect</th><th>Thegan</th><th>Typical agent frameworks</th></tr></thead><tbody>
-<tr><td>Channels</td><td>Telegram only</td><td>Many</td></tr>
+<tr><td>Channels</td><td>Local CLI + Telegram</td><td>Many</td></tr>
 <tr><td>Dependencies</td><td>4 crates</td><td>Dozens to hundreds</td></tr>
 <tr><td>Memory</td><td>Two plain files</td><td>Database / vector store</td></tr>
 <tr><td>Scheduling</td><td>systemd timers</td><td>Built-in scheduler</td></tr>
@@ -263,20 +264,31 @@ systemctl --user enable --now thegan</pre></div></div>
 </main>{FOOT}{JS}</body></html>"""
 
 ENV = [
-("TELEGRAM_TOKEN","yes","—","Bot token from @BotFather."),
+("TELEGRAM_TOKEN","serve","—","Bot token from @BotFather; only --serve/--curate/--check require it."),
+("THEGAN_ENV_FILE","no","~/.config/thegan/env","Env file loaded by manual CLI/service invocations; variables already in the environment win."),
+("THEGAN_INSTALL_DIR","no","~/.local/bin","Where install.sh (or %LOCALAPPDATA%\\Programs\\thegan on Windows via install.ps1) puts the binary; read by the installer only."),
 ("THEGAN_PROVIDER","no","openrouter","openrouter, openai, anthropic or google."),
 ("OPENROUTER_API_KEY","yes","—","Key for the chosen provider (see above)."),
 ("OPENAI_API_KEY / ANTHROPIC_API_KEY / GOOGLE_API_KEY","—","—","Set the one for your provider; Google also accepts GEMINI_API_KEY."),
-("THEGAN_CHAT","yes*","—","The one chat allowed to use the bot (*unless THEGAN_ALLOW_ANY=1)."),
+("THEGAN_CHAT","serve*","—","The one chat allowed to use the bot (*unless THEGAN_ALLOW_ANY=1); the local CLI does not use it."),
 ("THEGAN_ALLOW_ANY","no","0","1 lets any chat use the bot — dangerous; skips the THEGAN_CHAT check."),
 ("THEGAN_MODEL","no","deepseek/deepseek-v4.1-flash","Main model for the agent loop."),
 ("THEGAN_MODELS","no","—","Comma-separated [provider:]model entries offered by /model; unset means just THEGAN_MODEL."),
 ("THEGAN_SUMMARY_FIRST","no","10","Seconds before the first live status summary of a turn."),
 ("THEGAN_SUMMARY_INTERVAL","no","15","Seconds between further live status summaries."),
 ("THEGAN_MAX_TOKENS","no","4096","Token cap; Anthropic requires it, Gemini uses it when set."),
+("THEGAN_REASONING","no","—","off asks a reasoning model to omit its reasoning tokens; unset leaves the provider default."),
+("THEGAN_REASONING_EFFORT","no","—","The effort to ask for, one provider-neutral spelling translated per backend (OpenRouter reasoning.effort, OpenAI reasoning_effort), e.g. high."),
+("THEGAN_ENDPOINT","no","—","Generic endpoint override for every provider; a provider's own THEGAN_*_URL wins. For Google it replaces the base URL."),
+("THEGAN_HEADERS","no","—","Extra request headers, ;-separated Name: value pairs, for a gateway that wants one."),
+("THEGAN_INSECURE_TLS","no","off","Any value but 0/false/no/off stops verifying TLS certificates; for a self-signed endpoint on a private network."),
+("THEGAN_DEBUG_DIR","no","—","Dump every request and response as JSON here, credentials stripped, for a bug report."),
 ("THEGAN_UTILITY_MODEL","no","google/gemma-4-26b-a4b-it","Cheap model for live status summaries; empty disables them."),
+("THEGAN_LANGUAGE","no","OS locale, else en","Language the status line and the /jobs descriptions are written in, as a short code (de, fr, en, \u2026). Unset, the OS locale decides (LC_ALL, LC_MESSAGES, LANG, LANGUAGE); if that names no language either, English is used."),
 ("THEGAN_MAX_TURNS","no","50","Hard cap on tool-call turns per message."),
-("THEGAN_COMPACT_AT","no","100000","Token threshold that triggers history compaction."),
+("THEGAN_CONTEXT_WINDOW","no","\u2014","The context budget to work within, in tokens. Not necessarily the model's maximum: a model can be good to 1M and sloppy past 200k, and the useful number is the one to stay under. Set, the compaction trigger is derived as this budget minus THEGAN_COMPACT_RESERVE. Unset, the trigger is THEGAN_COMPACT_AT, and Thegan warns at startup when that is only the built-in default."),
+("THEGAN_COMPACT_RESERVE","no","16384","Tokens kept free under the context window so the summary request itself still fits."),
+("THEGAN_COMPACT_AT","no","100000","The token threshold that triggers history compaction, stated outright. Wins over the value derived from THEGAN_CONTEXT_WINDOW, so THEGAN_COMPACT_AT=100000 against a 1M model means exactly that."),
 ("THEGAN_BASH_TIMEOUT","no","60","Seconds before a bash tool call is killed."),
 ("THEGAN_TURN_TIMEOUT","no","300","Seconds before a stuck turn is force-stopped."),
 ("THEGAN_STREAM_STALL","no","60","Seconds before a stalled model stream is aborted."),
@@ -284,20 +296,33 @@ ENV = [
 ("THEGAN_VISION","no","on","Send received images to the model as vision content; off sends only the saved path."),
 ("THEGAN_UPLOAD_DIR","no","$XDG_DATA_HOME/thegan/uploads","Where received attachments are saved."),
 ("THEGAN_MAX_UPLOAD_MB","no","20","Largest attachment to download, in MB (Telegram's bot limit)."),
+("THEGAN_SEND_CHAT","no","the THEGAN_CHAT chat","Chat the send_file tool uploads to; unset means the allowed chat. No chat, no tool."),
+("THEGAN_MAX_SEND_MB","no","20","Largest file send_file will upload, in MB."),
 ("TAVILY_API_KEY","no","—","Tavily search key; enables the first web-search backend."),
 ("GOOGLE_SEARCH_API_KEY + GOOGLE_SEARCH_CX","no","—","Google Programmable Search key and engine id; enables the Google backend."),
 ("THEGAN_SEARCH_BACKENDS","no","tavily,google,searxng,duckduckgo,wikipedia","Order in which web-search backends are tried."),
 ("THEGAN_SEARCH_URL","no","—","Base URL of a self-hosted SearxNG instance."),
 ("THEGAN_WEB_TIMEOUT","no","20","Seconds per web request."),
 ("THEGAN_WEB_MAX_CHARS","no","20000","Cap on the text web_fetch returns."),
+("THEGAN_MCP_SERVERS","no","—","Semicolon-separated MCP servers: name=stdio:cmd args or name=http://host/mcp#token."),
+("THEGAN_MCP_TIMEOUT","no","120","Seconds per MCP call."),
+("THEGAN_MCP_CONNECT_TIMEOUT","no","20","Seconds to connect and negotiate with an MCP server."),
+("THEGAN_MCP_TIMEOUT_&lt;NAME&gt;","no","—","Per-server override of THEGAN_MCP_TIMEOUT (name uppercased, - becomes _)."),
+("THEGAN_MCP_MAX_TOOLS","no","64","Most tools accepted from one MCP server; the rest are skipped."),
 ("THEGAN_STATUS","no","on","Set to off to hide the status footer."),
-("THEGAN_JOB_NOTIFY","no","on","Notice in the chat when a spawn job stops running; off mutes it."),
+("THEGAN_JOB_NOTIFY","no","on","Telegram notice when a spawn job stops running; off mutes it."),
+("THEGAN_BOOT_NOTICE","no","on","Short chat notice on boot: version, model, pid and whether the previous run exited cleanly."),
+("THEGAN_SOCKET","no","/tmp/thegan.sock","Unix socket (or loopback port file) that --send talks to; default /tmp/thegan.sock, %TEMP%\\thegan.sock on Windows."),
+("THEGAN_DAILY_BUDGET","no","—","Report-only daily spend budget in USD; the footer shows today's cost and one chat notice per day is sent when it is exceeded. Turns are never blocked."),
+("THEGAN_COST_MAX","no","2000","Lines kept in cost.jsonl before the oldest move to cost.1.jsonl."),
+("THEGAN_TOOLS","no","—","Comma-separated allow-list of tool names the agent may use; unset means every tool the process can offer. A trailing * matches a family, so mcp__* reaches every MCP tool. --tools overrides it."),
+("THEGAN_NO_TOOLS","no","—","Comma-separated deny-list, applied after the allow-list so it always wins. --no-tools overrides it."),
 ("THEGAN_LOG","no","info","quiet, info or debug."),
 ("THEGAN_MEMORY","no","core+log","off, core or core+log."),
 ("THEGAN_MEMORY_DIR","no","$XDG_DATA_HOME/thegan","Where core.md and log.jsonl live."),
 ("THEGAN_CURATE_AUTO","no","1","0 stages core.candidate.md for /approve."),
 ]
-CMDS = [("/stop","Cancel the running turn immediately, even mid-turn."),("/new","Start a fresh session; durable facts are distilled in the background first. /new forget skips that."),("/compact","Compress the history into a summary now."),("/model","List the models in THEGAN_MODELS and switch (/model 2 or /model provider:model); the choice persists across restarts."),("/memory","Show the curated profile and log statistics."),("/remember &lt;text&gt;","Append a durable fact to the log."),("/forget &lt;id|text&gt;","Remove matching log entries."),("/promote &lt;id&gt;","Stage a log entry for the curated profile."),("/approve · /reject","Apply or discard the candidate profile (only with THEGAN_CURATE_AUTO=0).")]
+CMDS = [("/stop","Cancel the running turn immediately, even mid-turn; the reply names how many queued messages were dropped."),("/new [forget]","Start a fresh session. The history is dropped, but durable facts are distilled first \u2014 /new forget skips that. Telegram replies immediately and distills in the background; the CLI waits and prints the result. Neither form changes existing memory."),("/compact","Compress the history into a summary now, instead of waiting for the token threshold."),("/model [n|id]","List the models in THEGAN_MODELS and switch between them (/model 2 or /model provider:model). Telegram remembers the choice and resumes it on the next start; the CLI starts from THEGAN_MODEL and keeps a switch for this session only. Entries without a provider: prefix use THEGAN_PROVIDER."),("/memory","Show the curated profile, its byte size, and the log statistics \u2014 including whether the log is switched off (THEGAN_MEMORY=core)."),("/cost [days]","What the last N days (default 7) of model calls cost, per day and by source \u2014 turn, compact, distill, curate, summary, jobs \u2014 read back from cost.jsonl (and cost.1.jsonl after a rotation), plus today\u2019s spend against THEGAN_DAILY_BUDGET. Calls the provider did not price are counted and named. Day boundaries are UTC, matching the log."),("/status","Uptime, active model, the last turn, history size and today\u2019s spend (UTC day)."),("/jobs [all]","The spawn job list, newest first: name, state and a one-line description (falling back to the shortened command). Default is running jobs only; all adds the finished ones, up to 25 lines."),("/mcp","One line per configured MCP server: transport, tool count and whether its session is connected. Says so explicitly when THEGAN_MCP_SERVERS is set but unusable."),("/remember &lt;text&gt;","Append a durable fact to the log."),("/forget &lt;id|text&gt;","Remove matching log entries."),("/promote &lt;id&gt;","Stage a log entry for the curated profile."),("/approve \u00b7 /reject","Apply or discard the candidate profile (only with THEGAN_CURATE_AUTO=0)."),("/help","List the commands of this channel \u2014 generated from the same table the parser uses, so it cannot drift.")]
 
 def docs():
     rows = "".join(f"<tr><td><code>{a}</code></td><td>{b}</td><td><code>{html.escape(c)}</code></td><td>{html.escape(d)}</td></tr>" for a,b,c,d in ENV)
@@ -306,32 +331,34 @@ def docs():
       {"@type":"ListItem","position":1,"name":"Thegan","item":BASE+"/"},
       {"@type":"ListItem","position":2,"name":"Documentation","item":BASE+"/docs.html"}]}
     art = {"@context":"https://schema.org","@type":"TechArticle","headline":"Thegan documentation","url":BASE+"/docs.html","inLanguage":"en","dateModified":LASTMOD,"author":{"@type":"Person","name":"Klaus Lochmann"}}
-    toc = """<nav class="toc" aria-label="Sections"><a href="#usage">Usage</a><a href="#providers">Providers</a><a href="#config">Configuration</a><a href="#commands">Chat commands</a><a href="#tools">Tools</a><a href="#jobs">Long jobs</a><a href="#attachments">Attachments</a><a href="#web">Web search</a><a href="#costs">Costs</a><a href="#raspberry-pi">Raspberry Pi</a><a href="#windows">Windows</a><a href="#systemd">systemd</a><a href="#upgrade">Upgrade &amp; uninstall</a><a href="#security">Security</a></nav>"""
-    return head("Thegan documentation — configuration, commands and systemd","Install, configure and operate Thegan: environment variables, Telegram chat commands, one-shot mode and systemd units.","/docs.html",ld(bc)+ld(art),"article")+f"""
+    toc = """<nav class="toc" aria-label="Sections"><a href="#usage">Usage</a><a href="#providers">Providers</a><a href="#config">Configuration</a><a href="#commands">Chat commands</a><a href="#tools">Tools</a><a href="#jobs">Long jobs</a><a href="#attachments">Attachments</a><a href="#web">Web search</a><a href="#mcp">MCP</a><a href="#costs">Costs</a><a href="#daily">Daily maintenance</a><a href="#raspberry-pi">Raspberry Pi</a><a href="#windows">Windows</a><a href="#systemd">systemd</a><a href="#upgrade">Upgrade &amp; uninstall</a><a href="#security">Security</a></nav>"""
+    return head("Thegan documentation — configuration, commands and systemd","Install, configure and operate Thegan: the local CLI, environment variables, Telegram chat commands and systemd units.","/docs.html",ld(bc)+ld(art),"article")+f"""
 <main id="main"><article><div class="crumbs"><a href="/">Thegan</a> › Documentation</div>
 <h1>Documentation</h1>
 {toc}
-<p>Thegan is a single binary with four modes. Everything is configured through environment variables; the full reference lives in the <a href="{REPO}#readme" rel="noopener">README</a>.</p>
+<p>Thegan is a single binary with a local CLI and a separate Telegram service. Everything is configured through environment variables. Manual invocations read <code>~/.config/thegan/env</code> when present (existing environment wins; <code>THEGAN_ENV_FILE</code> overrides the path), the same file the systemd unit uses. The full reference lives in the <a href="{REPO}#readme" rel="noopener">README</a>.</p>
 <h2 id="usage">Usage</h2>
-<pre>thegan --serve                       # long-running Telegram listener
-thegan --once "summarize the log"   # one turn, result pushed to THEGAN_CHAT
+<pre>thegan                               # local CLI (default); Telegram stays off
+thegan --serve                       # long-running Telegram listener
 thegan --send "continue the task"   # message into the running agent
-thegan --curate                      # fold staged memory into core.md
-thegan --check                       # validate config, print summary, no network
+thegan --curate                      # fold staged memory into core.md; report to THEGAN_CHAT
+thegan --check                       # validate Telegram config, no network
 thegan --version                     # print the version</pre>
+<p>The local CLI needs neither <code>TELEGRAM_TOKEN</code> nor <code>THEGAN_CHAT</code>. It reads prompts from stdin, writes answers to stdout and sends tool activity, logs and the cost footer to stderr. It supports <code>/new</code>, <code>/compact</code>, <code>/model</code>, <code>/memory</code>, <code>/cost</code>, <code>/status</code>, <code>/jobs</code>, <code>/mcp</code>, <code>/remember</code>, <code>/forget</code>, <code>/promote</code>, <code>/approve</code>, <code>/reject</code>, <code>/help</code> and <code>/exit</code>. Ctrl-C stops a running turn; at the prompt it exits immediately without shutdown distillation.</p>
 <h2 id="providers">Model providers</h2>
-<p>Thegan talks to four vendors through one internal message format. Choose with <code>THEGAN_PROVIDER</code> (<code>openrouter</code> — the default — <code>openai</code>, <code>anthropic</code> or <code>google</code>) and set that vendor's API key. Tool calling, streaming replies and the status footer work identically for all four; the agent loop never has to know which vendor it is talking to.</p>
+<p>Thegan talks to four vendors through one internal message format. Choose with <code>THEGAN_PROVIDER</code> (<code>openrouter</code> — the default — <code>openai</code>, <code>anthropic</code> or <code>google</code>) and set that vendor's API key. Tool calling, streamed provider handling and the status footer work identically for all four; the agent loop never has to know which vendor it is talking to.</p>
 <pre>THEGAN_PROVIDER=anthropic
 ANTHROPIC_API_KEY=sk-ant-…
-THEGAN_MODEL=claude-sonnet-4-6</pre>
+THEGAN_MODEL=claude-haiku-5-5</pre>
 <p>Use the vendor's own model id in <code>THEGAN_MODEL</code>. Anthropic requires a token cap — <code>THEGAN_MAX_TOKENS</code>, default 4096. Only OpenRouter reports a per-request cost; for the others, set <code>THEGAN_PRICE_IN</code>/<code>THEGAN_PRICE_OUT</code> if you want the footer's cost figure.</p>
 <h2 id="config">Configuration</h2>
 <div class="tblwrap"><table class="cfg"><thead><tr><th>Variable</th><th>Req.</th><th>Default</th><th>Meaning</th></tr></thead><tbody>{rows}</tbody></table></div>
 <p>More options (timeouts, retries, memory limits, price fallbacks) are documented in <code>contrib/env.example</code>.</p>
 <h2 id="commands">Chat commands</h2>
+<p>Both channels share one parser and strict argument validation. Unknown command-like <code>/words</code> are rejected with a hint to <code>/help</code>; path-like slash text stays a prompt. <code>/start</code> is an alias for <code>/help</code>.</p>
 <div class="tblwrap"><table><thead><tr><th>Command</th><th>What it does</th></tr></thead><tbody>{cm}</tbody></table></div>
 <h2 id="tools">Built-in tools</h2>
-<p><code>bash</code>, <code>read</code>, <code>write</code>, <code>edit</code>, <code>grep</code>, <code>memory</code>, <code>web_search</code>, <code>web_fetch</code> and <code>spawn</code>. Tool results are capped at roughly 2000 lines / 50 KB, and <code>bash</code> is killed — the whole process group — after <code>THEGAN_BASH_TIMEOUT</code> seconds, so one huge command can neither flood the context nor leave orphans behind.</p>
+<p><code>bash</code>, <code>read</code>, <code>write</code>, <code>edit</code>, <code>grep</code>, <code>list</code>, <code>memory</code>, <code>web_search</code>, <code>web_fetch</code>, <code>send_file</code> and <code>spawn</code> — plus every tool of a configured MCP server (see <a href="#mcp">MCP servers</a>). <code>send_file</code> is the exception to "always on": it needs a chat, so the Telegram service offers it and the local CLI does not. <code>read</code>, <code>grep</code> and <code>list</code> are read-only and resolve their paths against a root; a host that embeds the loop can confine them to an explicit file list, so a run only sees the files it was given. Tool results are capped at roughly 2000 lines / 50 KB, and <code>bash</code> is killed — the whole process group — after <code>THEGAN_BASH_TIMEOUT</code> seconds, so one huge command can neither flood the context nor leave orphans behind.</p>
 <h2 id="jobs">Long-running jobs</h2>
 <p>A turn is bounded: <code>bash</code> dies after <code>THEGAN_BASH_TIMEOUT</code> seconds (default 60) and the turn is force-stopped after <code>THEGAN_TURN_TIMEOUT</code> (default 300). Work that needs longer — a build, a benchmark, a large download — goes through the <code>spawn</code> tool:</p>
 <ul><li><code>spawn action=start name=build command="cargo build --release"</code> runs the command in its own session and returns at once.</li><li><code>spawn action=list</code> shows every job with its status and the tail of its log; the exit code lands in the job directory.</li><li><code>spawn action=stop name=build</code> kills the job's process group.</li></ul>
@@ -340,15 +367,26 @@ THEGAN_MODEL=claude-sonnet-4-6</pre>
 <p>Delivery is <b>at least once</b>: the job is marked as reported only after its notice is queued, so a crash in between can repeat a notice but cannot lose one. <code>spawn</code> is <b>Unix only</b>; on macOS jobs run, but leftover processes in a finished job's session cannot be detected. The provided systemd unit uses <code>KillMode=process</code>, so jobs survive a service restart or a binary swap. The trade-off is that <code>systemctl --user stop thegan</code> leaves jobs running — stop them with <code>spawn action=stop</code>. The installer never overwrites an existing unit; on a host installed before this change, add <code>KillMode=process</code> to <code>~/.config/systemd/user/thegan.service</code> and run <code>systemctl --user daemon-reload</code>.</p>
 <h2 id="attachments">Attachments</h2>
 <p>Send a photo, document, voice note, audio, video or sticker and Thegan fetches it with <code>getFile</code>, saves it under <code>THEGAN_UPLOAD_DIR</code> and appends the saved path to the prompt, so the agent can open it with its own tools. A caption, if present, becomes the question. Attachments larger than <code>THEGAN_MAX_UPLOAD_MB</code> (default 20 MB — Telegram's own bot limit) are refused with a short notice.</p>
+<p>In the other direction the agent sends files itself: the <code>send_file</code> tool uploads a local file or image into the chat as a document or a photo, so a request for a log, a chart or a config ends with a file you can open on the phone instead of a path. The upload is a hand-rolled multipart request to <code>sendDocument</code>/<code>sendPhoto</code>, retried up to three times, capped at <code>THEGAN_MAX_SEND_MB</code> (default 20 MB, deliberately below the API limits) and available only where a chat exists — the local CLI never offers it. See the chat in more detail in the FAQ.</p>
 <p>Images are additionally sent to the model as inline vision content. Set <code>THEGAN_VISION=off</code> to send only the path — useful for a text-only model or to avoid image tokens. If a model rejects image input, the turn is retried once automatically without the image.</p>
 <h2 id="web">Web search</h2>
 <p>Two tools reach the web. <code>web_fetch</code> downloads any http(s) URL and returns its readable text (HTML stripped of tags and scripts) — no key needed. <code>web_search</code> walks a configurable, ordered list of backends (<code>THEGAN_SEARCH_BACKENDS</code>, default <code>tavily,google,searxng,duckduckgo,wikipedia</code>) and returns the first that has results; a backend that is not configured is skipped.</p>
 <ul><li><b>Tavily</b> — a real web search; set <code>TAVILY_API_KEY</code>.</li><li><b>Google Programmable Search</b> — the Custom Search JSON API; set <code>GOOGLE_SEARCH_API_KEY</code> and <code>GOOGLE_SEARCH_CX</code>.</li><li><b>SearxNG</b> — your own instance via <code>THEGAN_SEARCH_URL</code> (e.g. <code>http://127.0.0.1:8080</code>), queried with <code>format=json</code>.</li><li><b>DuckDuckGo Instant Answer</b> and <b>Wikipedia</b> — no key, so search still works with nothing configured.</li></ul>
 <p>The public search engines now sit behind JavaScript/bot walls, so Tavily, Google or a self-hosted SearxNG is the reliable path; the two keyless backends are the fallback. <code>web_fetch</code> output is trimmed to <code>THEGAN_WEB_MAX_CHARS</code>.</p>
+<h2 id="mcp">MCP servers</h2>
+<p>Thegan can call tools from external <a href="https://modelcontextprotocol.io" rel="noopener nofollow">Model Context Protocol</a> servers. Off by default: with no <code>THEGAN_MCP_SERVERS</code> set, no subprocess is started and nothing is contacted. Each remote tool appears as a normal tool named <code>mcp__&lt;server&gt;__&lt;tool&gt;</code>, so a built-in name can never be shadowed.</p>
+<pre>THEGAN_MCP_SERVERS=files=stdio:/usr/bin/mcp-server-files /srv;wiki=http:https://mcp.example.com/mcp#SECRET</pre>
+<p>Semicolon separated, one entry per server (a semicolon inside quotes belongs to the command): <code>name=stdio:&lt;command&gt; [args...]</code> runs a local server over stdin/stdout, the command split on whitespace with quotes honoured and started directly — never through a shell; <code>name=http://host:port/path</code> is streamable HTTP, and <code>name=http:https://host/mcp#token</code> is the same with a bearer token (the fragment never becomes part of the request URL). The name must match <code>[a-z0-9_-]+</code> and must not contain <code>__</code>; a tool name is sanitised to <code>[A-Za-z0-9_-]</code> for the model, and a collision between two servers' tool names is skipped with a warning.</p>
+<p>Set <code>THEGAN_MCP_SERVERS</code> in the environment <em>file</em> (the systemd <code>EnvironmentFile</code>, e.g. <code>~/.config/thegan/env</code>). The service and manual CLI invocations read it without a shell, so semicolons stay literal. Do not <code>source</code> that file in a shell: the <code>;</code> that separates servers is a shell command separator there, so only the first server would survive — quote the whole value if you set it directly in a shell.</p>
+<p>Both the current revision (<code>2026-07-28</code>, stateless, <code>server/discover</code>) and the older handshake revisions (<code>2024-11-05</code> … <code>2025-11-25</code>) are spoken, and the client falls back automatically, so existing servers keep working. Calls are routed to the owning server; a connection that died or was cancelled is re-established on the next call, and a server that cannot be reached at startup is reported and skipped instead of blocking the others. Timeouts: <code>THEGAN_MCP_TIMEOUT</code> per call, <code>THEGAN_MCP_TIMEOUT_&lt;NAME&gt;</code> for one server, <code>THEGAN_MCP_CONNECT_TIMEOUT</code> for the connect and handshake.</p>
+<p>Tools only: <code>tools/list</code> and <code>tools/call</code> are implemented, the rest of the protocol (resources, prompts, sampling, elicitation, OAuth) deliberately is not.</p>
 <h2 id="costs">Cost transparency</h2>
-<p>Thegan reports every LLM call in your Telegram chat — no hidden spend. Each reply ends with a status footer: provider, model, host, context fill, elapsed time, call count and the turn's real cost, including the cheap utility-model calls that write the live status lines. A turn that hits the timeout still gets its footer.</p>
-<ul><li><b>Background jobs</b> — <code>thegan --once</code> replies carry the same status footer.</li><li><b>Memory distillation</b> — after automatic compaction, <code>/new</code> and shutdown, a “Memory distilling finished” notice posts its own one-line accounting: provider, model, tokens in/out and cost. Each dollar is reported exactly once.</li><li><b>Curation</b> — the service’s daily curation (and a manual <code>thegan --curate</code>) reports “Memory curation finished” with the same accounting line.</li><li><b>Compaction</b> — <code>/compact</code> shows the tokens and cost of the summarizing call.</li></ul>
+<p>Thegan reports every LLM call — no hidden spend. Telegram replies end with a status footer, and the local CLI prints the same footer to stderr so stdout stays a clean answer stream: provider, model, host, context fill, elapsed time, call count and the turn's real cost, including the cheap utility-model calls that write the live status lines. A turn that hits the timeout still gets its footer.</p>
+<ul><li><b>Local CLI</b> — the same status footer is printed to stderr after every turn, keeping stdout clean for the answer.</li><li><b>Memory distillation</b> — after automatic compaction, <code>/new</code> and shutdown, a “Memory distilling finished” notice posts its own one-line accounting: provider, model, tokens in/out and cost. Each dollar is reported exactly once.</li><li><b>Curation</b> — the service’s daily curation (and a manual <code>thegan --curate</code>) reports “Memory curation finished” with the same accounting line.</li><li><b>Compaction</b> — <code>/compact</code> shows the tokens and cost of the summarizing call.</li></ul>
+<p>Every billed call also lands in <code>$THEGAN_MEMORY_DIR/cost.jsonl</code> — one line per call with source (<code>turn</code>, <code>compact</code>, <code>distill</code>, <code>curate</code>, <code>summary</code>, <code>jobs</code>), provider, model, tokens and cost. <code>/cost [days]</code> reads it back as a per-day and per-source breakdown; it is written even with <code>THEGAN_MEMORY=off</code>, since spend is not a memory feature, and <code>THEGAN_COST_MAX</code> (default 2000 lines) rotates it into <code>cost.1.jsonl</code>. <code>THEGAN_DAILY_BUDGET</code> is <b>report-only</b>: the status footer shows today's spend against the budget and the chat gets one notice per day when it is exceeded. It never blocks a turn.</p>
 <p>Costs are exact for OpenRouter, which reports them per request. For OpenAI, Anthropic and Google, set <code>THEGAN_PRICE_IN</code>/<code>THEGAN_PRICE_OUT</code> to derive the figure from token counts. The footer never fakes a zero: a call that used no tokens shows <code>n/a</code>, a call whose cost the provider did not report shows <code>unknown</code>, and a reported figure is shown as-is (a reported zero as <code>$0.0000</code>). <code>THEGAN_STATUS=off</code> hides the turn footer.</p>
+<h2 id="daily">Daily maintenance</h2>
+<p>Durable facts are normally mined only where history would otherwise be lost: compaction, <code>/new</code> and shutdown. In addition, the service runs a daily maintenance once every 24 hours: it mines the new part of the conversation and then folds staged proposals into <code>core.md</code> (or on demand with <code>thegan --curate</code>). The event-driven triggers stay in place, so history that is about to be discarded is never lost. With <code>THEGAN_CURATE_AUTO=0</code> the curation result still waits behind <code>/approve</code>.</p>
 <h2 id="raspberry-pi">Raspberry Pi</h2>
 <p>Thegan is designed for small ARM boards. The installer picks the matching prebuilt binary: <code>armv7</code> for 32-bit Raspberry Pi OS, <code>aarch64</code> for 64-bit. Supported: Pi 2, 3, 4, 5, Zero 2 W and 400.</p>
 <pre>curl -fsSL https://thegan.klauslochmann.com/install.sh | sh
@@ -357,9 +395,9 @@ loginctl enable-linger $USER      # start at boot without a login
 systemctl --user daemon-reload
 systemctl --user enable --now thegan</pre>
 <p>The installer places the systemd user unit and an <code>env.example</code> template automatically on Linux when they are absent; it never overwrites an existing unit or env file. Your chat ID for <code>THEGAN_CHAT</code>: message <a href="https://t.me/userinfobot" rel="noopener nofollow">@userinfobot</a> in Telegram.</p>
-<p>No inbound port or public IP is needed: Thegan polls Telegram outbound. Measured on a Raspberry Pi 3 Model B (Debian 13): ~2 MB resident memory, 1.9 MB binary.</p>
+<p>No inbound port or public IP is needed: Thegan polls Telegram outbound. Measured on a Raspberry Pi 3 Model B (Debian 13): ~2 MB resident memory, 2.2 MB binary.</p>
 <h2 id="windows">Windows</h2>
-<p>Thegan also ships a prebuilt <code>x86_64-pc-windows-msvc</code> binary. There is no systemd on Windows, so scheduled jobs run through Task Scheduler calling <code>thegan --once</code> instead of a timer; memory curation is built into the service (<code>thegan --curate</code> stays available for a manual run).</p>
+<p>Thegan also ships a prebuilt <code>x86_64-pc-windows-msvc</code> binary. There is no systemd on Windows, so scheduled jobs run through Task Scheduler piping a prompt into the local CLI; memory curation is built into the service (<code>thegan --curate</code> stays available for a manual run).</p>
 <pre># PowerShell
 irm https://thegan.klauslochmann.com/install.ps1 | iex
 
@@ -382,7 +420,7 @@ Restart=always</pre>
 cp contrib/thegan.service ~/.config/systemd/user/
 systemctl --user daemon-reload
 systemctl --user enable --now thegan</pre>
-<p>Scheduled jobs are plain systemd timers calling <code>thegan --once</code>. Memory curation needs no timer: the running service folds the profile itself every 24 h — and only when something has been staged, so it exits before any model call while there is nothing to fold.</p>
+<p>Scheduled jobs are plain systemd timers or cron jobs that pipe a prompt into the local CLI; they never post into Telegram. Memory curation needs no timer: the running service folds the profile itself every 24 h — and only when something has been staged, so it exits before any model call while there is nothing to fold. A manual <code>thegan --curate</code> does report its result to <code>THEGAN_CHAT</code>.</p>
 <h2 id="upgrade">Upgrade and uninstall</h2>
 <p>Re-run the installer to upgrade; it replaces the binary and leaves unit, env and state untouched. A running service keeps the old binary in memory until it is restarted:</p>
 <pre>curl -fsSL https://thegan.klauslochmann.com/install.sh | sh
@@ -416,7 +454,7 @@ def memory():
 <p>Both formats are human-readable on purpose: you can <code>cat</code>, <code>grep</code> and edit them. Hand edits to <code>core.md</code> take effect on the next turn.</p>
 <h2 id="distill">Three distillation points</h2>
 <p>The conversation lives in RAM and dies with the process, so there are exactly three moments where it can still be mined:</p>
-<ul><li><b>Compaction</b> — when the token threshold is crossed, the replaced span is distilled.</li><li><b><code>/new</code></b> — the dropped history is distilled in the background, so the reply is instant. <code>/new forget</code> leaves no trace.</li><li><b>Shutdown</b> — on SIGTERM or SIGINT the current history is distilled before exit.</li></ul>
+<ul><li><b>Compaction</b> — when the token threshold is crossed, the replaced span is distilled.</li><li><b><code>/new</code></b> — Telegram replies instantly and distills in the background; the CLI waits and prints the result. <code>/new forget</code> leaves no trace.</li><li><b>Shutdown</b> — on SIGTERM or SIGINT the current history is distilled before exit.</li></ul>
 <h2 id="curation">Curation keeps the core small</h2>
 <p>The core is never rewritten inline. Distillation and <code>/promote</code> stage suggestions in <code>core.proposed.md</code>; the running service folds them back — once every 24 h, and only when something has been staged — making one model call to produce a fresh, deduplicated profile under the byte budget and writing it atomically. When nothing is staged it exits before any model call, so it costs nothing. <code>thegan --curate</code> runs the same fold on demand.</p>
 <h2 id="safety">Bounds and failure modes</h2>
@@ -506,7 +544,7 @@ w("index.html", home()); w("docs.html", docs()); w("memory.html", memory()); w("
 pages=[("/","1.0"),("/docs.html","0.8"),("/memory.html","0.7"),("/case.html","0.7")]
 w("sitemap.xml",'<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n'+"".join(f"<url><loc>{BASE}{p}</loc><lastmod>{LASTMOD}</lastmod><priority>{pr}</priority></url>\n" for p,pr in pages)+"</urlset>\n")
 w("robots.txt",f"User-agent: *\nAllow: /\n\nSitemap: {BASE}/sitemap.xml\n")
-w("llms.txt",f"# Thegan\n\n> A minimal, Telegram-only AI agent in Rust: own agent loop, receives files and images, file-based memory, OpenAI/Anthropic/Google/OpenRouter as providers, systemd for background work, full cost transparency — every LLM call reported in Telegram.\n\n- [Home]({BASE}/)\n- [Documentation]({BASE}/docs.html)\n- [Memory design]({BASE}/memory.html)\n- [Case: a home router]({BASE}/case.html)\n- [Source code]({REPO})\n")
+w("llms.txt",f"# Thegan\n\n> A minimal AI agent in Rust with a local CLI and Telegram interface: own agent loop, receives files and images, file-based memory, OpenAI/Anthropic/Google/OpenRouter as providers, systemd for background work, full cost transparency — every LLM call reported.\n\n- [Home]({BASE}/)\n- [Documentation]({BASE}/docs.html)\n- [Memory design]({BASE}/memory.html)\n- [Case: a home router]({BASE}/case.html)\n- [Source code]({REPO})\n")
 import shutil; shutil.copy(os.path.join(os.path.dirname(os.path.abspath(__file__)),"..","install.sh"),os.path.join(OUT,"install.sh"))
 import shutil; shutil.copy(os.path.join(os.path.dirname(os.path.abspath(__file__)),"..","install.ps1"),os.path.join(OUT,"install.ps1"))
 _sd = os.path.dirname(os.path.abspath(__file__))
@@ -540,7 +578,7 @@ d.rounded_rectangle((84,84,172,172),22,fill=(13,18,32),outline=(124,156,255),wid
 d.line((106,111,150,111),fill=(124,156,255),width=11); d.line((128,111,128,151),fill=(78,224,192),width=11)
 d.text((196,92),"thegan",font=ImageFont.truetype(F,58),fill=(231,236,248))
 d.text((84,222),"A 2 MB AI agent",font=ImageFont.truetype(F,82),fill=(231,236,248))
-d.text((84,320),"in your Telegram.",font=ImageFont.truetype(F,82),fill=(124,156,255))
+d.text((84,320),"CLI + Telegram.",font=ImageFont.truetype(F,82),fill=(124,156,255))
 d.text((88,442),"Raspberry Pi · Rust · No Docker · No inbound ports",font=ImageFont.truetype(FR,31),fill=(196,208,232))
 d.rounded_rectangle((84,502,690,552),14,fill=(16,30,46))
 d.text((106,514),"Ask from your phone. Work happens on your Pi.",font=ImageFont.truetype(FM,23),fill=(78,224,192))
@@ -551,12 +589,15 @@ im.save(os.path.join(OUT,"og.png"),optimize=True)
 # and corrupts it. The README uses the GIF from raw.githubusercontent.com,
 # which serves binary correctly.
 _svg=os.path.join(os.path.dirname(os.path.abspath(__file__)),"assets","demo.svg")
+_assets=os.path.join(OUT,"assets")
 if os.path.isfile(_svg):
     import shutil
-    os.makedirs(os.path.join(OUT,"assets"), exist_ok=True)
-    shutil.copy2(_svg, os.path.join(OUT,"assets","demo.svg"))
-    _stale=os.path.join(OUT,"assets","demo.gif")
-    if os.path.exists(_stale): os.remove(_stale)
-    _stale=os.path.join(OUT,"assets","demo-poster.png")
-    if os.path.exists(_stale): os.remove(_stale)
+    os.makedirs(_assets, exist_ok=True)
+    shutil.copy2(_svg, os.path.join(_assets,"demo.svg"))
+else:
+    print("WARNING: site/assets/demo.svg is missing; the home page references /assets/demo.svg")
+# Clean up stale assets unconditionally, so dist cannot keep obsolete files.
+for _stale in ("demo.gif","demo-poster.png"):
+    _p=os.path.join(_assets,_stale)
+    if os.path.exists(_p): os.remove(_p)
 print("built",os.listdir(OUT))

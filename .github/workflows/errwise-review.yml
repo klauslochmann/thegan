@@ -1,0 +1,51 @@
+name: errwise review
+
+# Run the errwise review on a pull request and gate on its exit code. Needs the
+# provider key as a repository secret (`OPENROUTER_API_KEY` under
+# Settings -> Secrets and variables -> Actions).
+#
+# The example this is copied from lives in the errwise repository at
+# docs/examples/errwise-review.yml.
+
+on:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  review:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The diff starts at the merge base, which needs the full history.
+          fetch-depth: 0
+
+      - id: errwise
+        uses: klauslochmann/errwise@v0.4.1
+        with:
+          mode: diff
+          base: ${{ github.event.pull_request.base.sha || 'origin/main' }}
+          head: ${{ github.event.pull_request.head.sha || github.sha }}
+          provider: openrouter
+          model: deepseek/deepseek-v4.1-flash
+          api-key: ${{ secrets.OPENROUTER_API_KEY }}
+          # Three independent runs; a finding blocks only for a strict majority.
+          runs: "3"
+          output: .errwise
+
+      - name: Upload SARIF to code scanning
+        if: always() && hashFiles('.errwise/results.sarif') != ''
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: .errwise/results.sarif
+          category: errwise
+
+      - name: Fail on blocking findings
+        if: always() && steps.errwise.outputs.exit-code != '' && steps.errwise.outputs.exit-code != '0'
+        run: exit "${{ steps.errwise.outputs.exit-code }}"
