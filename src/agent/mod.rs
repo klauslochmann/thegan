@@ -1013,6 +1013,13 @@ fn tool_activity(name: &str, args_json: &str) -> String {
             return window;
         }
     }
+    // `grep` carries two telling arguments; the generic formatter below can
+    // name only one (the path), which drops what was actually searched for.
+    if name == "grep" {
+        if let Some(line) = grep_activity(parsed.as_ref()) {
+            return line;
+        }
+    }
     let arg = parsed.as_ref().and_then(|v| {
         let obj = v.as_object()?;
         [
@@ -1056,6 +1063,28 @@ fn read_window(v: Option<&Value>) -> Option<String> {
         (o, None) => format!("{path}:{o}-"),
     };
     Some(format!("read: {window}"))
+}
+
+/// The `grep` log line: the pattern, and the scope it was searched in.
+/// `grep: pattern in path` when a path is given (`.` is the default scope and
+/// is left out), `grep: pattern` otherwise. `None` when there is no pattern,
+/// so the generic formatter reports a malformed call instead.
+fn grep_activity(v: Option<&Value>) -> Option<String> {
+    let v = v?;
+    let pattern = v
+        .get("pattern")
+        .and_then(Value::as_str)
+        .filter(|p| !p.is_empty())?;
+    let path = v
+        .get("path")
+        .and_then(Value::as_str)
+        .filter(|p| !p.is_empty() && *p != ".");
+    let mut line = format!("grep: {}", crate::log::snippet(pattern, 80));
+    if let Some(path) = path {
+        line.push_str(" in ");
+        line.push_str(path);
+    }
+    Some(line)
 }
 
 /// True when the most recent user message carries inline images.
@@ -1387,6 +1416,27 @@ mod tests {
         );
         // A call without a path falls back to the generic formatter.
         assert!(tool_activity("read", "{}").starts_with("read"));
+    }
+
+    /// The `grep` log line names the pattern, not only its scope.
+    #[test]
+    fn a_grep_activity_line_keeps_the_pattern() {
+        use super::tool_activity;
+        assert_eq!(
+            tool_activity("grep", r#"{"pattern":"check_hop","path":"src"}"#),
+            "grep: check_hop in src"
+        );
+        assert_eq!(
+            tool_activity("grep", r#"{"pattern":"check_hop"}"#),
+            "grep: check_hop"
+        );
+        // `.` is the default scope and is left out.
+        assert_eq!(
+            tool_activity("grep", r#"{"pattern":"fn run","path":"."}"#),
+            "grep: fn run"
+        );
+        // A call without a pattern falls back to the generic formatter.
+        assert!(tool_activity("grep", "{}").starts_with("grep"));
     }
 
     fn scratch(tag: &str) -> std::path::PathBuf {
