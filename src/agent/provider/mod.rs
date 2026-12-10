@@ -5,8 +5,8 @@
 //! translates the response back, so the agent loop never has to know which
 //! vendor it is talking to.
 //!
-//! Two entry points: a blocking `complete` (used by compaction, distillation and
-//! `--once`) and a streaming `stream_complete` used by the Telegram loop.
+//! Two entry points: a blocking `complete` (used by compaction and distillation) and a
+//! streaming `stream_complete` used by the interactive loops.
 
 mod anthropic;
 mod google;
@@ -15,15 +15,21 @@ mod openai;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::env;
+use std::future::Future;
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
+
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 
 use anthropic::Anthropic;
 use google::Google;
 use openai::OpenAi;
 
-/// Overall deadline for a non-streaming request (compaction, distillation, the
-/// `--once` path). Override with `THEGAN_HTTP_TIMEOUT` (seconds).
+/// Overall deadline for a non-streaming request (compaction and
+/// distillation). Override with `THEGAN_HTTP_TIMEOUT` (seconds).
 const DEFAULT_HTTP_TIMEOUT: u64 = 120;
 /// How long a streaming response may go without a single byte before we give
 /// up. A stalled stream must never wedge the whole bot. Override with
@@ -50,11 +56,73 @@ fn keepalive_secs() -> u64 {
 }
 
 /// Extra attempts after a transient failure. Override with `THEGAN_RETRIES`.
+///
+/// Five: a rate limit or a cold gateway is worth waiting out, and the backoff
+/// below keeps those attempts from arriving as one burst.
+const DEFAULT_RETRIES: u32 = 5;
+
 fn retries() -> u32 {
     env::var("THEGAN_RETRIES")
         .ok()
         .and_then(|v| v.parse::<u32>().ok())
-        .unwrap_or(1)
+        .unwrap_or(DEFAULT_RETRIES)
+}
+
+/// The base delay of the retry backoff. Override with `THEGAN_RETRY_BASE_MS`.
+fn retry_base_ms() -> u64 {
+    env_u64("THEGAN_RETRY_BASE_MS", 1_000)
+}
+
+/// The output ceiling asked of every provider, in tokens
+/// (`THEGAN_MAX_TOKENS`).
+///
+/// A reasoning model spends part of its output budget on tokens nobody sees,
+/// and both parts count against the same ceiling. Ask for too little and the
+/// model can end the stream with `finish_reason: length` and no content at all:
+/// the thinking used the room the answer needed. The default is therefore
+/// generous. Set the variable lower for a model whose own output maximum is
+/// smaller; Thegan drops the ceiling by itself if a provider refuses it, and
+/// raises it once if a reply is cut off with nothing in it.
+pub const MAX_TOKENS_ENV: &str = "THEGAN_MAX_TOKENS";
+
+/// Generous, because the reasoning tokens count against it too.
+const DEFAULT_MAX_TOKENS: u64 = 32_000;
+
+/// The most `grow_output_limit` will ask for: one doubling past the default,
+/// and no further. Past this the request is likelier to be refused (over the
+/// model's output maximum, or past the context window) than to succeed.
+const MAX_TOKENS_CEILING: u64 = 64_000;
+
+/// The ceiling `THEGAN_MAX_TOKENS` asks for.
+fn max_tokens() -> u64 {
+    env_u64(MAX_TOKENS_ENV, DEFAULT_MAX_TOKENS).max(1)
+}
+
+/// The ceiling to ask for after a reply was cut off with nothing in it: double,
+/// but never past [`MAX_TOKENS_CEILING`]. A value that cannot grow says so.
+fn grown_max_tokens(current: u64) -> u64 {
+    current.saturating_mul(2).min(MAX_TOKENS_CEILING)
+}
+
+/// The delay before retry `attempt` (1-based), growing exponentially and capped.
+///
+/// Attempt `i` waits `base * 2^(i-1)` — base is `THEGAN_RETRY_BASE_MS` (1 s) —
+/// capped at 30 s, with up to a quarter of that as jitter. The jitter matters
+/// when several runs fail at once: errwise runs units in parallel, and without
+/// it they would all come back at the same moment and be rate limited again.
+fn backoff(base_ms: u64, attempt: u32) -> Duration {
+    let shift = attempt.saturating_sub(1).min(6);
+    let capped = base_ms.saturating_mul(1u64 << shift).min(30_000);
+    let quarter = capped / 4;
+    let jitter = if quarter == 0 {
+        0
+    } else {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.subsec_nanos() as u64 % quarter)
+            .unwrap_or(0)
+    };
+    Duration::from_millis(capped + jitter)
 }
 
 /// A positive integer from the environment, or `default`.
@@ -66,15 +134,223 @@ pub(crate) fn env_u64(key: &str, default: u64) -> u64 {
         .unwrap_or(default)
 }
 
-/// A string from the environment, or `default`.
-pub(crate) fn env_str(key: &str, default: &str) -> String {
-    env::var(key).unwrap_or_else(|_| default.to_string())
+/// Generic endpoint override, used by every provider unless its own variable
+/// is set. Exists so a run can be pointed at a gateway, a proxy or a mock
+/// server without a code change. For Google it replaces the *base* URL (the
+/// model and method are still appended), because that provider builds its URL
+/// from a base.
+pub const ENDPOINT_ENV: &str = "THEGAN_ENDPOINT";
+
+/// Extra headers sent on every request: a `;`-separated list of `Name: value`
+/// pairs, for a gateway that wants `CF-Access-Client-Id` or a version header.
+pub const HEADERS_ENV: &str = "THEGAN_HEADERS";
+
+/// Opt-in switch that stops verifying TLS certificates. Named so it says what
+/// it costs: it exists for a self-signed endpoint on a private network, and for
+/// nothing else.
+pub const INSECURE_TLS_ENV: &str = "THEGAN_INSECURE_TLS";
+
+/// A transport failure, with its cause chain.
+///
+/// reqwest's own message is shallow — "error sending request" says nothing a
+/// reader can act on — and the useful part (a DNS failure, a refused
+/// connection, a TLS problem) is one or more levels down.
+fn transport_error(error: &reqwest::Error) -> String {
+    let mut message = format!("request failed: {error}");
+    let mut source: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(error);
+    let mut depth = 0;
+    while let Some(cause) = source {
+        message.push_str(&format!("\n  caused by: {cause}"));
+        source = cause.source();
+        depth += 1;
+        if depth >= 5 {
+            break;
+        }
+    }
+    message
+}
+
+/// A string from the environment, or the empty string.
+pub(crate) fn env_str(key: &str) -> String {
+    env::var(key).unwrap_or_default()
+}
+
+/// Dump every request and response as JSON, one numbered pair per call, when
+/// this names a directory. For a bug report about a provider rejection: the
+/// dump carries the URL, the body and the header *names*, and never a
+/// credential — the bearer token and a configured `Authorization` are replaced
+/// by a note, so a dump directory can be attached to a report without leaking
+/// a key.
+pub const DEBUG_DIR_ENV: &str = "THEGAN_DEBUG_DIR";
+
+/// The reasoning effort to ask the provider for (`THEGAN_REASONING_EFFORT`).
+/// One provider-neutral spelling on the outside, translated per backend:
+/// OpenRouter reads `reasoning.effort`, OpenAI a flat `reasoning_effort`.
+pub const REASONING_EFFORT_ENV: &str = "THEGAN_REASONING_EFFORT";
+
+/// Turn reasoning off (`THEGAN_REASONING=off`). Unset leaves the provider
+/// default, which for a reasoning model is on.
+pub const REASONING_ENV: &str = "THEGAN_REASONING";
+
+/// Whether a response body is OpenRouter's refusal to route because of the
+/// parameter filter, rather than a genuine "no such model".
+///
+/// The two arrive as the same 404 and only this distinction says whether
+/// retrying without the filter can help. The message is matched as well as
+/// `failed_routing_step`, because the step name is the part OpenRouter is more
+/// likely to keep stable and the prose the part a reader recognises.
+fn parameter_filter_rejected(body: &str) -> bool {
+    const MARKERS: [&str; 2] = [
+        "No endpoints found that can handle the requested parameters",
+        "Filter by Parameters",
+    ];
+    MARKERS.iter().any(|marker| body.contains(marker))
+}
+
+/// Whether the request asked OpenRouter to route only to endpoints that
+/// advertise every parameter it carries.
+fn requests_parameter_filter(body: &Value) -> bool {
+    body.pointer("/provider/require_parameters")
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
+/// Switch the parameter filter off, leaving the rest of the `provider` block
+/// alone. Returns whether anything was changed, so the caller retries exactly
+/// once: a 404 that is not about the filter, or a request that never asked for
+/// it, is a real failure and must not be repeated.
+fn relax_parameter_filter(body: &mut Value, status: u16, text: &str) -> bool {
+    if status != 404 || !parameter_filter_rejected(text) || !requests_parameter_filter(body) {
+        return false;
+    }
+    set_parameter_filter_off(body);
+    true
+}
+
+/// Switch the filter off without asking whether it was on. Used for the rounds
+/// after the pool has already refused it once.
+fn set_parameter_filter_off(body: &mut Value) {
+    if let Some(provider) = body.get_mut("provider").and_then(Value::as_object_mut) {
+        provider.insert("require_parameters".into(), serde_json::json!(false));
+    }
+}
+
+/// Remove the explicit output ceiling from a body that was built with one, so
+/// the retry asks for the provider's own default instead. Both spellings are
+/// removed: OpenRouter and OpenAI differ on the field name.
+fn drop_output_cap(body: &mut Value) {
+    if let Some(obj) = body.as_object_mut() {
+        obj.remove("max_tokens");
+        obj.remove("max_completion_tokens");
+    }
+}
+
+/// The provider-specific endpoint variables, one per backend. Public with
+/// [`Api::url_env`] so a host that keeps its own configuration can name them.
+pub const OPENROUTER_URL_ENV: &str = "THEGAN_OPENROUTER_URL";
+pub const OPENAI_URL_ENV: &str = "THEGAN_OPENAI_URL";
+pub const ANTHROPIC_URL_ENV: &str = "THEGAN_ANTHROPIC_URL";
+pub const GOOGLE_URL_ENV: &str = "THEGAN_GOOGLE_URL";
+
+/// The URL of one backend: its own variable first, then the generic
+/// [`ENDPOINT_ENV`], then the built-in default. An empty value is treated as
+/// unset — an empty override is a mistake, not an instruction to post nowhere.
+pub(crate) fn endpoint(own_var: &str, default: &str) -> String {
+    endpoint_of(env::var(own_var).ok(), env::var(ENDPOINT_ENV).ok(), default)
+}
+
+fn endpoint_of(own: Option<String>, generic: Option<String>, default: &str) -> String {
+    let set = |v: Option<String>| v.filter(|s| !s.trim().is_empty());
+    set(own)
+        .or_else(|| set(generic))
+        .unwrap_or_else(|| default.to_string())
+}
+
+/// Parse [`HEADERS_ENV`] into a header map. A pair that does not parse is
+/// returned in the second value so the caller can say so and carry on: a
+/// gateway that needs one header should still get the others.
+fn parse_headers(raw: &str) -> (HeaderMap, Vec<String>) {
+    let mut map = HeaderMap::new();
+    let mut bad = Vec::new();
+    for pair in raw.split(';') {
+        let pair = pair.trim();
+        if pair.is_empty() {
+            continue;
+        }
+        let Some((name, value)) = pair.split_once(':') else {
+            bad.push(pair.to_string());
+            continue;
+        };
+        match (
+            HeaderName::from_bytes(name.trim().as_bytes()),
+            HeaderValue::from_str(value.trim()),
+        ) {
+            (Ok(name), Ok(value)) => {
+                map.insert(name, value);
+            }
+            _ => bad.push(pair.to_string()),
+        }
+    }
+    (map, bad)
+}
+
+fn extra_headers() -> HeaderMap {
+    let Some(raw) = env::var(HEADERS_ENV).ok().filter(|v| !v.trim().is_empty()) else {
+        return HeaderMap::new();
+    };
+    let (map, bad) = parse_headers(&raw);
+    for pair in bad {
+        crate::warn!("{HEADERS_ENV}: '{pair}' is not a 'Name: value' header; ignored");
+    }
+    map
+}
+
+/// Whether [`INSECURE_TLS_ENV`] asks for certificate verification to be off.
+fn insecure_tls() -> bool {
+    env::var(INSECURE_TLS_ENV).is_ok_and(|v| env_flag(&v))
+}
+
+/// A switch that is on unless it is explicitly off. `THEGAN_INSECURE_TLS=1`,
+/// `=true`, `=yes`, `=on` and a bare `THEGAN_INSECURE_TLS=` (systemd's
+/// `Environment=` with no value) all mean on; `0`/`false`/`no`/`off` mean off.
+fn env_flag(value: &str) -> bool {
+    !matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "0" | "false" | "no" | "off"
+    )
 }
 
 /// A 4xx (other than 408/429) is the caller's fault — do not retry it. HTTP
 /// failures are formatted `"<provider> <status>: …"`; anything else is treated
 /// as transient (network, stall, truncated stream).
+/// Whether a failure is a reply that ran into the output ceiling without
+/// producing anything: `finish_reason: length`, no content, no tool call.
+///
+/// Not transient — the same request meets the same ceiling — so it is never
+/// retried as a transport failure. It gets exactly one more try, with more room
+/// (`Backend::grow_output_limit`), and then it is a real error.
+fn is_output_limit(err: &str) -> bool {
+    err.starts_with("model hit its output limit")
+}
+
+/// Whether a rejection is the provider refusing the explicit output ceiling:
+/// it is past the model's maximum, past the context window once the input is
+/// counted, or past what the balance can cover. Matched on the body, because
+/// OpenRouter reports all three as a plain 400 or 402.
+fn output_cap_rejected(status: u16, body: &str) -> bool {
+    if status != 400 && status != 402 {
+        return false;
+    }
+    let body = body.to_ascii_lowercase();
+    body.contains("max_tokens")
+        || body.contains("max_completion_tokens")
+        || body.contains("maxoutputtokens")
+}
+
 fn is_retryable(err: &str) -> bool {
+    if is_output_limit(err) {
+        return false;
+    }
     let rest = err.split_once(' ').map(|(_, r)| r).unwrap_or(err);
     let code: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
     match code.parse::<u16>() {
@@ -122,6 +398,17 @@ impl Api {
     }
 
     /// Short name used in the status footer and error messages.
+    /// The variable that overrides this provider's URL — the one [`endpoint`]
+    /// reads before the generic [`ENDPOINT_ENV`].
+    pub fn url_env(&self) -> &'static str {
+        match self {
+            Api::OpenRouter => OPENROUTER_URL_ENV,
+            Api::OpenAi => OPENAI_URL_ENV,
+            Api::Anthropic => ANTHROPIC_URL_ENV,
+            Api::Google => GOOGLE_URL_ENV,
+        }
+    }
+
     pub fn label(&self) -> &'static str {
         match self {
             Api::OpenRouter => "openrouter",
@@ -296,6 +583,13 @@ pub struct Message {
     pub tool_calls: Option<Vec<ToolCall>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
+    /// The model's own reasoning for this assistant turn, sent back with it on
+    /// the next request. Some models require it
+    /// (`requiresReasoningContentOnAssistantMessages` in the model catalogue);
+    /// without it a multi-turn run loses the plan it made in the previous round
+    /// and starts over from the same files.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reasoning_content: Option<String>,
 }
 
 impl Message {
@@ -305,6 +599,7 @@ impl Message {
             content: Some(Content::Text(content.into())),
             tool_calls: None,
             tool_call_id: None,
+            reasoning_content: None,
         }
     }
 
@@ -323,6 +618,7 @@ impl Message {
             content: Some(Content::Parts(parts)),
             tool_calls: None,
             tool_call_id: None,
+            reasoning_content: None,
         }
     }
 
@@ -333,6 +629,7 @@ impl Message {
             content: Some(Content::Text(content.into())),
             tool_calls: None,
             tool_call_id: Some(tool_call_id.into()),
+            reasoning_content: None,
         }
     }
 
@@ -369,7 +666,7 @@ pub struct Usage {
 
 /// Partial tool call assembled while a stream is running.
 #[derive(Default)]
-pub(crate) struct ToolAccum {
+pub struct ToolAccum {
     pub id: String,
     pub kind: String,
     pub name: String,
@@ -378,8 +675,10 @@ pub(crate) struct ToolAccum {
 
 /// State accumulated across a streaming response, shared by all backends.
 #[derive(Default)]
-pub(crate) struct StreamState {
+pub struct StreamState {
     pub content: String,
+    /// The model's reasoning deltas, accumulated for the assistant message.
+    pub reasoning: String,
     pub tool_calls: Vec<ToolAccum>,
     pub usage: Usage,
     /// Finish reason as reported by the provider (`stop`, `tool_use`,
@@ -460,13 +759,31 @@ pub(crate) fn finalize(st: StreamState) -> Result<(Message, Usage), String> {
         },
         tool_calls: tool_calls_from(st.tool_calls),
         tool_call_id: None,
+        // Carry the model's reasoning back: a run that drops it cannot see its
+        // own plan on the next round.
+        reasoning_content: if st.reasoning.is_empty() {
+            None
+        } else {
+            Some(st.reasoning)
+        },
     };
     Ok((message, st.usage))
 }
 
 /// One provider's wire format.
-pub(crate) trait Backend: Send + Sync {
+///
+/// Public so a host can drive the agent loop against its own transport — a
+/// test double, or an HTTP client it already owns — instead of the one
+/// [`Provider::new`] builds. The HTTP client stays Thegan's either way, so an
+/// implementation only has to speak the wire format.
+pub trait Backend: Send + Sync {
     fn label(&self) -> &'static str;
+    /// The names of the headers this backend sets. Names only, never values:
+    /// a run record may say a request carried an `authorization` header, and
+    /// must never say what was in it.
+    fn header_names(&self) -> Vec<&'static str> {
+        Vec::new()
+    }
     /// Request URL (`stream` selects the streaming endpoint where it differs).
     fn url(&self, stream: bool) -> String;
     /// Attach credentials and any version headers.
@@ -475,6 +792,20 @@ pub(crate) trait Backend: Send + Sync {
     fn body(&self, messages: &[Message], tools: &[Value], stream: bool) -> Value;
     /// Parse a non-streaming response.
     fn parse(&self, v: Value) -> Result<(Message, Usage), String>;
+    /// Raise the output ceiling after a reply was cut off with nothing in it,
+    /// and say whether it moved.
+    ///
+    /// A reply that spent the whole ceiling on reasoning is worth exactly one
+    /// more try with more room — but only if there *is* more room. A backend
+    /// that cannot say yes must not be repeated, or the same cut-off reply
+    /// arrives again. Defaults to `false` for a backend that sets no ceiling of
+    /// its own.
+    fn grow_output_limit(&self) -> bool {
+        false
+    }
+    /// Drop the explicit output ceiling: the provider refused it. Remembered by
+    /// the backend, so the next request does not repeat the refusal.
+    fn refuse_output_cap(&self) {}
     /// Fold one SSE `data:` payload into the streaming state.
     fn stream_event(
         &self,
@@ -484,35 +815,296 @@ pub(crate) trait Backend: Send + Sync {
     ) -> Result<(), String>;
 }
 
+/// The dump directory, when one was asked for.
+#[derive(Clone)]
+struct DebugSink {
+    dir: PathBuf,
+}
+
+impl DebugSink {
+    fn from_env() -> Option<Self> {
+        let dir = env::var(DEBUG_DIR_ENV)
+            .ok()
+            .filter(|v| !v.trim().is_empty())?;
+        let dir = PathBuf::from(dir);
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            crate::warn!("{DEBUG_DIR_ENV}: cannot create {}: {e}", dir.display());
+            return None;
+        }
+        Some(Self { dir })
+    }
+
+    /// A failed write is a warning, never an error: a debugging aid must not be
+    /// able to end a run.
+    fn write(&self, name: &str, value: &Value) {
+        let path = self.dir.join(name);
+        match serde_json::to_string_pretty(value) {
+            Ok(text) => {
+                if let Err(e) = std::fs::write(&path, text) {
+                    crate::warn!("{DEBUG_DIR_ENV}: cannot write {}: {e}", path.display());
+                }
+            }
+            Err(e) => crate::warn!("{DEBUG_DIR_ENV}: cannot encode a dump: {e}"),
+        }
+    }
+
+    fn request(&self, url: &str, authorization: &str, headers: Vec<String>, body: &Value) -> usize {
+        // One counter for the process, not one per provider: a run builds a
+        // provider per unit, and a per-provider counter would restart at 0001
+        // and overwrite the earlier unit's dump.
+        static SEQ: std::sync::OnceLock<AtomicUsize> = std::sync::OnceLock::new();
+        let seq = SEQ.get_or_init(|| AtomicUsize::new(0));
+        let id = seq.fetch_add(1, Ordering::Relaxed) + 1;
+        self.write(
+            &format!("{id:04}-request.json"),
+            &serde_json::json!({
+                "url": url,
+                "method": "POST",
+                "authorization": authorization,
+                "extra_header_names": headers,
+                "body": body,
+            }),
+        );
+        id
+    }
+
+    fn response(&self, id: usize, status: u16, body: &str) {
+        self.write(
+            &format!("{id:04}-response.json"),
+            &serde_json::json!({ "status": status, "body": body }),
+        );
+    }
+}
+
+/// The note a dump carries instead of a credential.
+fn authorization_note(extra: &HeaderMap) -> &'static str {
+    if extra.contains_key(reqwest::header::AUTHORIZATION) {
+        "<redacted: from the environment>"
+    } else {
+        "<redacted: bearer token>"
+    }
+}
+
+/// The header names a request carries: the backend's own plus the configured
+/// ones. Names only, never values.
+fn header_names(backend: &dyn Backend, extra: &HeaderMap) -> Vec<String> {
+    let mut names: Vec<String> = backend
+        .header_names()
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    names.extend(extra.keys().map(|name| name.as_str().to_string()));
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// Where a request went and which header names it carried, for a run record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EndpointRecord {
+    pub url: String,
+    /// Header *names*, sorted, never values.
+    pub headers: Vec<String>,
+}
+
+/// One turn's transport: a single completion, or a stream.
+///
+/// [`Provider`] speaks this over HTTP. A host can hand over its own — a test
+/// double, an in-process gateway — and the agent loop will not know the
+/// difference.
+///
+/// It sits above [`Backend`]: a `Backend` still goes through Thegan's HTTP
+/// client and only replaces the wire format, while a `Transport` replaces the
+/// client itself.
+pub type TurnFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<(Message, Usage), String>> + Send + 'a>>;
+
+pub trait Transport: Send + Sync {
+    /// Name for logs and the status footer ("openrouter", "scripted", …).
+    fn label(&self) -> &'static str;
+    /// Model id, for cost records.
+    fn model(&self) -> &str;
+    /// One completion.
+    fn complete<'a>(&'a self, messages: &'a [Message], tools: &'a [Value]) -> TurnFuture<'a>;
+    /// One streaming completion, forwarding text deltas to `on_text`.
+    fn stream<'a>(
+        &'a self,
+        messages: &'a [Message],
+        tools: &'a [Value],
+        on_text: &'a mut (dyn FnMut(&str) + Send),
+    ) -> TurnFuture<'a>;
+}
+
 /// Cheap to clone (the HTTP client is internally reference-counted, the backend
-/// is shared), so the agent can hand a copy to a background task.
+/// or transport is shared), so the agent can hand a copy to a background task.
 #[derive(Clone)]
 pub struct Provider {
-    client: reqwest::Client,
-    backend: Arc<dyn Backend>,
+    inner: Inner,
     model: String,
+    /// Headers from `THEGAN_HEADERS`, applied *after* the backend's own — so an
+    /// explicitly configured `Authorization` replaces the bearer token instead
+    /// of being silently overridden by it.
+    extra: HeaderMap,
+    /// Set once the pool has refused the parameter filter. The next round then
+    /// sends the request without it from the start — a request known to fail is
+    /// not worth repeating — and the notice is printed once per provider
+    /// instead of once per round.
+    filter_refused: Arc<AtomicBool>,
+    /// The dump directory, when `THEGAN_DEBUG_DIR` named one.
+    debug: Option<DebugSink>,
+    /// Retries after a transient failure, when the caller pinned them instead
+    /// of leaving it to `THEGAN_RETRIES` and `THEGAN_RETRY_BASE_MS`.
+    retries: Option<u32>,
+    retry_base_ms: Option<u64>,
+}
+
+/// Where a request actually goes: Thegan's HTTP client over a [`Backend`], or a
+/// [`Transport`] the caller supplied.
+#[derive(Clone)]
+enum Inner {
+    Http {
+        client: reqwest::Client,
+        backend: Arc<dyn Backend>,
+    },
+    Custom(Arc<dyn Transport>),
 }
 
 impl Provider {
     pub fn new(api: Api, api_key: &str, model: &str) -> Self {
+        Self::with_backend(api.backend(api_key, model), model)
+    }
+
+    /// Build a provider around a caller-supplied [`Backend`].
+    ///
+    /// The HTTP client is still Thegan's, with `THEGAN_HEADERS` and
+    /// `THEGAN_INSECURE_TLS` applied, so a test double only has to speak the
+    /// wire format and not HTTP at all.
+    pub fn with_backend(backend: Box<dyn Backend>, model: impl Into<String>) -> Self {
         // A connect timeout keeps a black-holed TCP handshake from hanging the
         // request; per-request deadlines are layered on in `complete` and
         // `stream_complete`.
-        let client = reqwest::Client::builder()
+        let mut builder = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(15))
-            .tcp_keepalive(Duration::from_secs(keepalive_secs()))
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new());
-        Self {
-            client,
-            backend: Arc::from(api.backend(api_key, model)),
-            model: model.to_string(),
+            .tcp_keepalive(Duration::from_secs(keepalive_secs()));
+        let headers = extra_headers();
+        if !headers.is_empty() {
+            crate::debug!(
+                "{HEADERS_ENV}: {} header(s) on every request",
+                headers.len()
+            );
+            builder = builder.default_headers(headers);
         }
+        if insecure_tls() {
+            crate::warn!("{INSECURE_TLS_ENV} is set: TLS certificates are not verified");
+            builder = builder.danger_accept_invalid_certs(true);
+        }
+        let client = builder.build().unwrap_or_else(|e| {
+            crate::error!(
+                "provider: http client build failed ({e}); using a client without the configured timeouts"
+            );
+            reqwest::Client::new()
+        });
+        Self {
+            inner: Inner::Http {
+                client,
+                backend: Arc::from(backend),
+            },
+            model: model.into(),
+            extra: extra_headers(),
+            filter_refused: Arc::new(AtomicBool::new(false)),
+            debug: DebugSink::from_env(),
+            retries: None,
+            retry_base_ms: None,
+        }
+    }
+
+    /// Build a provider around a caller-supplied [`Transport`], which replaces
+    /// the HTTP client entirely. This is the seam a test double uses: the agent
+    /// loop, the retries and the usage accounting stay Thegan's, only the wire
+    /// is the caller's.
+    pub fn with_transport(transport: Arc<dyn Transport>) -> Self {
+        let model = transport.model().to_string();
+        Self {
+            inner: Inner::Custom(transport),
+            model,
+            extra: HeaderMap::new(),
+            filter_refused: Arc::new(AtomicBool::new(false)),
+            debug: DebugSink::from_env(),
+            retries: None,
+            retry_base_ms: None,
+        }
+    }
+
+    /// Pin the retry policy of this provider instead of reading it from the
+    /// environment.
+    ///
+    /// A host that runs the loop itself needs this: a scripted transport that
+    /// answers a fixed number of rounds must not be surprised by a retry, and a
+    /// run that would rather fail fast than wait out a limit can say so.
+    pub fn with_retries(mut self, retries: u32, base_ms: u64) -> Self {
+        self.retries = Some(retries);
+        self.retry_base_ms = Some(base_ms);
+        self
+    }
+
+    /// Attempts in total: the first call plus the retries.
+    fn attempts(&self) -> u32 {
+        self.retries.unwrap_or_else(retries) + 1
+    }
+
+    fn backoff(&self, attempt: u32) -> Duration {
+        backoff(self.retry_base_ms.unwrap_or_else(retry_base_ms), attempt)
+    }
+
+    /// Raise the backend's output ceiling, if it has one to raise. `false` for a
+    /// caller-supplied transport, which owns its own policy.
+    fn grow_output_limit(&self) -> bool {
+        let Inner::Http { backend, .. } = &self.inner else {
+            return false;
+        };
+        backend.grow_output_limit()
+    }
+
+    /// The request builder with credentials and configured headers attached.
+    /// The configured ones come last: an explicit `Authorization` must win over
+    /// the backend's own bearer token.
+    fn authorize(
+        &self,
+        backend: &dyn Backend,
+        rb: reqwest::RequestBuilder,
+    ) -> reqwest::RequestBuilder {
+        let rb = backend.auth(rb);
+        if self.extra.is_empty() {
+            rb
+        } else {
+            rb.headers(self.extra.clone())
+        }
+    }
+
+    /// The endpoint and the header *names* of the request, for a run record.
+    /// `None` for a transport the caller supplied, which has no endpoint to
+    /// name. Header values never appear here.
+    pub fn endpoint_record(&self) -> Option<EndpointRecord> {
+        let Inner::Http { backend, .. } = &self.inner else {
+            return None;
+        };
+        Some(EndpointRecord {
+            url: backend.url(false),
+            headers: header_names(backend.as_ref(), &self.extra),
+        })
     }
 
     /// Provider name for logs and the status footer ("openrouter", "openai", …).
     pub fn label(&self) -> &'static str {
-        self.backend.label()
+        match &self.inner {
+            Inner::Http { backend, .. } => backend.label(),
+            Inner::Custom(transport) => transport.label(),
+        }
+    }
+
+    /// Model id this provider was built with, for cost records.
+    pub fn model(&self) -> &str {
+        &self.model
     }
 
     /// Perform one completion, retrying a transient failure (up to
@@ -522,8 +1114,9 @@ impl Provider {
         messages: &[Message],
         tools: &[Value],
     ) -> Result<(Message, Usage), String> {
-        let attempts = retries() + 1;
+        let attempts = self.attempts();
         let mut last = String::new();
+        let mut grew = false;
         for i in 1..=attempts {
             match self.complete_once(messages, tools).await {
                 Ok((message, usage)) => {
@@ -532,10 +1125,25 @@ impl Provider {
                 }
                 Err(e) => {
                     last = e;
+                    if is_output_limit(&last) {
+                        if !grew && self.grow_output_limit() {
+                            grew = true;
+                            crate::info!(
+                                "completion was cut off at the output ceiling with nothing in it; retrying once with more room"
+                            );
+                            continue;
+                        }
+                        return Err(last);
+                    }
                     if i == attempts || !is_retryable(&last) {
                         return Err(last);
                     }
-                    crate::info!("completion failed ({last}); retrying {i}");
+                    let wait = self.backoff(i);
+                    crate::info!(
+                        "completion failed ({last}); retrying {i}/{attempts} in {:.1}s",
+                        wait.as_secs_f64()
+                    );
+                    tokio::time::sleep(wait).await;
                 }
             }
         }
@@ -557,13 +1165,12 @@ impl Provider {
             let (inp, out) = (price("THEGAN_PRICE_IN"), price("THEGAN_PRICE_OUT"));
             if inp != 0.0 || out != 0.0 {
                 usage.cost = Some(
-                    (usage.prompt_tokens as f64 * inp
-                        + usage.completion_tokens as f64 * out)
+                    (usage.prompt_tokens as f64 * inp + usage.completion_tokens as f64 * out)
                         / 1_000_000.0,
                 );
             }
         }
-        crate::info!(
+        crate::debug!(
             "llm_cost provider={} model={} prompt_tokens={} completion_tokens={} total_tokens={} cost_usd={:.8}",
             self.label(),
             self.model,
@@ -580,26 +1187,79 @@ impl Provider {
         messages: &[Message],
         tools: &[Value],
     ) -> Result<(Message, Usage), String> {
-        let body = self.backend.body(messages, tools, false);
-        let rb = self.backend.auth(self.client.post(self.backend.url(false)));
-        let resp = rb
-            .json(&body)
-            .timeout(http_timeout())
-            .send()
-            .await
-            .map_err(|e| format!("request failed: {e}"))?;
-
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let text = resp.text().await.unwrap_or_default();
-            return Err(format!("{} {status}: {text}", self.backend.label()));
+        let (client, backend) = match &self.inner {
+            Inner::Custom(transport) => return transport.complete(messages, tools).await,
+            Inner::Http { client, backend } => (client, backend),
+        };
+        let mut body = backend.body(messages, tools, false);
+        if self.filter_refused.load(Ordering::Relaxed) {
+            set_parameter_filter_off(&mut body);
         }
+        let mut relaxed = false;
+        let mut cap_dropped = false;
+        loop {
+            let dump = self.debug.as_ref().map(|sink| {
+                sink.request(
+                    &backend.url(false),
+                    authorization_note(&self.extra),
+                    header_names(backend.as_ref(), &self.extra),
+                    &body,
+                )
+            });
+            let rb = self.authorize(backend.as_ref(), client.post(backend.url(false)));
+            let resp = rb
+                .json(&body)
+                .timeout(http_timeout())
+                .send()
+                .await
+                .map_err(|e| transport_error(&e))?;
 
-        let parsed: Value = resp
-            .json()
-            .await
-            .map_err(|e| format!("bad response: {e}"))?;
-        self.backend.parse(parsed)
+            let status = resp.status();
+            if status.is_success() {
+                let text = resp
+                    .text()
+                    .await
+                    .map_err(|e| format!("bad response: {e}"))?;
+                if let (Some(sink), Some(id)) = (&self.debug, dump) {
+                    sink.response(id, status.as_u16(), &text);
+                }
+                let parsed: Value =
+                    serde_json::from_str(&text).map_err(|e| format!("bad response: {e}"))?;
+                return backend.parse(parsed);
+            }
+
+            let text = match resp.text().await {
+                Ok(t) => t,
+                Err(e) => {
+                    crate::error!("provider: could not read the error body: {e}");
+                    format!("<body unavailable: {e}>")
+                }
+            };
+            if let (Some(sink), Some(id)) = (&self.debug, dump) {
+                sink.response(id, status.as_u16(), &text);
+            }
+            if !relaxed && relax_parameter_filter(&mut body, status.as_u16(), &text) {
+                if !self.filter_refused.swap(true, Ordering::Relaxed) {
+                    crate::info!(
+                        "{}: the pool refused the parameter filter; retrying without it",
+                        backend.label()
+                    );
+                }
+                relaxed = true;
+                continue;
+            }
+            if !cap_dropped && output_cap_rejected(status.as_u16(), &text) {
+                crate::info!(
+                    "{}: the provider refused the output ceiling; retrying without it",
+                    backend.label()
+                );
+                backend.refuse_output_cap();
+                drop_output_cap(&mut body);
+                cap_dropped = true;
+                continue;
+            }
+            return Err(format!("{} {status}: {text}", backend.label()));
+        }
     }
 
     /// Streaming completion, retrying once when nothing was emitted yet (so a
@@ -611,8 +1271,9 @@ impl Provider {
         tools: &[Value],
         mut on_text: F,
     ) -> Result<(Message, Usage), String> {
-        let attempts = retries() + 1;
+        let attempts = self.attempts();
         let mut last = String::new();
+        let mut grew = false;
         for i in 1..=attempts {
             let mut emitted = false;
             let mut sink = |s: &str| {
@@ -626,10 +1287,25 @@ impl Provider {
                 }
                 Err(e) => {
                     last = e;
+                    if is_output_limit(&last) {
+                        if !grew && self.grow_output_limit() {
+                            grew = true;
+                            crate::info!(
+                                "stream was cut off at the output ceiling with nothing in it; retrying once with more room"
+                            );
+                            continue;
+                        }
+                        return Err(last);
+                    }
                     if emitted || i == attempts || !is_retryable(&last) {
                         return Err(last);
                     }
-                    crate::info!("stream failed ({last}); retrying {i}");
+                    let wait = self.backoff(i);
+                    crate::info!(
+                        "stream failed ({last}); retrying {i}/{attempts} in {:.1}s",
+                        wait.as_secs_f64()
+                    );
+                    tokio::time::sleep(wait).await;
                 }
             }
         }
@@ -642,29 +1318,84 @@ impl Provider {
         tools: &[Value],
         on_text: &mut (dyn FnMut(&str) + Send),
     ) -> Result<(Message, Usage), String> {
-        let body = self.backend.body(messages, tools, true);
-        let send = self
-            .backend
-            .auth(self.client.post(self.backend.url(true)))
-            .json(&body)
-            .send();
+        let (client, backend) = match &self.inner {
+            Inner::Custom(transport) => {
+                return transport.stream(messages, tools, on_text).await;
+            }
+            Inner::Http { client, backend } => (client, backend),
+        };
+        let mut body = backend.body(messages, tools, true);
+        if self.filter_refused.load(Ordering::Relaxed) {
+            set_parameter_filter_off(&mut body);
+        }
         // Bound the wait for response headers; the body is covered by the
         // per-chunk stall timeout below.
         let deadline = http_timeout();
-        let mut resp = tokio::time::timeout(deadline, send)
-            .await
-            .map_err(|_| format!("no response headers within {}s", deadline.as_secs()))?
-            .map_err(|e| format!("request failed: {e}"))?;
-
-        if !resp.status().is_success() {
+        let mut relaxed = false;
+        #[allow(unused_assignments)]
+        let mut dump_id: Option<usize> = None;
+        let mut cap_dropped = false;
+        let mut resp = loop {
+            let dump = self.debug.as_ref().map(|sink| {
+                sink.request(
+                    &backend.url(true),
+                    authorization_note(&self.extra),
+                    header_names(backend.as_ref(), &self.extra),
+                    &body,
+                )
+            });
+            dump_id = dump;
+            let send = self
+                .authorize(backend.as_ref(), client.post(backend.url(true)))
+                .json(&body)
+                .send();
+            let resp = tokio::time::timeout(deadline, send)
+                .await
+                .map_err(|_| format!("no response headers within {}s", deadline.as_secs()))?
+                .map_err(|e| transport_error(&e))?;
+            if resp.status().is_success() {
+                break resp;
+            }
             let status = resp.status();
             let text = match tokio::time::timeout(Duration::from_secs(10), resp.text()).await {
                 Ok(Ok(t)) => t,
-                _ => String::new(),
+                Ok(Err(e)) => {
+                    crate::error!("provider: could not read the error body: {e}");
+                    format!("<body unavailable: {e}>")
+                }
+                Err(_) => "<body read timed out after 10s>".to_string(),
             };
-            return Err(format!("{} {status}: {text}", self.backend.label()));
-        }
+            if let (Some(sink), Some(id)) = (&self.debug, dump) {
+                sink.response(id, status.as_u16(), &text);
+            }
+            if !relaxed && relax_parameter_filter(&mut body, status.as_u16(), &text) {
+                if !self.filter_refused.swap(true, Ordering::Relaxed) {
+                    crate::info!(
+                        "{}: the pool refused the parameter filter; retrying without it",
+                        backend.label()
+                    );
+                }
+                relaxed = true;
+                continue;
+            }
+            if !cap_dropped && output_cap_rejected(status.as_u16(), &text) {
+                crate::info!(
+                    "{}: the provider refused the output ceiling; retrying without it",
+                    backend.label()
+                );
+                backend.refuse_output_cap();
+                drop_output_cap(&mut body);
+                cap_dropped = true;
+                continue;
+            }
+            return Err(format!("{} {status}: {text}", backend.label()));
+        };
 
+        let status = resp.status().as_u16();
+        // The bytes the provider sent, kept only when a dump was asked for: the
+        // assembled message is Thegan's shape, and a rejection is easier to
+        // quote from what actually arrived.
+        let mut raw: Vec<u8> = Vec::new();
         let mut st = StreamState::default();
         // Byte buffer: we only decode complete SSE lines, so a multi-byte
         // character split across two network chunks cannot be corrupted.
@@ -687,6 +1418,9 @@ impl Provider {
                     return Err(format!("stream stalled: no data for {}s", stall.as_secs()));
                 }
             };
+            if self.debug.is_some() {
+                raw.extend_from_slice(&chunk);
+            }
             buf.extend_from_slice(&chunk);
             while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
                 let line: Vec<u8> = buf.drain(..=pos).collect();
@@ -704,7 +1438,7 @@ impl Provider {
                     st.done = true;
                     break 'stream;
                 }
-                self.backend.stream_event(data, &mut st, on_text)?;
+                backend.stream_event(data, &mut st, on_text)?;
                 if st.done {
                     break 'stream;
                 }
@@ -719,12 +1453,118 @@ impl Provider {
             }
         }
 
-        finalize(st)
+        let finished = finalize(st)?;
+        if let (Some(sink), Some(id)) = (&self.debug, dump_id) {
+            sink.response(id, status, &String::from_utf8_lossy(&raw));
+        }
+        Ok(finished)
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::{
+        endpoint_of, env_flag, parse_headers, ENDPOINT_ENV, HEADERS_ENV, INSECURE_TLS_ENV,
+    };
+
+    #[test]
+    fn the_parameter_filter_is_relaxed_once_and_only_when_it_was_asked_for() {
+        let filtered = "{\"error\":{\"code\":404,\"message\":\"No endpoints found that can handle the requested parameters\",\"metadata\":{\"failed_routing_step\":\"Filter by Parameters\"}}}";
+        let mut body = serde_json::json!({
+            "model": "m",
+            "provider": {"require_parameters": true, "only": ["openai"]}
+        });
+        assert!(relax_parameter_filter(&mut body, 404, filtered));
+        assert_eq!(body["provider"]["require_parameters"], false);
+        // The rest of the block is left alone: a pinned upstream stays pinned.
+        assert_eq!(body["provider"]["only"][0], "openai");
+        // A second pass changes nothing, so the caller retries exactly once.
+        assert!(!relax_parameter_filter(&mut body, 404, filtered));
+
+        // A 404 that is not about the filter is a real failure.
+        let mut body = serde_json::json!({"provider": {"require_parameters": true}});
+        assert!(!relax_parameter_filter(&mut body, 404, "no such model"));
+        // And a request that never asked for the filter has nothing to relax.
+        let mut body = serde_json::json!({"model": "m"});
+        assert!(!relax_parameter_filter(&mut body, 404, filtered));
+        assert!(!parameter_filter_rejected("no such model"));
+    }
+
+    #[test]
+    fn the_endpoint_record_names_the_url_and_the_header_names_never_values() {
+        let provider = Provider::new(Api::OpenRouter, "secret-key", "m");
+        let record = provider
+            .endpoint_record()
+            .expect("an HTTP provider has one");
+        assert!(
+            record.url.starts_with("https://openrouter.ai/"),
+            "{}",
+            record.url
+        );
+        assert_eq!(record.headers, vec!["authorization".to_string()]);
+        assert!(!record.url.contains("secret-key"));
+        assert!(!record.headers.iter().any(|h| h.contains("secret-key")));
+
+        let anthropic = Provider::new(Api::Anthropic, "secret-key", "m");
+        let record = anthropic.endpoint_record().unwrap();
+        assert!(record.headers.contains(&"x-api-key".to_string()));
+        assert!(record.headers.contains(&"anthropic-version".to_string()));
+    }
+
+    #[test]
+    fn the_endpoint_override_prefers_the_provider_then_the_generic_one() {
+        assert_eq!(
+            endpoint_of(None, None, "https://default"),
+            "https://default"
+        );
+        assert_eq!(
+            endpoint_of(None, Some("https://generic".into()), "https://default"),
+            "https://generic"
+        );
+        assert_eq!(
+            endpoint_of(
+                Some("https://own".into()),
+                Some("https://generic".into()),
+                "https://default"
+            ),
+            "https://own"
+        );
+        // An empty value is a mistake, not an instruction to post nowhere.
+        assert_eq!(
+            endpoint_of(Some("  ".into()), Some("https://generic".into()), "d"),
+            "https://generic"
+        );
+        assert_eq!(endpoint_of(Some(String::new()), None, "d"), "d");
+    }
+
+    #[test]
+    fn the_generic_endpoint_constant_is_named_where_a_reader_looks() {
+        assert_eq!(ENDPOINT_ENV, "THEGAN_ENDPOINT");
+        assert_eq!(HEADERS_ENV, "THEGAN_HEADERS");
+        assert_eq!(INSECURE_TLS_ENV, "THEGAN_INSECURE_TLS");
+    }
+
+    #[test]
+    fn headers_parse_as_name_value_pairs_and_the_bad_ones_are_reported() {
+        let (map, bad) = parse_headers(
+            "X-Api-Version: 2025-11-01 ; CF-Access-Client-Id: abc; ;nonsense; : novalue",
+        );
+        assert_eq!(map.get("x-api-version").unwrap(), "2025-11-01");
+        assert_eq!(map.get("cf-access-client-id").unwrap(), "abc");
+        // `nonsense` has no colon; `: novalue` has no name.
+        assert_eq!(bad, vec!["nonsense".to_string(), ": novalue".to_string()]);
+        assert_eq!(parse_headers("").0.len(), 0);
+    }
+
+    #[test]
+    fn the_insecure_switch_is_on_unless_it_is_explicitly_off() {
+        for on in ["1", "true", "yes", "on", "", "TRUE", " On "] {
+            assert!(env_flag(on), "{on:?} should be on");
+        }
+        for off in ["0", "false", "no", "off", "OFF", " No "] {
+            assert!(!env_flag(off), "{off:?} should be off");
+        }
+    }
     use super::*;
     use serde_json::json;
 
@@ -755,6 +1595,7 @@ mod tests {
                     },
                 }]),
                 tool_call_id: None,
+                reasoning_content: None,
             },
             Message::tool("call_1", "a.txt\nb.txt"),
         ]
@@ -797,9 +1638,16 @@ mod tests {
         );
         assert_eq!(body["messages"][3]["role"], "tool");
         assert_eq!(body["usage"]["include"], true); // OpenRouter-only field
-                                                    // OpenAI must not send OpenRouter's `usage.include`.
+                                                    // The ceiling that leaves room for the reasoning tokens as well as the
+                                                    // answer; OpenRouter reads `max_tokens`.
+        assert_eq!(body["max_tokens"], max_tokens());
+        // OpenAI must not send OpenRouter's `usage.include`, and reads
+        // `max_completion_tokens` (it rejects `max_tokens` on reasoning models).
         let b = OpenAi::openai("k", "m");
-        assert!(b.body(&history(), &tools(), true).get("usage").is_none());
+        let openai = b.body(&history(), &tools(), true);
+        assert!(openai.get("usage").is_none());
+        assert_eq!(openai["max_completion_tokens"], max_tokens());
+        assert!(openai.get("max_tokens").is_none());
     }
 
     #[test]
@@ -807,7 +1655,9 @@ mod tests {
         let b = Anthropic::new("k", "claude-x");
         let body = b.body(&history(), &tools(), false);
         assert_eq!(body["system"], "be brief");
-        assert_eq!(body["max_tokens"], 4096);
+        // Anthropic requires `max_tokens`, and reasoning tokens count against
+        // it, so the ceiling is generous (`THEGAN_MAX_TOKENS`).
+        assert_eq!(body["max_tokens"], max_tokens());
         // system is not a message
         assert_eq!(body["messages"][0]["role"], "user");
         // assistant carries a tool_use block
@@ -823,6 +1673,71 @@ mod tests {
         // tools converted to input_schema
         assert_eq!(body["tools"][0]["name"], "bash");
         assert!(body["tools"][0].get("input_schema").is_some());
+    }
+
+    #[test]
+    fn an_output_limit_is_not_a_transport_failure_but_grows_once() {
+        // A reply cut off at the ceiling is not transient — the same request
+        // meets the same ceiling — so it is never retried as a transport
+        // failure. It is handled by `grow_output_limit`, exactly once.
+        let cut_off = "model hit its output limit without producing anything";
+        assert!(is_output_limit(cut_off));
+        assert!(!is_retryable(cut_off));
+        // A transient failure still is.
+        assert!(is_retryable("openrouter 429: slow down"));
+        assert!(is_retryable("stream stalled: no data for 60s"));
+
+        // The growth is a doubling, capped so a request stays inside a model's
+        // own output maximum.
+        assert_eq!(grown_max_tokens(1_000), 2_000);
+        assert_eq!(grown_max_tokens(MAX_TOKENS_CEILING), MAX_TOKENS_CEILING);
+
+        let backend = OpenAi::openrouter("k", "m");
+        let before = backend.body(&history(), &tools(), false)["max_tokens"].clone();
+        if backend.grow_output_limit() {
+            let after = backend.body(&history(), &tools(), false)["max_tokens"].clone();
+            assert!(after.as_u64().unwrap() > before.as_u64().unwrap());
+        }
+        // At the ceiling there is nothing left to raise, and the caller must be
+        // told so rather than repeating a request that will be cut off again.
+        while backend.grow_output_limit() {}
+        assert!(!backend.grow_output_limit());
+    }
+
+    #[test]
+    fn a_refused_ceiling_is_dropped_and_not_sent_again() {
+        let backend = OpenAi::openrouter("k", "m");
+        assert!(backend
+            .body(&history(), &tools(), false)
+            .get("max_tokens")
+            .is_some());
+        // The provider refused it: the next request takes the provider's own
+        // default instead, and there is nothing left to grow.
+        backend.refuse_output_cap();
+        assert!(backend
+            .body(&history(), &tools(), false)
+            .get("max_tokens")
+            .is_none());
+        assert!(!backend.grow_output_limit());
+    }
+
+    #[test]
+    fn only_a_max_tokens_rejection_drops_the_ceiling() {
+        assert!(output_cap_rejected(
+            400,
+            "max_tokens: 32000 is greater than the maximum of 8192"
+        ));
+        assert!(output_cap_rejected(
+            402,
+            "This request requires more credits, or fewer max_tokens"
+        ));
+        assert!(output_cap_rejected(
+            400,
+            "maxOutputTokens exceeds the limit"
+        ));
+        // A different 400 is a real failure and must not lose the ceiling.
+        assert!(!output_cap_rejected(400, "unknown model id"));
+        assert!(!output_cap_rejected(500, "max_tokens"));
     }
 
     #[test]
@@ -933,8 +1848,35 @@ mod tests {
         let mut st = StreamState::default();
         let mut sink = |_: &str| {};
         let data = json!({"choices":[{"delta":{"tool_calls":[{"index":999999999,"id":"x"}]}}]});
-        assert!(b.stream_event(&data.to_string(), &mut st, &mut sink).is_err());
-        assert!(st.tool_calls.is_empty(), "must not allocate the accumulator");
+        assert!(b
+            .stream_event(&data.to_string(), &mut st, &mut sink)
+            .is_err());
+        assert!(
+            st.tool_calls.is_empty(),
+            "must not allocate the accumulator"
+        );
+    }
+
+    #[test]
+    fn a_rate_limit_is_retryable_and_a_bad_request_is_not() {
+        assert!(is_retryable("openrouter 429: rate limited"));
+        assert!(is_retryable("openai 503: unavailable"));
+        assert!(is_retryable("openai 408: timeout"));
+        assert!(!is_retryable("openrouter 404: no such model"));
+        assert!(!is_retryable("openai 400: bad request"));
+        // No status at all is a network or stall failure, which is transient.
+        assert!(is_retryable("connection reset by peer"));
+    }
+
+    #[test]
+    fn the_backoff_grows_then_holds() {
+        // One second, then double, and no more than thirty seconds plus a
+        // quarter of jitter.
+        let millis = |attempt| backoff(1_000, attempt).as_millis() as u64;
+        assert!((1_000..=1_250).contains(&millis(1)), "{}", millis(1));
+        assert!((2_000..=2_500).contains(&millis(2)), "{}", millis(2));
+        assert!((4_000..=5_000).contains(&millis(3)), "{}", millis(3));
+        assert!((30_000..=37_500).contains(&millis(9)), "{}", millis(9));
     }
 
     #[test]
@@ -944,7 +1886,9 @@ mod tests {
         let mut sink = |_: &str| {};
         let data = json!({"type":"content_block_start","index":999999999,
             "content_block":{"type":"tool_use","id":"t","name":"bash"}});
-        assert!(b.stream_event(&data.to_string(), &mut st, &mut sink).is_err());
+        assert!(b
+            .stream_event(&data.to_string(), &mut st, &mut sink)
+            .is_err());
         assert!(st.tool_calls.is_empty());
     }
 }

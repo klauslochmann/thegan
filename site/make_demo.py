@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
-"""Render the README demo GIF from the documented OpenWrt router run.
+"""Render the README demo GIF from a documented Raspberry Pi CLI run.
 
-The underlying run is real (Cudy/OpenWrt, aarch64, 2026-12-01): one shell
-tool call, the answer "ROUTER-OK — hostname: OpenWrt", 1.8 s and $0.002646.
+The underlying run is real (Raspberry Pi 3 Model B, armv7, Raspbian,
+2026-12-05): the question "How is the state of the system?" led to three shell
+tool calls, the answer "System looks healthy …", 4.0 s and $0.001257.
 Only the terminal presentation is reconstructed; this is not a phone capture.
 """
 from PIL import Image, ImageDraw, ImageFont
@@ -27,6 +28,19 @@ small = ImageFont.truetype(MONO, 17)
 tiny = ImageFont.truetype(SANS, 15)
 title_font = ImageFont.truetype(BOLD, 20)
 
+ASK = "How is the state of the system?"
+TOOL = "⚙  bash  ·  uptime; free -h; df -h"
+REPLY = [
+    "System looks healthy — Raspberry Pi, armv7",
+    "load 0.12 · 94% idle · 43.5 °C · 740 MiB free",
+    "0 failed units — nothing needs attention",
+]
+FOOT = [
+    "openrouter · deepseek/deepseek-v4.1-flash",
+    "host raspberrypi · 4.0 s · 3 tool calls",
+    "turn cost  $0.001257",
+]
+
 
 def base():
     im = Image.new("RGB", (W, H), BG)
@@ -37,7 +51,7 @@ def base():
     for i, c in enumerate(((255, 95, 86), (255, 189, 46), (39, 201, 63))):
         d.ellipse((48 + i * 25, 41, 60 + i * 25, 53), fill=c)
     d.text((142, 37), "Telegram · your private Thegan chat", font=small, fill=MUTED)
-    d.text((48, 94), "OpenWrt router · aarch64 · 2.2 MB static binary", font=tiny, fill=MUTED)
+    d.text((48, 94), "Raspberry Pi · armv7 · 2.2 MB static binary", font=tiny, fill=MUTED)
     return im, d
 
 
@@ -52,25 +66,20 @@ def bubble(d, box, lines, fill, outline=None, color=FG, f=font, gap=8):
 def render(step):
     im, d = base()
     # User request, styled as an outgoing Telegram message.
-    bubble(d, (350, 132, 910, 194), ["Run uname -n on the router."], (32, 63, 105), color=(239, 245, 255))
+    bubble(d, (350, 124, 910, 184), [ASK], (32, 63, 105), color=(239, 245, 255))
     if step >= 1:
-        d.text((56, 224), "thegan", font=small, fill=BLUE)
-        d.text((128, 224), "is working …", font=small, fill=MUTED)
+        d.text((56, 206), "thegan", font=small, fill=BLUE)
+        d.text((128, 206), "is working …", font=small, fill=MUTED)
     if step >= 2:
-        bubble(d, (52, 258, 910, 310), ["⚙  bash  ·  uname -n"], (18, 25, 43), outline=(45, 61, 98), color=WARM, f=small)
+        bubble(d, (52, 236, 910, 286), [TOOL], (18, 25, 43), outline=(45, 61, 98), color=WARM, f=small)
     if step >= 3:
-        bubble(d, (52, 332, 910, 390), ["ROUTER-OK — hostname: OpenWrt"], (15, 35, 43), outline=(37, 92, 88), color=GREEN)
+        bubble(d, (52, 306, 910, 416), REPLY, (15, 35, 43), outline=(37, 92, 88), color=GREEN)
     if step >= 4:
-        lines = [
-            "openrouter · deepseek/deepseek-v4.1-flash",
-            "host OpenWrt · 1.8 s · 1 tool call",
-            "turn cost  $0.002646",
-        ]
-        y = 416
-        for i, line in enumerate(lines):
+        y = 434
+        for i, line in enumerate(FOOT):
             d.text((58, y), line, font=small, fill=GREEN if i == 2 else MUTED)
-            y += 25
-    d.text((48, H - 43), "reconstructed from a real end-to-end run", font=tiny, fill=(103, 118, 154))
+            y += 24
+    d.text((48, H - 40), "reconstructed from a real end-to-end run", font=tiny, fill=(103, 118, 154))
     return im
 
 
@@ -98,8 +107,8 @@ def svg_text(x, y, text, cls="body", fill=None):
     return f'<text x="{x}" y="{y}" class="{cls}"{extra}>{html.escape(text)}</text>'
 
 parts = [f'''<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{H}" viewBox="0 0 {W} {H}" role="img" aria-labelledby="title desc">
-<title id="title">Thegan on an OpenWrt router</title>
-<desc id="desc">A Telegram request runs one shell tool call on the router and returns ROUTER-OK with the turn cost. Reconstructed from a real run.</desc>
+<title id="title">Thegan on a Raspberry Pi</title>
+<desc id="desc">A Telegram question about the system state runs three shell tool calls on the Pi and returns a health summary with the turn cost. Reconstructed from a real run.</desc>
 <style>
   .body {{ font: 22px 'DejaVu Sans Mono', monospace; fill: #e2e8f6; }}
   .small {{ font: 17px 'DejaVu Sans Mono', monospace; fill: #8b9bbb; }}
@@ -120,23 +129,25 @@ parts = [f'''<svg xmlns="http://www.w3.org/2000/svg" width="{W}" height="{H}" vi
 <circle cx="54" cy="47" r="6" fill="#ff5f56"/><circle cx="79" cy="47" r="6" fill="#ffbd2e"/><circle cx="104" cy="47" r="6" fill="#27c93f"/>
 ''',
 svg_text(142, 54, "Telegram · your private Thegan chat", "title"),
-svg_text(48, 112, "OpenWrt router · aarch64 · 2.2 MB static binary", "tiny"),
-'''<rect x="350" y="132" width="560" height="62" rx="14" fill="#203f69"/>
+svg_text(48, 112, "Raspberry Pi · armv7 · 2.2 MB static binary", "tiny"),
+'''<rect x="350" y="124" width="560" height="60" rx="14" fill="#203f69"/>
 ''',
-svg_text(368, 172, "Run uname -n on the router.", "body", "#eff5ff"),
+svg_text(368, 164, ASK, "body", "#eff5ff"),
 '''<g class="step s1">''',
-svg_text(56, 244, "thegan", "small", "#7c9cff"),
-svg_text(128, 244, "is working …", "small"),
-'''</g><g class="step s2"><rect x="52" y="258" width="858" height="52" rx="14" fill="#12192b" stroke="#2d3d62" stroke-width="2"/>
+svg_text(56, 226, "thegan", "small", "#7c9cff"),
+svg_text(128, 226, "is working …", "small"),
+'''</g><g class="step s2"><rect x="52" y="236" width="858" height="50" rx="14" fill="#12192b" stroke="#2d3d62" stroke-width="2"/>
 ''',
-svg_text(70, 292, "⚙  bash  ·  uname -n", "small", "#ffbe6e"),
-'''</g><g class="step s3"><rect x="52" y="332" width="858" height="58" rx="14" fill="#0f232b" stroke="#255c58" stroke-width="2"/>
+svg_text(70, 270, TOOL, "small", "#ffbe6e"),
+'''</g><g class="step s3"><rect x="52" y="306" width="858" height="110" rx="14" fill="#0f232b" stroke="#255c58" stroke-width="2"/>
 ''',
-svg_text(70, 370, "ROUTER-OK — hostname: OpenWrt", "body", "#4ee0c0"),
+svg_text(70, 340, REPLY[0], "body", "#4ee0c0"),
+svg_text(70, 370, REPLY[1], "body", "#4ee0c0"),
+svg_text(70, 400, REPLY[2], "body", "#4ee0c0"),
 '''</g><g class="step s4">''',
-svg_text(58, 436, "openrouter · deepseek/deepseek-v4.1-flash", "small"),
-svg_text(58, 461, "host OpenWrt · 1.8 s · 1 tool call", "small"),
-svg_text(58, 486, "turn cost  $0.002646", "small", "#4ee0c0"),
+svg_text(58, 449, FOOT[0], "small"),
+svg_text(58, 473, FOOT[1], "small"),
+svg_text(58, 497, FOOT[2], "small", "#4ee0c0"),
 '''</g>''',
 svg_text(48, H - 25, "reconstructed from a real end-to-end run", "tiny"),
 "</svg>\n",

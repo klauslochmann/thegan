@@ -9,10 +9,14 @@
 //!   (`call_0`, …) and resolve the function name back from the history.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{json, Value};
 
-use super::{env_str, Backend, Content, FunctionCall, Message, Part, StreamState, ToolCall, Usage};
+use super::{
+    endpoint, grown_max_tokens, max_tokens, Backend, Content, FunctionCall, Message, Part,
+    StreamState, ToolCall, Usage, GOOGLE_URL_ENV,
+};
 
 const GOOGLE_BASE: &str = "https://generativelanguage.googleapis.com/v1beta/models";
 
@@ -20,21 +24,19 @@ pub(crate) struct Google {
     key: String,
     model: String,
     base: String,
-    max_tokens: Option<u64>,
+    /// The output ceiling, in tokens (`THEGAN_MAX_TOKENS`). Reasoning tokens
+    /// count against it, so the default is generous. `0` means a provider
+    /// refused the ceiling and the request goes without one.
+    max_tokens: AtomicU64,
 }
 
 impl Google {
     pub fn new(key: &str, model: &str) -> Self {
-        // Only send `maxOutputTokens` when explicitly configured.
-        let max_tokens = std::env::var("THEGAN_MAX_TOKENS")
-            .ok()
-            .and_then(|v| v.parse::<u64>().ok())
-            .filter(|&v| v > 0);
         Self {
             key: key.into(),
             model: model.into(),
-            base: env_str("THEGAN_GOOGLE_URL", GOOGLE_BASE),
-            max_tokens,
+            base: endpoint(GOOGLE_URL_ENV, GOOGLE_BASE),
+            max_tokens: AtomicU64::new(max_tokens()),
         }
     }
 }
@@ -78,6 +80,10 @@ impl Backend for Google {
         "google"
     }
 
+    fn header_names(&self) -> Vec<&'static str> {
+        vec!["x-goog-api-key"]
+    }
+
     fn url(&self, stream: bool) -> String {
         if stream {
             format!("{}/{}:streamGenerateContent?alt=sse", self.base, self.model)
@@ -88,6 +94,23 @@ impl Backend for Google {
 
     fn auth(&self, rb: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
         rb.header("x-goog-api-key", &self.key)
+    }
+
+    fn grow_output_limit(&self) -> bool {
+        let current = self.max_tokens.load(Ordering::Relaxed);
+        if current == 0 {
+            return false;
+        }
+        let next = grown_max_tokens(current);
+        if next <= current {
+            return false;
+        }
+        self.max_tokens.store(next, Ordering::Relaxed);
+        true
+    }
+
+    fn refuse_output_cap(&self) {
+        self.max_tokens.store(0, Ordering::Relaxed);
     }
 
     fn body(&self, messages: &[Message], tools: &[Value], _stream: bool) -> Value {
@@ -123,8 +146,16 @@ impl Backend for Google {
                     if let Some(calls) = &m.tool_calls {
                         for tc in calls {
                             names.insert(tc.id.clone(), tc.function.name.clone());
-                            let args: Value = serde_json::from_str(&tc.function.arguments)
-                                .unwrap_or_else(|_| json!({}));
+                            let args: Value = match serde_json::from_str(&tc.function.arguments) {
+                                Ok(v) => v,
+                                Err(e) => {
+                                    crate::error!(
+                                        "google: tool call {} has invalid JSON arguments: {e}",
+                                        tc.function.name
+                                    );
+                                    json!({})
+                                }
+                            };
                             parts.push(json!({
                                 "functionCall": { "name": tc.function.name, "args": args }
                             }));
@@ -133,12 +164,15 @@ impl Backend for Google {
                     contents.push(json!({"role": "model", "parts": parts}));
                 }
                 "tool" => {
-                    let name = m
-                        .tool_call_id
-                        .as_ref()
-                        .and_then(|id| names.get(id))
-                        .cloned()
-                        .unwrap_or_else(|| "unknown".into());
+                    let name = match m.tool_call_id.as_ref().and_then(|id| names.get(id)) {
+                        Some(name) => name.clone(),
+                        None => {
+                            crate::error!(
+                                "google: tool result has no matching call id; sending name \"unknown\""
+                            );
+                            "unknown".into()
+                        }
+                    };
                     let part = json!({
                         "functionResponse": {
                             "name": name,
@@ -173,8 +207,9 @@ impl Backend for Google {
         if !tools.is_empty() {
             body["tools"] = json!([{ "functionDeclarations": convert_tools(tools) }]);
         }
-        if let Some(mt) = self.max_tokens {
-            body["generationConfig"] = json!({ "maxOutputTokens": mt });
+        if self.max_tokens.load(Ordering::Relaxed) > 0 {
+            body["generationConfig"] =
+                json!({ "maxOutputTokens": self.max_tokens.load(Ordering::Relaxed) });
         }
         body
     }
@@ -225,6 +260,7 @@ impl Backend for Google {
                 Some(tool_calls)
             },
             tool_call_id: None,
+            reasoning_content: None,
         };
         Ok((message, usage_from(&v)))
     }

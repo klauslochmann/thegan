@@ -1,5 +1,5 @@
 [Unit]
-Description=Run a Thegan one-shot job on a schedule
+Description=Run a scheduled Thegan job
 
 [Timer]
 OnCalendar=daily

@@ -94,6 +94,7 @@ EOF
     cat > "$cfgdir/env.example" <<'EOF'
 # Thegan configuration — copy to env in this directory, fill in, chmod 600.
 # Full reference: https://thegan.klauslochmann.com/docs.html
+# Manual CLI/service starts read this file too; exported variables win.
 TELEGRAM_TOKEN=
 OPENROUTER_API_KEY=
 # Your own Telegram chat id: message @userinfobot in Telegram; it replies with your id.
