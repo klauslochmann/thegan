@@ -174,6 +174,7 @@ pub async fn run(
                         "completion_tokens": stats.completion_tokens,
                         "total_tokens": stats.total_tokens,
                         "cost_usd": stats.cost_known.then_some(stats.cost),
+                        "reasoning_tokens": stats.reasoning_known.then_some(stats.reasoning_tokens),
                         "elapsed_ms": stats.elapsed_ms,
                     }),
                 )

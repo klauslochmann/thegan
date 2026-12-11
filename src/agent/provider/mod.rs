@@ -679,6 +679,10 @@ pub struct Usage {
     /// `THEGAN_PRICE_*` fallback) reports one; `None` when unknown, so the
     /// footer can say so instead of silently dropping the field.
     pub cost: Option<f64>,
+    /// Reasoning tokens, a part of `completion_tokens`, when the provider
+    /// reports them (OpenAI and OpenRouter: `completion_tokens_details`);
+    /// `None` when it does not, so "not reported" never reads as "none".
+    pub reasoning_tokens: Option<u64>,
 }
 
 /// Partial tool call assembled while a stream is running.
@@ -1876,6 +1880,31 @@ mod tests {
         assert_eq!(call.function.name, "bash");
         assert_eq!(call.function.arguments, "{\"command\":\"ls\"}");
         assert_eq!(usage.total_tokens, 10);
+    }
+
+    #[test]
+    fn reasoning_tokens_are_read_when_reported() {
+        let b = OpenAi::openrouter("k", "m");
+        let mut st = StreamState::default();
+        let mut sink = |_: &str| {};
+        let data = json!({"choices":[],"usage":{
+            "prompt_tokens":40,"completion_tokens":66,"total_tokens":106,
+            "completion_tokens_details":{"reasoning_tokens":58}}});
+        b.stream_event(&data.to_string(), &mut st, &mut sink)
+            .unwrap();
+        assert_eq!(st.usage.completion_tokens, 66);
+        assert_eq!(st.usage.reasoning_tokens, Some(58));
+    }
+
+    #[test]
+    fn missing_reasoning_tokens_stay_unknown() {
+        let b = OpenAi::openrouter("k", "m");
+        let mut st = StreamState::default();
+        let mut sink = |_: &str| {};
+        let data = json!({"choices":[],"usage":{"prompt_tokens":40,"completion_tokens":7,"total_tokens":47}});
+        b.stream_event(&data.to_string(), &mut st, &mut sink)
+            .unwrap();
+        assert_eq!(st.usage.reasoning_tokens, None);
     }
 
     #[test]
