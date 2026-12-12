@@ -662,6 +662,11 @@ pub struct ToolCall {
     #[serde(rename = "type")]
     pub kind: String,
     pub function: FunctionCall,
+    /// Opaque signature a provider attached to the call and wants back with
+    /// it on the next request (Gemini's `thoughtSignature`). Never sent to
+    /// OpenAI-compatible endpoints.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signature: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -692,6 +697,7 @@ pub struct ToolAccum {
     pub kind: String,
     pub name: String,
     pub arguments: String,
+    pub signature: Option<String>,
 }
 
 /// State accumulated across a streaming response, shared by all backends.
@@ -743,6 +749,7 @@ pub(crate) fn tool_calls_from(acc: Vec<ToolAccum>) -> Option<Vec<ToolCall>> {
         acc.into_iter()
             .map(|a| ToolCall {
                 id: a.id,
+                signature: a.signature,
                 kind: if a.kind.is_empty() {
                     "function".into()
                 } else {
@@ -1633,6 +1640,7 @@ mod tests {
                         name: "bash".into(),
                         arguments: "{\"command\":\"ls\"}".into(),
                     },
+                    signature: None,
                 }]),
                 tool_call_id: None,
                 reasoning_content: None,
@@ -1819,6 +1827,64 @@ mod tests {
         let schema = &decl["parametersJsonSchema"];
         assert_eq!(schema["additionalProperties"], false);
         assert!(schema.get("$schema").is_none());
+    }
+
+    #[test]
+    fn gemini_gets_its_thought_signature_back() {
+        // Gemini answers 400 "missing a thought_signature" when a replayed
+        // functionCall part lacks the signature it came with.
+        let b = Google::new("k", "gemini-x");
+        let part = json!({
+            "functionCall": {"name": "read", "args": {"path": "a"}},
+            "thoughtSignature": "sig-1"
+        });
+        let reply = json!({"candidates": [{"content": {"parts": [part]}}]});
+        let (parsed, _) = b.parse(reply).unwrap();
+
+        let mut st = StreamState::default();
+        let chunk = json!({"candidates": [{"content": {"parts": [part]}}]});
+        b.stream_event(&chunk.to_string(), &mut st, &mut |_| {})
+            .unwrap();
+        let streamed = Message {
+            role: "assistant".into(),
+            content: None,
+            tool_calls: tool_calls_from(st.tool_calls),
+            tool_call_id: None,
+            reasoning_content: None,
+        };
+
+        for msg in [parsed, streamed] {
+            let call_id = msg.tool_calls.as_ref().unwrap()[0].id.clone();
+            let mut msgs = history();
+            msgs.push(msg);
+            msgs.push(Message::tool(&call_id, "ok"));
+            let body = b.body(&msgs, &[], false);
+            let sent = body["contents"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .flat_map(|c| c["parts"].as_array().unwrap().iter())
+                .rfind(|p| p.get("functionCall").is_some())
+                .unwrap();
+            assert_eq!(sent["thoughtSignature"], "sig-1");
+        }
+    }
+
+    #[test]
+    fn a_tool_call_signature_is_not_sent_to_openai_compatible_endpoints() {
+        let call = ToolCall {
+            id: "c".into(),
+            kind: "function".into(),
+            function: FunctionCall {
+                name: "read".into(),
+                arguments: "{}".into(),
+            },
+            signature: None,
+        };
+        assert!(serde_json::to_value(&call)
+            .unwrap()
+            .get("signature")
+            .is_none());
     }
 
     #[test]

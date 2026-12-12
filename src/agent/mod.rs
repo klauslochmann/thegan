@@ -1413,6 +1413,7 @@ mod tests {
                 name: name.into(),
                 arguments: args.to_string(),
             },
+            signature: None,
         }
     }
 

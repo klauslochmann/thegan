@@ -670,6 +670,7 @@ mod tests {
                 name: name.into(),
                 arguments: args.into(),
             },
+            signature: None,
         }
     }
 
@@ -742,6 +743,7 @@ mod tests {
                 name: "edit".into(),
                 arguments: r#"{"path": "src/main.rs", "old": "x"#.into(),
             },
+            signature: None,
         };
         let rendered = super::render_call(&call);
         assert_ne!(rendered, "edit()", "arguments silently dropped");
