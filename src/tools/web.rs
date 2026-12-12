@@ -443,7 +443,8 @@ async fn ddg_instant(client: &reqwest::Client, query: &str) -> Result<Vec<Hit>, 
 }
 
 fn parse_ddg(text: &str) -> Result<Vec<Hit>, String> {
-    let v: Value = serde_json::from_str(text).map_err(|e| format!("duckduckgo: invalid JSON: {e}"))?;
+    let v: Value =
+        serde_json::from_str(text).map_err(|e| format!("duckduckgo: invalid JSON: {e}"))?;
     let mut out = Vec::new();
     let abstract_text = str_of(&v, "AbstractText");
     if !abstract_text.is_empty() {
@@ -501,7 +502,8 @@ async fn wikipedia(
 }
 
 fn parse_wikipedia(text: &str, count: usize) -> Result<Vec<Hit>, String> {
-    let v: Value = serde_json::from_str(text).map_err(|e| format!("wikipedia: invalid JSON: {e}"))?;
+    let v: Value =
+        serde_json::from_str(text).map_err(|e| format!("wikipedia: invalid JSON: {e}"))?;
     let mut out = Vec::new();
     if let Some(arr) = v.pointer("/query/search").and_then(Value::as_array) {
         for r in arr.iter().take(count) {
@@ -1128,7 +1130,9 @@ mod tests {
         assert_eq!(hits[0].title, "A");
         assert_eq!(hits[1].snippet, "snippet b");
         // An error payload (no `items`) yields no hits rather than panicking.
-        assert!(parse_google(r#"{"error":{"code":403}}"#, 5).unwrap().is_empty());
+        assert!(parse_google(r#"{"error":{"code":403}}"#, 5)
+            .unwrap()
+            .is_empty());
     }
 
     #[test]

@@ -31,7 +31,16 @@ pub(crate) mod full_disk {
         // SAFETY: plain libc calls on a pointer to a local.
         unsafe {
             signal(SIGXFSZ, SIG_IGN);
-            assert_eq!(setrlimit(RLIMIT_FSIZE, &Rlimit { cur: limit, max: limit }), 0);
+            assert_eq!(
+                setrlimit(
+                    RLIMIT_FSIZE,
+                    &Rlimit {
+                        cur: limit,
+                        max: limit
+                    }
+                ),
+                0
+            );
         }
         step(&payload);
         true

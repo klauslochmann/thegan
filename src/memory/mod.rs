@@ -876,7 +876,11 @@ mod tests {
         fn model(&self) -> &str {
             "scripted"
         }
-        fn complete<'a>(&'a self, _: &'a [Message], _: &'a [serde_json::Value]) -> crate::agent::TurnFuture<'a> {
+        fn complete<'a>(
+            &'a self,
+            _: &'a [Message],
+            _: &'a [serde_json::Value],
+        ) -> crate::agent::TurnFuture<'a> {
             let text = self.0;
             Box::pin(async move {
                 Ok((
@@ -914,9 +918,14 @@ mod tests {
         std::fs::create_dir_all(dir.join("log.jsonl.tmp")).unwrap();
         assert!(m.promote(&e.id).is_err(), "precondition: the rewrite fails");
         let _ = m.promote(&e.id);
-        let staged = store::read_proposed(&dir).matches("t580 runs Debian 13").count();
+        let staged = store::read_proposed(&dir)
+            .matches("t580 runs Debian 13")
+            .count();
         let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(staged, 0, "failed promotions staged the entry {staged} time(s)");
+        assert_eq!(
+            staged, 0,
+            "failed promotions staged the entry {staged} time(s)"
+        );
     }
 
     /// `read_core` turns an unreadable profile (here: a hand-edited file
@@ -933,8 +942,12 @@ mod tests {
         m.add("likes tea", vec![], "user").unwrap();
         let original: &[u8] = b"## Profile\n- lives in K\xf6ln\n- owns a t580\n";
         std::fs::write(store::core_path(&dir), original).unwrap();
-        let provider = Provider::with_transport(std::sync::Arc::new(Scripted("## Profile\n- likes tea\n")));
-        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let provider =
+            Provider::with_transport(std::sync::Arc::new(Scripted("## Profile\n- likes tea\n")));
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
         let result = rt.block_on(m.curate(&provider));
         let after = std::fs::read(store::core_path(&dir)).unwrap();
         let _ = std::fs::remove_dir_all(&dir);

@@ -250,7 +250,10 @@ fn drop_output_cap(body: &mut Value) {
         obj.remove("max_tokens");
         obj.remove("max_completion_tokens");
         // Gemini nests its ceiling.
-        if let Some(config) = obj.get_mut("generationConfig").and_then(Value::as_object_mut) {
+        if let Some(config) = obj
+            .get_mut("generationConfig")
+            .and_then(Value::as_object_mut)
+        {
             config.remove("maxOutputTokens");
             if config.is_empty() {
                 obj.remove("generationConfig");
@@ -762,7 +765,10 @@ pub(crate) fn finalize(st: StreamState) -> Result<(Message, Usage), String> {
         return Err("stream ended unexpectedly (connection closed before completion)".into());
     }
     // OpenAI says `length`, Anthropic `max_tokens`, Gemini `MAX_TOKENS`.
-    let cut_off = matches!(st.finish.as_deref(), Some("length" | "max_tokens" | "MAX_TOKENS"));
+    let cut_off = matches!(
+        st.finish.as_deref(),
+        Some("length" | "max_tokens" | "MAX_TOKENS")
+    );
     if cut_off && st.tool_calls.is_empty() && st.content.is_empty() {
         return Err("model hit its output limit without producing anything".into());
     }
@@ -1968,7 +1974,8 @@ mod tests {
     fn the_largest_retry_count_does_not_overflow() {
         let provider = Provider::with_backend(Box::new(OpenAi::openrouter("k", "m")), "m")
             .with_retries(u32::MAX, 0);
-        let attempts = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| provider.attempts()));
+        let attempts =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| provider.attempts()));
         assert!(
             matches!(attempts, Ok(n) if n >= 1),
             "attempts() overflowed: {attempts:?}"
@@ -2065,7 +2072,10 @@ mod tests {
         use std::sync::atomic::AtomicUsize;
 
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}/v1/chat/completions", listener.local_addr().unwrap());
+        let url = format!(
+            "http://{}/v1/chat/completions",
+            listener.local_addr().unwrap()
+        );
         let requests = Arc::new(AtomicUsize::new(0));
         let counter = requests.clone();
         std::thread::spawn(move || {
@@ -2083,9 +2093,15 @@ mod tests {
             }
         });
 
-        let backend = Local { inner: OpenAi::openrouter("k", "m"), url };
+        let backend = Local {
+            inner: OpenAi::openrouter("k", "m"),
+            url,
+        };
         let provider = Provider::with_backend(Box::new(backend), "m").with_retries(0, 0);
-        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
         let result = rt.block_on(provider.stream_complete(&history(), &[], |_| {}));
         assert!(result.is_err(), "precondition: the reply is always cut off");
         assert_eq!(
@@ -2102,7 +2118,10 @@ mod tests {
     fn a_broken_response_body_keeps_its_cause() {
         use std::io::{Read as _, Write as _};
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let url = format!("http://{}/v1/chat/completions", listener.local_addr().unwrap());
+        let url = format!(
+            "http://{}/v1/chat/completions",
+            listener.local_addr().unwrap()
+        );
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(mut s) = stream else { break };
@@ -2114,10 +2133,19 @@ mod tests {
                 );
             }
         });
-        let backend = Local { inner: OpenAi::openrouter("k", "m"), url };
+        let backend = Local {
+            inner: OpenAi::openrouter("k", "m"),
+            url,
+        };
         let provider = Provider::with_backend(Box::new(backend), "m").with_retries(0, 0);
-        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
         let err = rt.block_on(provider.complete(&history(), &[])).unwrap_err();
-        assert!(err.contains("caused by"), "cause of the body failure lost: {err:?}");
+        assert!(
+            err.contains("caused by"),
+            "cause of the body failure lost: {err:?}"
+        );
     }
 }

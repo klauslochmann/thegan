@@ -1155,7 +1155,10 @@ mod tests {
 
         super::write_file_atomically(link.to_str().unwrap(), "new").unwrap();
 
-        let link_is_link = std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink();
+        let link_is_link = std::fs::symlink_metadata(&link)
+            .unwrap()
+            .file_type()
+            .is_symlink();
         let content = std::fs::read_to_string(&real).unwrap();
         let mode = std::fs::metadata(&real).unwrap().permissions().mode() & 0o777;
         let leftovers = std::fs::read_dir(&dir).unwrap().count();

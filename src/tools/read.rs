@@ -36,7 +36,9 @@ pub fn run(args: &serde_json::Value) -> String {
     if offset > total {
         return format!("error: offset {offset} is past the end ({total} lines)");
     }
-    let end = limit.map_or(total, |l| (offset - 1).saturating_add(l as usize).min(total));
+    let end = limit.map_or(total, |l| {
+        (offset - 1).saturating_add(l as usize).min(total)
+    });
     let mut out = lines[offset - 1..end].join("\n");
     if end < total {
         out.push_str(&format!(

@@ -951,7 +951,13 @@ fn tool_batch(
             parallel.push((
                 index,
                 scope.spawn(|| {
-                    dispatch_tool(tools, memory, &call.function.name, &call.function.arguments, cancel)
+                    dispatch_tool(
+                        tools,
+                        memory,
+                        &call.function.name,
+                        &call.function.arguments,
+                        cancel,
+                    )
                 }),
             ));
         }
@@ -1477,7 +1483,10 @@ mod tests {
     fn a_batch_keeps_the_order_the_model_asked_in() {
         let dir = scratch("order");
         let calls = vec![
-            tool_call("bash", serde_json::json!({"command": "sleep 0.3; echo first"})),
+            tool_call(
+                "bash",
+                serde_json::json!({"command": "sleep 0.3; echo first"}),
+            ),
             tool_call("bash", serde_json::json!({"command": "echo second"})),
             tool_call("bash", serde_json::json!({"command": "echo third"})),
         ];
@@ -1512,7 +1521,10 @@ mod tests {
         let registry = ToolRegistry::new(dir.join("jobs"));
         let memory = Memory::new(cfg(&["m"], "m").memory);
         let results = run_tool_batch(&registry, &memory, &calls, &AtomicBool::new(false));
-        assert!(results.iter().all(|r| r.starts_with("edited")), "{results:?}");
+        assert!(
+            results.iter().all(|r| r.starts_with("edited")),
+            "{results:?}"
+        );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "3\n");
         let _ = std::fs::remove_dir_all(&dir);
     }

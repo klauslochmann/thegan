@@ -2585,7 +2585,10 @@ async fn send_file_with(
                     }
                     // A 200 with an unparsable or unexpected body is a proxy
                     // in the way, not a rejection: retry, like `tg_post`.
-                    last_err = format!("{status}: invalid response {}", crate::log::snippet(&text, 120));
+                    last_err = format!(
+                        "{status}: invalid response {}",
+                        crate::log::snippet(&text, 120)
+                    );
                     (true, attempt as u64)
                 } else {
                     let detail = value
@@ -2599,7 +2602,10 @@ async fn send_file_with(
                         .and_then(|v| v["parameters"]["retry_after"].as_u64())
                         .unwrap_or(attempt as u64)
                         .clamp(1, 30);
-                    (status.as_u16() == 429 || status.is_server_error(), retry_after)
+                    (
+                        status.as_u16() == 429 || status.is_server_error(),
+                        retry_after,
+                    )
                 }
             }
             Err(e) => {
@@ -2609,13 +2615,17 @@ async fn send_file_with(
             }
         };
         if attempt < ATTEMPTS && retryable {
-            crate::info!("telegram upload {name}: {last_err}; retry {attempt}/{ATTEMPTS} in {delay}s");
+            crate::info!(
+                "telegram upload {name}: {last_err}; retry {attempt}/{ATTEMPTS} in {delay}s"
+            );
             tokio::time::sleep(Duration::from_secs(delay)).await;
             continue;
         }
         break;
     }
-    crate::error!("telegram upload {name} for chat {chat_id} failed after {ATTEMPTS} attempt(s): {last_err}");
+    crate::error!(
+        "telegram upload {name} for chat {chat_id} failed after {ATTEMPTS} attempt(s): {last_err}"
+    );
     Err(format!("could not send {name}: {last_err}"))
 }
 
@@ -2649,9 +2659,9 @@ impl crate::config::Sender for TelegramSender {
         // runtime, where a nested `block_on` would panic; the upload therefore
         // runs on its own thread with its own runtime — the same route the web
         // and MCP tools take.
-        crate::tools::web::run_http(move || async move {
-            send_file(&cfg, &path, &caption, kind).await
-        })
+        crate::tools::web::run_http(
+            move || async move { send_file(&cfg, &path, &caption, kind).await },
+        )
     }
 }
 
@@ -3002,7 +3012,10 @@ mod tests {
                     .push_str(&String::from_utf8_lossy(&raw));
                 let (status, body) = if fail_first && !sorted {
                     sorted = true;
-                    ("500 Internal Server Error", r#"{"ok":false,"description":"boom"}"#.to_string())
+                    (
+                        "500 Internal Server Error",
+                        r#"{"ok":false,"description":"boom"}"#.to_string(),
+                    )
                 } else {
                     (
                         "200 OK",
@@ -3194,11 +3207,10 @@ mod tests {
     /// dependency, and Telegram validates the type anyway — a file that is not
     /// really a PNG would be rejected by `sendPhoto` and the test would notice.
     const PNG_2X2: [u8; 72] = [
-        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d,
-        0x49, 0x48, 0x44, 0x52, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x02,
-        0x08, 0x02, 0x00, 0x00, 0x00, 0xfd, 0xd4, 0x9a, 0x73, 0x00, 0x00, 0x00,
-        0x0f, 0x49, 0x44, 0x41, 0x54, 0x78, 0xda, 0x63, 0x60, 0x38, 0xc1, 0x00,
-        0x42, 0x10, 0x0a, 0x00, 0x15, 0xee, 0x03, 0x21, 0x11, 0xc9, 0xab, 0x9b,
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x02, 0x08, 0x02, 0x00, 0x00, 0x00, 0xfd,
+        0xd4, 0x9a, 0x73, 0x00, 0x00, 0x00, 0x0f, 0x49, 0x44, 0x41, 0x54, 0x78, 0xda, 0x63, 0x60,
+        0x38, 0xc1, 0x00, 0x42, 0x10, 0x0a, 0x00, 0x15, 0xee, 0x03, 0x21, 0x11, 0xc9, 0xab, 0x9b,
         0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
     ];
 
@@ -3503,12 +3515,19 @@ mod tests {
         let inputs = [
             long_line.clone(),
             format!("```\n{long_line}\n```"),
-            format!("text\n```rust\n{}\n```\n{long_line}", "let a = 1;\n".repeat(900)),
+            format!(
+                "text\n```rust\n{}\n```\n{long_line}",
+                "let a = 1;\n".repeat(900)
+            ),
             "ä".repeat(9_999),
         ];
         for text in &inputs {
             for part in crate::tgmd::chunk_md(text, MD_CHUNK) {
-                assert!(part.chars().count() <= MAX_LEN, "part of {} chars", part.chars().count());
+                assert!(
+                    part.chars().count() <= MAX_LEN,
+                    "part of {} chars",
+                    part.chars().count()
+                );
             }
         }
     }

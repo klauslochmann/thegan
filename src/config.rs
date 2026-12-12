@@ -14,7 +14,8 @@ use std::path::{Path, PathBuf};
 pub trait Sender: Send + Sync {
     /// Upload `path` as `kind` (document or photo) with an optional caption.
     /// Returns `(message_id, filename)` on success.
-    fn send_file(&self, path: &str, caption: &str, kind: FileKind) -> Result<(i64, String), String>;
+    fn send_file(&self, path: &str, caption: &str, kind: FileKind)
+        -> Result<(i64, String), String>;
 }
 
 /// The two Bot API renderings the tool offers. Lives next to the trait so it
@@ -302,7 +303,11 @@ impl Config {
     /// warns — that is exactly the shape of "a 1M model that gets sloppy past
     /// 200k, compact at 100k".
     pub fn compaction_notice(&self) -> (bool, String) {
-        compaction_notice_for(self.context_window, self.compact_threshold, self.compact_at_set)
+        compaction_notice_for(
+            self.context_window,
+            self.compact_threshold,
+            self.compact_at_set,
+        )
     }
 
     /// Full Telegram configuration: token and chat are required. Used by
@@ -1151,11 +1156,20 @@ mod tests {
         // A tiny window must not produce a zero-token budget (which would
         // compact on every single call).
         assert_eq!(compact_threshold_for(None, Some(1_000), reserve), 1);
-        assert_eq!(compact_threshold_for(None, Some(0), reserve), DEFAULT_COMPACT_AT);
+        assert_eq!(
+            compact_threshold_for(None, Some(0), reserve),
+            DEFAULT_COMPACT_AT
+        );
         // Unknown window: the documented fixed default, and the caller warns.
-        assert_eq!(compact_threshold_for(None, None, reserve), DEFAULT_COMPACT_AT);
+        assert_eq!(
+            compact_threshold_for(None, None, reserve),
+            DEFAULT_COMPACT_AT
+        );
         // Explicit wins over everything.
-        assert_eq!(compact_threshold_for(Some(5_000), Some(200_000), reserve), 5_000);
+        assert_eq!(
+            compact_threshold_for(Some(5_000), Some(200_000), reserve),
+            5_000
+        );
         assert_eq!(compact_threshold_for(Some(0), Some(200_000), reserve), 1);
     }
 
