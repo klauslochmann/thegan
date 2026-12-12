@@ -20,7 +20,10 @@ enum Model {
 
 fn fake_model(model: Model) -> String {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("http://{}/v1/chat/completions", listener.local_addr().unwrap());
+    let url = format!(
+        "http://{}/v1/chat/completions",
+        listener.local_addr().unwrap()
+    );
     std::thread::spawn(move || {
         let mut held = Vec::new();
         for conn in listener.incoming() {
@@ -121,7 +124,11 @@ fn a_closed_stdout_ends_the_run_without_a_panic() {
             failures.push(format!("{mode} mode panicked (status {status:?}):\n{err}"));
         }
     }
-    assert!(failures.is_empty(), "closed stdout:\n{}", failures.join("\n"));
+    assert!(
+        failures.is_empty(),
+        "closed stdout:\n{}",
+        failures.join("\n")
+    );
 }
 
 /// In headless mode the first Ctrl-C stops the turn at the next step and the

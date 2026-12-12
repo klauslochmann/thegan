@@ -112,7 +112,12 @@ mod tests {
     }
 
     impl Sender for Recorder {
-        fn send_file(&self, path: &str, caption: &str, kind: FileKind) -> Result<(i64, String), String> {
+        fn send_file(
+            &self,
+            path: &str,
+            caption: &str,
+            kind: FileKind,
+        ) -> Result<(i64, String), String> {
             self.calls
                 .lock()
                 .unwrap()
@@ -161,7 +166,10 @@ mod tests {
     fn caption_is_capped_at_telegrams_limit() {
         let rec = Recorder::new();
         let long = "ä".repeat(1500);
-        run(&json!({ "path": "/tmp/x.txt", "caption": long }), Some(&rec));
+        run(
+            &json!({ "path": "/tmp/x.txt", "caption": long }),
+            Some(&rec),
+        );
         let calls = rec.calls.lock().unwrap();
         assert_eq!(calls[0].1.chars().count(), 1024);
     }

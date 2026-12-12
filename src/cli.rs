@@ -132,7 +132,9 @@ pub async fn run(mut agent: Agent, cfg: Config) -> Result<(), String> {
             match command {
                 Command::Exit => break,
                 Command::Stop => continue,
-                Command::Help => crate::out!("{}", crate::commands::help(crate::commands::Surface::Cli)),
+                Command::Help => {
+                    crate::out!("{}", crate::commands::help(crate::commands::Surface::Cli))
+                }
                 Command::New { forget } => {
                     let (dropped, done) = agent.reset(!forget);
                     // The message says what actually happened: a distillation

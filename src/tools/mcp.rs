@@ -1956,7 +1956,10 @@ impl Pool {
                         .get(&name)
                         .map(|p| (p.delay * 2).min(RETRY_MAX))
                         .unwrap_or(RETRY_FIRST);
-                    crate::debug!("mcp: {name} still not connected: {e}; next try in {}s", delay.as_secs());
+                    crate::debug!(
+                        "mcp: {name} still not connected: {e}; next try in {}s",
+                        delay.as_secs()
+                    );
                     pending.insert(
                         name,
                         Pending {
@@ -2975,7 +2978,10 @@ mod tests {
             let mut buf = [0u8; 65536];
             let _ = std::io::Read::read(&mut s, &mut buf);
             let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ntransfer-encoding: chunked\r\n\r\n";
-            let _ = std::io::Write::write_all(&mut s, format!("{head}{:x}\r\n{body}\r\n", body.len()).as_bytes());
+            let _ = std::io::Write::write_all(
+                &mut s,
+                format!("{head}{:x}\r\n{body}\r\n", body.len()).as_bytes(),
+            );
             if close {
                 let _ = std::io::Write::write_all(&mut s, b"0\r\n\r\n");
             } else {
@@ -2985,16 +2991,21 @@ mod tests {
         url
     }
 
-    fn read_sse_from(url: String) -> Result<Result<serde_json::Value, String>, tokio::time::error::Elapsed> {
-        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    fn read_sse_from(
+        url: String,
+    ) -> Result<Result<serde_json::Value, String>, tokio::time::error::Elapsed> {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
         rt.block_on(async {
             let resp = reqwest::Client::new().post(&url).send().await.unwrap();
-            tokio::time::timeout(Duration::from_secs(3), read_sse_reply(resp, Some(7), None))
-                .await
+            tokio::time::timeout(Duration::from_secs(3), read_sse_reply(resp, Some(7), None)).await
         })
     }
 
-    const SSE_NOTE: &str = "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{}}\n\n";
+    const SSE_NOTE: &str =
+        "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{}}\n\n";
     const SSE_REPLY: &str = "data: {\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"ok\":true}}\n\n";
 
     /// a notification and the reply arrive in one chunk and the server
@@ -3015,7 +3026,8 @@ mod tests {
     /// the `data:` lines are glued together and the reply is lost.
     #[test]
     fn several_sse_frames_at_the_end_of_a_stream_are_all_parsed() {
-        let body: &'static str = Box::leak(format!("{SSE_NOTE}{SSE_NOTE}{SSE_REPLY}").into_boxed_str());
+        let body: &'static str =
+            Box::leak(format!("{SSE_NOTE}{SSE_NOTE}{SSE_REPLY}").into_boxed_str());
         let result = read_sse_from(serve_sse_once(body, true));
         assert!(
             matches!(result, Ok(Ok(_))),
@@ -3089,18 +3101,28 @@ mod tests {
         let up = Arc::new(AtomicBool::new(false));
         let url = late_http_server(up.clone());
         let pool = Pool::connect_all(vec![ServerSpec::parse(&format!("late=http:{url}")).unwrap()]);
-        assert!(pool.specs().is_empty(), "precondition: the server is down at startup");
+        assert!(
+            pool.specs().is_empty(),
+            "precondition: the server is down at startup"
+        );
         assert!(pool.health().contains("next try in"), "{}", pool.health());
 
         up.store(true, Ordering::SeqCst);
-        assert!(pool.retry_pending(true).is_none(), "nothing should be pending any more");
+        assert!(
+            pool.retry_pending(true).is_none(),
+            "nothing should be pending any more"
+        );
         let names: Vec<String> = pool
             .specs()
             .iter()
             .filter_map(|s| s["function"]["name"].as_str().map(str::to_string))
             .collect();
         assert_eq!(names, vec![exposed_name("late", "echo")]);
-        let reply = pool.call(&exposed_name("late", "echo"), &json!({"text": "hi"}), &AtomicBool::new(false));
+        let reply = pool.call(
+            &exposed_name("late", "echo"),
+            &json!({"text": "hi"}),
+            &AtomicBool::new(false),
+        );
         assert!(reply.contains("echo: hi"), "{reply}");
         assert!(pool.health().contains("connected"), "{}", pool.health());
     }

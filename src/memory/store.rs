@@ -265,7 +265,9 @@ pub fn read_proposed(dir: &Path) -> String {
 
 /// Current size of the proposal file, for rolling back an append.
 pub fn proposed_len(dir: &Path) -> u64 {
-    fs::metadata(proposed_path(dir)).map(|m| m.len()).unwrap_or(0)
+    fs::metadata(proposed_path(dir))
+        .map(|m| m.len())
+        .unwrap_or(0)
 }
 
 /// Cut the proposal file back to `len` bytes (see [`proposed_len`]).

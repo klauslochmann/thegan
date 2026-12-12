@@ -319,7 +319,13 @@ mod tests {
             &cancel,
         )
         .unwrap();
-        assert!(out.contains("abandoned"), "precondition: reader was abandoned: {out}");
-        assert!(out.contains("important-output"), "captured output lost: {out}");
+        assert!(
+            out.contains("abandoned"),
+            "precondition: reader was abandoned: {out}"
+        );
+        assert!(
+            out.contains("important-output"),
+            "captured output lost: {out}"
+        );
     }
 }

@@ -427,8 +427,11 @@ mod tests {
     #[test]
     fn case_folding_literal_and_limit_work() {
         let dir = tmpdir("switches");
-        std::fs::write(dir.join("a.rs"), "let x = FooBar(1);\nlet y = foobar(2);\nlet z = FooBar(3);\n")
-            .unwrap();
+        std::fs::write(
+            dir.join("a.rs"),
+            "let x = FooBar(1);\nlet y = foobar(2);\nlet z = FooBar(3);\n",
+        )
+        .unwrap();
         let base = dir.to_str().unwrap().to_string();
         // Without folding, only the exact case matches.
         let out = run(&json!({"pattern": "FooBar", "path": base}));
@@ -469,7 +472,10 @@ mod tests {
         let base = dir.to_str().unwrap().to_string();
         let out = run(&json!({"pattern": "needle", "path": base, "glob": "*.rs"}));
         assert!(out.contains("a.rs:1:"), "{out}");
-        assert!(out.contains("sub/c.rs:1:"), "no '/' must match at any depth: {out}");
+        assert!(
+            out.contains("sub/c.rs:1:"),
+            "no '/' must match at any depth: {out}"
+        );
         assert!(!out.contains("b.txt"), "{out}");
         let out = run(&json!({"pattern": "needle", "path": base, "glob": "!*.rs"}));
         assert!(out.contains("b.txt:1:"), "{out}");
