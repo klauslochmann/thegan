@@ -282,6 +282,7 @@ impl Backend for Anthropic {
                                 .unwrap_or_else(|| json!({}))
                                 .to_string(),
                         },
+                        signature: None,
                     });
                 }
                 _ => {}

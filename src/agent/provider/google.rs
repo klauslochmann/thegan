@@ -177,9 +177,15 @@ impl Backend for Google {
                                     json!({})
                                 }
                             };
-                            parts.push(json!({
+                            let mut part = json!({
                                 "functionCall": { "name": tc.function.name, "args": args }
-                            }));
+                            });
+                            // Gemini rejects a replayed call whose signature
+                            // is missing (400 "missing a thought_signature").
+                            if let Some(sig) = &tc.signature {
+                                part["thoughtSignature"] = json!(sig);
+                            }
+                            parts.push(part);
                         }
                     }
                     contents.push(json!({"role": "model", "parts": parts}));
@@ -268,6 +274,7 @@ impl Backend for Google {
                         name,
                         arguments: args.to_string(),
                     },
+                    signature: thought_signature(&p),
                 });
             }
         }
@@ -340,11 +347,19 @@ impl Backend for Google {
                         .cloned()
                         .unwrap_or_else(|| json!({}))
                         .to_string();
+                    a.signature = thought_signature(p);
                 }
             }
         }
         Ok(())
     }
+}
+
+/// The `thoughtSignature` Gemini puts next to a `functionCall` part.
+fn thought_signature(part: &Value) -> Option<String> {
+    part.get("thoughtSignature")
+        .and_then(Value::as_str)
+        .map(String::from)
 }
 
 fn usage_from(v: &Value) -> Usage {
