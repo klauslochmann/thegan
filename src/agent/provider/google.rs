@@ -358,5 +358,6 @@ fn usage_from(v: &Value) -> Usage {
         // Gemini reports no charge; leave it unknown unless THEGAN_PRICE_*
         // configures one.
         cost: None,
+        reasoning_tokens: None,
     }
 }

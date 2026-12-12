@@ -40,6 +40,12 @@ pub struct TurnStats {
     /// Set once any call in the turn reported a cost, so the footer can tell a
     /// genuinely free turn from an unpriced one.
     pub cost_known: bool,
+    /// Sum of the reasoning tokens the provider reported, a part of
+    /// `completion_tokens`.
+    pub reasoning_tokens: u64,
+    /// Set once any call in the turn reported reasoning tokens, so a model
+    /// that does not report them is not shown as one that did not reason.
+    pub reasoning_known: bool,
     pub elapsed_ms: u64,
 }
 
@@ -281,6 +287,7 @@ impl Agent {
                 stats.cost += cost;
                 stats.cost_known = true;
             }
+            Self::add_reasoning(&mut stats, &usage);
 
             stats.tools += msg.tool_calls.as_ref().map(|c| c.len() as u32).unwrap_or(0);
             stats.elapsed_ms = started.elapsed().as_millis() as u64;
@@ -393,6 +400,14 @@ impl Agent {
         if let Some(cost) = usage.cost {
             stats.cost += cost;
             stats.cost_known = true;
+        }
+        Self::add_reasoning(stats, &usage);
+    }
+
+    fn add_reasoning(stats: &mut TurnStats, usage: &provider::Usage) {
+        if let Some(reasoning) = usage.reasoning_tokens {
+            stats.reasoning_tokens += reasoning;
+            stats.reasoning_known = true;
         }
     }
 
@@ -1223,6 +1238,8 @@ mod tests {
             total_tokens: 120,
             cost: 0.0042,
             cost_known: true,
+            reasoning_tokens: 0,
+            reasoning_known: false,
             elapsed_ms: 1000,
         };
         a.record_turn_cost(&stats);

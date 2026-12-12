@@ -377,6 +377,7 @@ mod tests {
             completion_tokens: 20,
             total_tokens: 120,
             cost,
+            reasoning_tokens: None,
         }
     }
 

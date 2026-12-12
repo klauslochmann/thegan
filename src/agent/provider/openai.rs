@@ -300,6 +300,14 @@ struct RawUsage {
     // `None` otherwise, so a plain OpenAI response reads as unknown, not free.
     #[serde(default)]
     cost: Option<f64>,
+    #[serde(default)]
+    completion_tokens_details: Option<CompletionTokensDetails>,
+}
+
+#[derive(Deserialize)]
+struct CompletionTokensDetails {
+    #[serde(default)]
+    reasoning_tokens: Option<u64>,
 }
 
 impl From<RawUsage> for Usage {
@@ -314,6 +322,7 @@ impl From<RawUsage> for Usage {
                 u.prompt_tokens + u.completion_tokens
             },
             cost: u.cost,
+            reasoning_tokens: u.completion_tokens_details.and_then(|d| d.reasoning_tokens),
         }
     }
 }

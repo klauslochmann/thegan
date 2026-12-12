@@ -213,6 +213,9 @@ pub(crate) fn merge_usage<'a>(
         merged.prompt_tokens += u.prompt_tokens;
         merged.completion_tokens += u.completion_tokens;
         merged.total_tokens += u.total_tokens;
+        if let Some(r) = u.reasoning_tokens {
+            merged.reasoning_tokens = Some(merged.reasoning_tokens.unwrap_or(0) + r);
+        }
         if u.total_tokens > 0 {
             match u.cost {
                 Some(c) => cost += c,
