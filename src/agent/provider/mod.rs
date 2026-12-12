@@ -1798,6 +1798,30 @@ mod tests {
     }
 
     #[test]
+    fn gemini_takes_the_tool_schema_as_json_schema() {
+        // `parameters` accepts only an OpenAPI subset and rejects the request
+        // over `additionalProperties`; `parametersJsonSchema` takes it as is.
+        let tools = vec![json!({
+            "type": "function",
+            "function": {
+                "name": "submit",
+                "parameters": {
+                    "$schema": "http://json-schema.org/draft-07/schema#",
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": { "x": { "type": "string" } }
+                }
+            }
+        })];
+        let body = Google::new("k", "gemini-x").body(&history(), &tools, false);
+        let decl = &body["tools"][0]["functionDeclarations"][0];
+        assert!(decl.get("parameters").is_none());
+        let schema = &decl["parametersJsonSchema"];
+        assert_eq!(schema["additionalProperties"], false);
+        assert!(schema.get("$schema").is_none());
+    }
+
+    #[test]
     fn anthropic_stream_assembles_text_and_tool_use() {
         let b = Anthropic::new("k", "claude-x");
         let mut st = StreamState::default();

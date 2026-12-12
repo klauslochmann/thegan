@@ -3,7 +3,7 @@
 //! Differences from the OpenAI shape that this adapter absorbs:
 //! - contents use roles `user` / `model` and `parts`;
 //! - the system prompt is a separate `systemInstruction`;
-//! - tools are `{functionDeclarations: [{name, description, parameters}]}`;
+//! - tools are `{functionDeclarations: [{name, description, parametersJsonSchema}]}`;
 //! - tool calls are `functionCall` parts and their results `functionResponse`
 //!   parts inside a *user* turn; Gemini has no call ids, so we synthesise them
 //!   (`call_0`, …) and resolve the function name back from the history.
@@ -54,18 +54,27 @@ impl Google {
 }
 
 /// Canonical tools (OpenAI shape) to Gemini's function declarations.
+///
+/// The schema goes in `parametersJsonSchema`, which takes JSON Schema as is:
+/// the older `parameters` field accepts only an OpenAPI subset and rejects
+/// the whole request over keywords such as `additionalProperties`. `$schema`
+/// is dropped; it only names the dialect.
 fn convert_tools(tools: &[Value]) -> Vec<Value> {
     tools
         .iter()
         .filter_map(|t| {
             let f = t.get("function")?;
+            let mut schema = f
+                .get("parameters")
+                .cloned()
+                .unwrap_or(json!({"type": "object", "properties": {}}));
+            if let Some(obj) = schema.as_object_mut() {
+                obj.remove("$schema");
+            }
             Some(json!({
                 "name": f.get("name")?,
                 "description": f.get("description").cloned().unwrap_or(json!("")),
-                "parameters": f
-                    .get("parameters")
-                    .cloned()
-                    .unwrap_or(json!({"type": "object", "properties": {}})),
+                "parametersJsonSchema": schema,
             }))
         })
         .collect()
